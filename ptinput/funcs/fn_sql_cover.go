@@ -7,6 +7,7 @@ package funcs
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/DataDog/datadog-agent/pkg/obfuscate"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
@@ -14,6 +15,12 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+var sqlObfuscatorPool = sync.Pool{
+	New: func() any {
+		return obfuscate.NewObfuscator(obfuscate.Config{})
+	},
+}
 
 func SQLCoverChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if len(funcExpr.Param) != 1 {
@@ -27,7 +34,6 @@ func SQLCoverChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErr
 }
 
 func SQLCover(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
-	o := obfuscate.NewObfuscator(obfuscate.Config{})
 	if len(funcExpr.Param) != 1 {
 		return runtime.NewRunError(ctx, fmt.Sprintf(
 			"func %s expects 1 args", funcExpr.Name), funcExpr.NamePos)
@@ -46,7 +52,9 @@ func SQLCover(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	Type := "sql"
 
+	o := sqlObfuscatorPool.Get().(*obfuscate.Obfuscator)
 	v, err := obfuscatedResource(o, Type, cont)
+	sqlObfuscatorPool.Put(o)
 	if err != nil {
 		l.Debug(err)
 		return nil

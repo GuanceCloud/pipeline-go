@@ -7,7 +7,7 @@ package ptinput
 
 import (
 	"fmt"
-	"sync"
+	"reflect"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/point"
@@ -22,36 +22,98 @@ import (
 	"github.com/spf13/cast"
 )
 
-var pointCompositeMu sync.Mutex
-
 func pointAnyRaw(x any) (any, error) {
-	pointCompositeMu.Lock()
-	defer pointCompositeMu.Unlock()
-
 	anyVal, ok := x.(*point.Field_A)
 	if !ok {
 		return nil, fmt.Errorf("unexpected composite field type %T", x)
 	}
+	if anyVal == nil || anyVal.A == nil {
+		return nil, fmt.Errorf("nil value")
+	}
 
-	old := point.EnableDictField
-	point.EnableDictField = true
-	defer func() { point.EnableDictField = old }()
+	switch anyVal.A.TypeUrl {
+	case point.DictFieldType:
+		var m point.Map
+		if err := m.Unmarshal(anyVal.A.Value); err != nil {
+			return nil, err
+		}
 
-	return point.AnyRaw(anyVal.A)
+		res := make(map[string]any, len(m.Map))
+		for k, v := range m.Map {
+			if v == nil || v.GetX() == nil {
+				res[k] = nil
+				continue
+			}
+			switch v.GetX().(type) {
+			case *point.BasicTypes_I:
+				res[k] = v.GetI()
+			case *point.BasicTypes_U:
+				res[k] = v.GetU()
+			case *point.BasicTypes_F:
+				res[k] = v.GetF()
+			case *point.BasicTypes_B:
+				res[k] = v.GetB()
+			case *point.BasicTypes_D:
+				res[k] = v.GetD()
+			case *point.BasicTypes_S:
+				res[k] = v.GetS()
+			default:
+				return nil, fmt.Errorf("unknown type %q within map", reflect.TypeOf(v.GetX()).String())
+			}
+		}
+		return res, nil
+
+	case point.ArrayFieldType:
+		return point.AnyRaw(anyVal.A)
+
+	default:
+		return nil, fmt.Errorf("unknown type %q", anyVal.A.TypeUrl)
+	}
 }
 
 func normalizePointMapValue(v map[string]any) (any, bool) {
-	pointCompositeMu.Lock()
-	defer pointCompositeMu.Unlock()
-
-	old := point.EnableDictField
-	point.EnableDictField = true
-	defer func() { point.EnableDictField = old }()
-
-	dict, err := point.NewMap(v)
-	if err != nil {
-		return nil, false
+	dict := &point.Map{
+		Map: make(map[string]*point.BasicTypes, len(v)),
 	}
+	for k, elem := range v {
+		switch x := elem.(type) {
+		case int8:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_I{I: int64(x)}}
+		case uint8:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_U{U: uint64(x)}}
+		case int16:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_I{I: int64(x)}}
+		case uint16:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_U{U: uint64(x)}}
+		case int32:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_I{I: int64(x)}}
+		case uint32:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_U{U: uint64(x)}}
+		case int:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_I{I: int64(x)}}
+		case uint:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_U{U: uint64(x)}}
+		case int64:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_I{I: x}}
+		case uint64:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_U{U: x}}
+		case float64:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_F{F: x}}
+		case float32:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_F{F: float64(x)}}
+		case string:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_S{S: x}}
+		case []byte:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_D{D: x}}
+		case bool:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_B{B: x}}
+		case nil:
+			dict.Map[k] = nil
+		default:
+			return nil, false
+		}
+	}
+
 	anyVal, err := point.NewAny(dict)
 	if err != nil {
 		return nil, false

@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/GuanceCloud/pipeline-go/ptinput"
@@ -140,14 +141,31 @@ func fixSecond(x int64) (int, error) {
 	return int(x), nil
 }
 
+var locationCache sync.Map // map[string]*time.Location
+
+func loadLocationCached(name string) (*time.Location, error) {
+	if name == "" {
+		return time.UTC, nil
+	}
+	if v, ok := locationCache.Load(name); ok {
+		return v.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, err
+	}
+	locationCache.Store(name, loc)
+	return loc, nil
+}
+
 func tz(s string) (z *time.Location, err error) {
-	z, err = time.LoadLocation(s)
+	z, err = loadLocationCached(s)
 	if err != nil {
 		if _, ok := timezoneList[s]; !ok {
 			return nil, fmt.Errorf("unknown timezone %s", s)
 		}
 
-		z, err = time.LoadLocation(timezoneList[s])
+		z, err = loadLocationCached(timezoneList[s])
 		if err != nil {
 			return nil, err
 		}

@@ -11,7 +11,6 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
-	"github.com/dgraph-io/ristretto"
 )
 
 var FnGrokDesc = runtimev2.FnDesc{
@@ -101,17 +100,15 @@ func FnGrok(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	var grokRe *grok.GrokRegexp
 
 	if p, err := grok.DenormalizePattern(pattern, norP); err == nil {
-		if grokCache != nil {
-			if v, ok := grokCache.Get(p.Denormalized()); ok {
-				grokRe = v.(*grok.GrokRegexp)
+		denorm := p.Denormalized()
+		if v, ok := grokCache.Get(denorm); ok && v != nil {
+			grokRe = v
+		} else {
+			if r, err := grok.CompilePattern2(p, norP); err == nil {
+				grokRe = r
+				grokCache.Set(denorm, r)
 			} else {
-				if r, err := grok.CompilePattern2(p, norP); err == nil {
-					grokRe = r
-					grokCache.Set(p.Denormalized(), r, 1)
-					grokCache.Wait()
-				} else {
-					return runtimev2.NewRunError(ctx, err.Error(), funcExpr.NamePos)
-				}
+				return runtimev2.NewRunError(ctx, err.Error(), funcExpr.NamePos)
 			}
 		}
 	} else {
@@ -159,15 +156,7 @@ func FnGrok(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	return nil
 }
 
-var grokCache = func() *ristretto.Cache {
-	v, _ := ristretto.NewCache(&ristretto.Config{
-		NumCounters: 1e7, // number of keys to track frequency of (10M).
-		MaxCost:     1e7, // maximum cost of cache (10M * ~500B = 500M).
-		BufferItems: 64,  // number of keys per Get buffer.
-	})
-
-	return v
-}()
+var grokCache = newShardedLRU[*grok.GrokRegexp](patternCacheCapacity)
 
 type PatternStorages [2]map[string]*grok.GrokPattern
 

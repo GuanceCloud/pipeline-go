@@ -8,6 +8,7 @@ package funcs
 import (
 	"fmt"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -74,6 +75,23 @@ func FnParseDate(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError 
 	return nil
 }
 
+var arbiterLocationCache sync.Map // map[string]*time.Location
+
+func loadLocationCached(name string) (*time.Location, error) {
+	if name == "" {
+		return time.UTC, nil
+	}
+	if v, ok := arbiterLocationCache.Load(name); ok {
+		return v.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, err
+	}
+	arbiterLocationCache.Store(name, loc)
+	return loc, nil
+}
+
 func TimestampHandle(value, tz string) (int64, error) {
 	var t time.Time
 	var err error
@@ -87,7 +105,7 @@ func TimestampHandle(value, tz string) (int64, error) {
 			}
 			tz = timezoneList[tz]
 		}
-		if timezone, err = time.LoadLocation(tz); err != nil {
+		if timezone, err = loadLocationCached(tz); err != nil {
 			return 0, err
 		}
 	}

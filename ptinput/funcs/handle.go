@@ -221,7 +221,7 @@ func TimestampHandle(value, tz string) (int64, error) {
 			}
 			tz = timezoneList[tz]
 		}
-		if timezone, err = time.LoadLocation(tz); err != nil {
+		if timezone, err = loadLocationCached(tz); err != nil {
 			return 0, err
 		}
 	}

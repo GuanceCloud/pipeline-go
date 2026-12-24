@@ -44,8 +44,8 @@ func NewTTLCache(capacity int, ttl time.Duration) *TTLCache {
 }
 
 func (c *TTLCache) Get(key string) (any, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	element, exists := c.cache[key]
 	if !exists {
@@ -54,6 +54,8 @@ func (c *TTLCache) Get(key string) (any, bool) {
 
 	record := element.Value.(*DNSRecord)
 	if time.Now().After(record.expiresAt) {
+		c.lruList.Remove(element)
+		delete(c.cache, key)
 		return nil, false
 	}
 
@@ -62,8 +64,20 @@ func (c *TTLCache) Get(key string) (any, bool) {
 }
 
 func (c *TTLCache) Set(key string, value []net.IP) {
+	if c.capacity <= 0 {
+		return
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if element, exists := c.cache[key]; exists {
+		record := element.Value.(*DNSRecord)
+		record.ips = value
+		record.expiresAt = time.Now().Add(c.ttl)
+		c.lruList.MoveToFront(element)
+		return
+	}
 
 	if len(c.cache) >= c.capacity {
 		c.removeOldest()
