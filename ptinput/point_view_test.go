@@ -78,6 +78,41 @@ func TestPointViewSlotOpsCommitPrefixAndBatch(t *testing.T) {
 	assert.Nil(t, res.Kept[1].KVs().Get("obsolete"))
 }
 
+func TestPointViewDeleteResetTagAndMultiCommit(t *testing.T) {
+	schema := NewFieldSchema("a", "b", "c")
+	slotA, _ := schema.Lookup("a")
+	slotB, _ := schema.Lookup("b")
+	slotC, _ := schema.Lookup("c")
+
+	kvs := point.NewKVs(map[string]any{"b": "val_b", "c": "val_c"})
+	kvs = kvs.SetTag("a", "tag_a")
+	pt := point.NewPoint("test", kvs, point.WithTime(time.Unix(1700000000, 0)))
+
+	pv := AcquirePointView()
+	defer ReleasePointView(pv)
+	pv.Bind(pt, point.Logging, schema)
+
+	// Delete tag "a" and recreate as non-tag field; delete "b" to compact KVs.
+	pv.DeleteSlot(slotA)
+	pv.SetSlot(slotA, "field_a", ast.String, false)
+	pv.DeleteSlot(slotB)
+	pv.Commit()
+
+	assert.Equal(t, "field_a", pt.Get("a"))
+	assert.False(t, pt.KVs().Get("a").IsTag, "deleted tag recreated as field must not retain isTag")
+	assert.Nil(t, pt.KVs().Get("b"))
+	assert.Equal(t, "val_c", pt.Get("c"))
+
+	// Second mutation + Commit after compaction must still target "c" accurately.
+	pv.SetSlot(slotC, "updated_c", ast.String, false)
+	pv.SetSlot(slotA, "field_a_v2", ast.String, false)
+	pv.Commit()
+
+	assert.Equal(t, "updated_c", pt.Get("c"))
+	assert.Equal(t, "field_a_v2", pt.Get("a"))
+	assert.Nil(t, pt.KVs().Get("b"))
+}
+
 func makeWideBenchmarkPoint(numFields int) *point.Point {
 	fields := make(map[string]any, numFields+3)
 	for i := 0; i < numFields; i++ {

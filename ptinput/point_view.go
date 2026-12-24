@@ -86,12 +86,16 @@ const (
 )
 
 type slotCell struct {
-	val   any
-	dtype ast.DType
-	kvIdx int32 // index into pt.KVs() or -1 if new
-	isTag bool
-	state slotState
+	val    any
+	kv     *point.Field // non-nil when bound lazily from pt.KVs()
+	dtype  ast.DType
+	kvIdx  int32 // index into pt.KVs() or -1 if new
+	isTag  bool
+	loaded bool
+	state  slotState
 }
+
+const maxPooledViewSlots = 1024
 
 // PointView provides O(1) compile-time field slot access over a *point.Point
 // with single-pass KVs projection binding and dirty-only Commit (supporting
@@ -131,10 +135,16 @@ func ReleasePointView(pv *PointView) {
 
 // Reset clears per-point state while retaining bounded slot backing capacity.
 func (pv *PointView) Reset() {
-	for i := range pv.cells {
-		pv.cells[i] = slotCell{kvIdx: -1}
+	if cap(pv.cells) > maxPooledViewSlots {
+		pv.cells = nil
+		pv.dirtyList = nil
+	} else {
+		for i := range pv.cells {
+			pv.cells[i] = slotCell{kvIdx: -1}
+		}
+		pv.cells = pv.cells[:0]
+		pv.dirtyList = pv.dirtyList[:0]
 	}
-	pv.dirtyList = pv.dirtyList[:0]
 	pv.pt = nil
 	pv.schema = nil
 	pv.dropped = false
@@ -214,10 +224,8 @@ func (pv *PointView) Bind(pt *point.Point, cat point.Category, schema *FieldSche
 			slot, found = idxMap[k]
 		}
 		if found && pv.cells[slot].state == slotMissing {
-			v, dt := getVal(kv, false)
 			pv.cells[slot] = slotCell{
-				val:   v,
-				dtype: dt,
+				kv:    kv,
 				kvIdx: int32(i),
 				isTag: kv.IsTag,
 				state: slotBound,
@@ -230,28 +238,34 @@ func (pv *PointView) Bind(pt *point.Point, cat point.Category, schema *FieldSche
 	}
 }
 
-// GetSlot reads a projected field slot in O(1) time with 0 heap allocations.
+// GetSlot reads a projected field slot in O(1) time (decoding kv lazily on first read).
 func (pv *PointView) GetSlot(slot FieldSlot) (any, ast.DType, bool) {
 	c := &pv.cells[slot]
 	if c.state == slotMissing || c.state == slotDeleted {
 		return nil, ast.Nil, false
 	}
+	if !c.loaded && c.kv != nil {
+		c.val, c.dtype = getVal(c.kv, false)
+		c.loaded = true
+	}
 	return c.val, c.dtype, true
 }
 
 // SetSlot updates or inserts a projected field slot in O(1) time, preserving
-// existing tag status unless forceField is true.
+// existing tag status unless previously deleted.
 func (pv *PointView) SetSlot(slot FieldSlot, val any, dtype ast.DType, asTag bool) {
 	c := &pv.cells[slot]
 	if c.state != slotDirty && c.state != slotDeleted {
 		pv.dirtyList = append(pv.dirtyList, slot)
 	}
-	if c.isTag {
+	if c.state != slotDeleted && c.isTag {
 		asTag = true
 	}
 	c.val = val
+	c.kv = nil
 	c.dtype = dtype
 	c.isTag = asTag
+	c.loaded = true
 	c.state = slotDirty
 }
 
@@ -265,7 +279,10 @@ func (pv *PointView) DeleteSlot(slot FieldSlot) {
 		pv.dirtyList = append(pv.dirtyList, slot)
 	}
 	c.val = nil
+	c.kv = nil
 	c.dtype = ast.Nil
+	c.isTag = false
+	c.loaded = false
 	c.state = slotDeleted
 }
 
@@ -312,23 +329,50 @@ func (pv *PointView) Commit() {
 				c.kvIdx = int32(len(kvs))
 				kvs = append(kvs, kv)
 			}
+			c.kv = kv
+			c.state = slotBound
 		case slotDeleted:
 			if c.kvIdx >= 0 && int(c.kvIdx) < len(kvs) {
 				kvs[c.kvIdx] = nil
 				hasDeletes = true
 			}
+			c.kvIdx = -1
+			c.kv = nil
+			c.state = slotMissing
 		}
 	}
 
 	if hasDeletes {
+		// Compact kvs in place and remap surviving cell kvIdx values so
+		// subsequent SetSlot/DeleteSlot + Commit cycles target exact slots.
 		w := 0
-		for _, kv := range kvs {
+		for oldIdx, kv := range kvs {
 			if kv != nil {
-				kvs[w] = kv
+				if w != oldIdx {
+					kvs[w] = kv
+				}
 				w++
 			}
 		}
+		for i := w; i < len(kvs); i++ {
+			kvs[i] = nil
+		}
 		kvs = kvs[:w]
+
+		for i := range pv.cells {
+			c := &pv.cells[i]
+			if c.state == slotBound && c.kv != nil {
+				// Find compacted index of c.kv (at or before old c.kvIdx).
+				idx := int(c.kvIdx)
+				if idx >= len(kvs) {
+					idx = len(kvs) - 1
+				}
+				for idx >= 0 && kvs[idx] != c.kv {
+					idx--
+				}
+				c.kvIdx = int32(idx)
+			}
+		}
 	}
 
 	pv.pt.PBPoint().Fields = kvs
@@ -365,8 +409,8 @@ func RunBatch(
 		res.Processed++
 		pv.Bind(pt, cat, schema)
 		err := fn(pv)
-		pv.Commit() // commit prefix mutations even if fn returned an error
 		if err != nil {
+			pv.Commit() // commit prefix mutations even if fn returned an error
 			res.Errors++
 			res.Kept = append(res.Kept, pt)
 			continue
@@ -375,6 +419,7 @@ func RunBatch(
 			res.Dropped++
 			continue
 		}
+		pv.Commit()
 		res.Kept = append(res.Kept, pt)
 	}
 	return res

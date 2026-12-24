@@ -177,10 +177,14 @@ func (sv *SeriesView) MinMaxFloat64(colIdx int) (minVal, maxVal float64, ok bool
 }
 
 // MaterializeLegacyRows performs Copy-on-Escape conversion to the legacy
-// []map[string]any representation when a script passes DQL data to an
-// unadapted builtin or mutates rows directly.
+// []map[string]any representation matching dql.getSeries ("tags": map[string]any
+// with "name" + per-row tag map copy, "columns": map[string]any).
 func (sv *SeriesView) MaterializeLegacyRows() []map[string]any {
 	rows := make([]map[string]any, sv.NumRows)
+	tagCap := len(sv.Tags)
+	if sv.Name != "" {
+		tagCap++
+	}
 	for r := 0; r < sv.NumRows; r++ {
 		colsMap := make(map[string]any, len(sv.Columns))
 		for c := range sv.Columns {
@@ -200,9 +204,18 @@ func (sv *SeriesView) MaterializeLegacyRows() []map[string]any {
 				colsMap[col.Name] = col.Bools[r]
 			}
 		}
+		var tagsMap map[string]any
+		if tagCap > 0 {
+			tagsMap = make(map[string]any, tagCap)
+			for k, v := range sv.Tags {
+				tagsMap[k] = v
+			}
+			if sv.Name != "" {
+				tagsMap["name"] = sv.Name
+			}
+		}
 		rows[r] = map[string]any{
-			"name":    sv.Name,
-			"tags":    sv.Tags,
+			"tags":    tagsMap,
 			"columns": colsMap,
 		}
 	}

@@ -44,13 +44,20 @@ func TestSeriesViewColumnarAndCopyOnEscape(t *testing.T) {
 	assert.Equal(t, 1.5, minV)
 	assert.Equal(t, 99*1.5, maxV)
 
-	// Verify Copy-on-Escape materialization preserves nulls and values identically.
+	// Verify Copy-on-Escape materialization matches legacy dql.getSeries schema
+	// and isolates per-row tag maps.
 	rows := sv.MaterializeLegacyRows()
 	require.Len(t, rows, n)
 	cols0 := rows[0]["columns"].(map[string]any)
 	assert.Nil(t, cols0["value"])
 	cols1 := rows[1]["columns"].(map[string]any)
 	assert.Equal(t, 1.5, cols1["value"])
+	tags0 := rows[0]["tags"].(map[string]any)
+	assert.Equal(t, "cpu", tags0["name"])
+	assert.Equal(t, "h1", tags0["host"])
+	tags0["host"] = "mutated"
+	tags1 := rows[1]["tags"].(map[string]any)
+	assert.Equal(t, "h1", tags1["host"])
 }
 
 func BenchmarkDQL100kRows_Legacy2MapsPerRowAndSum(b *testing.B) {
