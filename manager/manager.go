@@ -15,7 +15,10 @@ import (
 	"github.com/GuanceCloud/pipeline-go/ptinput/plmap"
 )
 
+const directStoreCap = 32
+
 type Manager struct {
+	stores   [directStoreCap]*ScriptStore
 	storeMap map[point.Category]*ScriptStore
 	relation *ScriptRelation
 }
@@ -34,11 +37,18 @@ func NewManagerCfg(upFn plmap.UploadFunc, gTags [][2]string) ManagerCfg {
 
 func NewManager(cfg ManagerCfg) *Manager {
 	center := &Manager{
-		storeMap: map[point.Category]*ScriptStore{},
 		relation: NewPipelineRelation(),
 	}
 	for _, cat := range point.AllCategories() {
-		center.storeMap[cat] = NewScriptStore(cat, cfg)
+		st := NewScriptStore(cat, cfg)
+		if cat >= 0 && int(cat) < len(center.stores) {
+			center.stores[cat] = st
+		} else {
+			if center.storeMap == nil {
+				center.storeMap = map[point.Category]*ScriptStore{}
+			}
+			center.storeMap[cat] = st
+		}
 	}
 	return center
 }
@@ -47,8 +57,15 @@ func (m *Manager) whichStore(category point.Category) (*ScriptStore, bool) {
 	if category == point.MetricDeprecated {
 		category = point.Metric
 	}
-	if v, ok := m.storeMap[category]; ok && v != nil {
-		return v, ok
+	if category >= 0 && int(category) < len(m.stores) {
+		if v := m.stores[category]; v != nil {
+			return v, true
+		}
+	}
+	if m.storeMap != nil {
+		if v, ok := m.storeMap[category]; ok && v != nil {
+			return v, ok
+		}
 	}
 	return nil, false
 }

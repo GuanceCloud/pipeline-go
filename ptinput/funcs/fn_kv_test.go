@@ -6,6 +6,8 @@
 package funcs
 
 import (
+	"fmt"
+	"regexp"
 	"testing"
 	"time"
 
@@ -105,4 +107,118 @@ func TestKV(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestKVSplitRegexAndDynamicKeys(t *testing.T) {
+	t.Run("regex-separator", func(t *testing.T) {
+		runner, err := NewTestingRunner(`kv_split(_, field_split_pattern="[ ,]+", value_split_pattern="[:=]+", include_keys=["a", "b", "c"])`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{
+			"message": "a=1,  b::2   c:=3 d=4",
+		}, time.Now())
+		if errR := runScript(runner, pt); errR != nil {
+			t.Fatal(errR)
+		}
+		v, _, _ := pt.Get("a")
+		tu.Equals(t, "1", v)
+		v, _, _ = pt.Get("b")
+		tu.Equals(t, "2", v)
+		v, _, _ = pt.Get("c")
+		tu.Equals(t, "3", v)
+		v, _, _ = pt.Get("d")
+		tu.Equals(t, nil, v)
+	})
+
+	t.Run("dynamic-include-keys", func(t *testing.T) {
+		runner, err := NewTestingRunner(`
+keys = ["a", "c"]
+kv_split(_, include_keys=keys)
+`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{
+			"message": "a=1 b=2 c=3",
+		}, time.Now())
+		if errR := runScript(runner, pt); errR != nil {
+			t.Fatal(errR)
+		}
+		v, _, _ := pt.Get("a")
+		tu.Equals(t, "1", v)
+		v, _, _ = pt.Get("b")
+		tu.Equals(t, nil, v)
+		v, _, _ = pt.Get("c")
+		tu.Equals(t, "3", v)
+	})
+
+	t.Run("regexp-cache-bounded", func(t *testing.T) {
+		c := &reCache{m: map[string]*regexp.Regexp{}}
+		for i := 0; i < maxRegexpCacheSize+100; i++ {
+			re, err := c.getOrCompile(fmt.Sprintf("sep_%d", i))
+			if err != nil || re == nil {
+				t.Fatalf("compile failed at %d: %v", i, err)
+			}
+		}
+		c.RLock()
+		size := len(c.m)
+		c.RUnlock()
+		if size > maxRegexpCacheSize {
+			t.Fatalf("expected cache size <= %d, got %d", maxRegexpCacheSize, size)
+		}
+	})
+}
+
+func BenchmarkKVSplit(b *testing.B) {
+	const payload = "host=web-01 region=us-west service=api status=200 latency=12.5ms method=GET path=/v1/write env=prod"
+
+	b.Run("default_literal", func(b *testing.B) {
+		runner, err := NewTestingRunner(`kv_split(_, include_keys=["host", "region", "service", "status", "method", "env"])`)
+		if err != nil {
+			b.Fatal(err)
+		}
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": payload}, time.Now())
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if errR := runScript(runner, pt); errR != nil {
+				b.Fatal(errR)
+			}
+		}
+	})
+
+	b.Run("custom_literal", func(b *testing.B) {
+		runner, err := NewTestingRunner(`kv_split(_, field_split_pattern="\\+", value_split_pattern="::", include_keys=["host", "service", "status"])`)
+		if err != nil {
+			b.Fatal(err)
+		}
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{
+			"message": "host::web-01+region::us-west+service::api+status::200+env::prod",
+		}, time.Now())
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if errR := runScript(runner, pt); errR != nil {
+				b.Fatal(errR)
+			}
+		}
+	})
+
+	b.Run("regex_fallback", func(b *testing.B) {
+		runner, err := NewTestingRunner(`kv_split(_, field_split_pattern="[ ,]+", value_split_pattern="=", include_keys=["host", "region", "service", "status"])`)
+		if err != nil {
+			b.Fatal(err)
+		}
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{
+			"message": "host=web-01,  region=us-west  service=api,status=200",
+		}, time.Now())
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if errR := runScript(runner, pt); errR != nil {
+				b.Fatal(errR)
+			}
+		}
+	})
 }

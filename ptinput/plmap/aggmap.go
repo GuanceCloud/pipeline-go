@@ -45,9 +45,18 @@ func NewAggBkt(upFn UploadFunc, globalTags [][2]string) *AggBuckets {
 func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time.Duration,
 	count int, keepValue bool, constTags map[string]string,
 ) {
-	a.Lock()
-	defer a.Unlock()
+	a.RLock()
+	var buk *bucket
+	if catBuk, ok := a.data[cat]; ok {
+		buk = catBuk[name]
+	}
+	a.RUnlock()
+	if buk != nil {
+		buk.setExtraTag(constTags)
+		return
+	}
 
+	a.Lock()
 	if a.data == nil {
 		a.data = map[point.Category]map[string]*bucket{}
 	}
@@ -58,7 +67,7 @@ func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time
 		a.data[cat] = catBuk
 	}
 
-	buk, ok := catBuk[name]
+	buk, ok = catBuk[name]
 	if !ok {
 		buk = newBucket(cat, name, interval, count,
 			keepValue, a.uploadDataFn, a.gTags)
@@ -66,6 +75,7 @@ func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time
 
 		buk.startScan()
 	}
+	a.Unlock()
 
 	buk.setExtraTag(constTags)
 }

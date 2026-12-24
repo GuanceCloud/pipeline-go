@@ -64,6 +64,7 @@ func NewDKRecver(addresses []string) (*DKRecver, error) {
 					KeepAlive: time.Second * 90,
 				}).DialContext,
 				MaxIdleConns:          100,
+				MaxIdleConnsPerHost:   64,
 				MaxConnsPerHost:       64,
 				IdleConnTimeout:       time.Second * 90,
 				TLSHandshakeTimeout:   time.Second * 10,

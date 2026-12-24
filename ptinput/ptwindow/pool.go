@@ -12,14 +12,21 @@ type WindowPool struct {
 }
 
 func (m *WindowPool) Register(before, after int, k, v []string) {
-	m.Lock()
-	defer m.Unlock()
-
 	key := [3]uint64{
 		hash.Fnv1aHash(k),
 		hash.Fnv1aHash(v),
 		uint64(len(k)),
 	}
+
+	m.RLock()
+	_, ok := m.pool[key]
+	m.RUnlock()
+	if ok {
+		return
+	}
+
+	m.Lock()
+	defer m.Unlock()
 
 	if m.pool == nil {
 		m.pool = make(map[[3]uint64]*PtWindow)
@@ -31,14 +38,15 @@ func (m *WindowPool) Register(before, after int, k, v []string) {
 }
 
 func (m *WindowPool) Get(k, v []string) (*PtWindow, bool) {
-	m.RLock()
-	defer m.RUnlock()
-
 	key := [3]uint64{
 		hash.Fnv1aHash(k),
 		hash.Fnv1aHash(v),
 		uint64(len(k)),
 	}
+
+	m.RLock()
+	defer m.RUnlock()
+
 	w, ok := m.pool[key]
 	return w, ok
 }

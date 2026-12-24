@@ -3,6 +3,8 @@ package trigger
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
 	"sync"
 )
 
@@ -27,7 +29,7 @@ func (tr *Trigger) Trigger(result any, status string, dimTags, relatedData map[s
 	tr.rwMutex.Lock()
 	defer tr.rwMutex.Unlock()
 
-	tags := map[string]string{}
+	tags := make(map[string]string, len(dimTags))
 
 	for k, v := range dimTags {
 		tags[k] = dimensionTagValueToString(v)
@@ -47,8 +49,28 @@ func (tr *Trigger) Trigger(result any, status string, dimTags, relatedData map[s
 }
 
 func dimensionTagValueToString(v any) string {
-	if v, ok := v.(string); ok {
-		return v
+	switch x := v.(type) {
+	case string:
+		return x
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case int:
+		return strconv.Itoa(x)
+	case float64:
+		if x == 0 {
+			if math.Signbit(x) {
+				return "-0"
+			}
+			return "0"
+		}
+		abs := math.Abs(x)
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && abs >= 1e-6 && abs < 1e21 {
+			return strconv.FormatFloat(x, 'f', -1, 64)
+		}
+	case bool:
+		return strconv.FormatBool(x)
+	case nil:
+		return "null"
 	}
 
 	b, err := json.Marshal(v)

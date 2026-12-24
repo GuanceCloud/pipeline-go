@@ -87,7 +87,9 @@ func Replace(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	newCont := reg.ReplaceAllString(cont, dz)
-	_ = addKey2PtWithVal(ctx.InData(), key, newCont, ast.String, ptinput.KindPtDefault)
+	if newCont != cont {
+		_ = addKey2PtWithVal(ctx.InData(), key, newCont, ast.String, ptinput.KindPtDefault)
+	}
 
 	return nil
 }

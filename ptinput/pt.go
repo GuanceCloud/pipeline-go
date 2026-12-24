@@ -7,6 +7,7 @@ package ptinput
 
 import (
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -139,6 +140,76 @@ func (pp *Pt) SetTag(k string, v any, dtype ast.DType) bool {
 	return true
 }
 
+type fieldWithS struct {
+	f point.Field
+	v point.Field_S
+}
+
+type fieldWithI struct {
+	f point.Field
+	v point.Field_I
+}
+
+type fieldWithF struct {
+	f point.Field
+	v point.Field_F
+}
+
+type fieldWithB struct {
+	f point.Field
+	v point.Field_B
+}
+
+func newPointField(k string, v any, asTag bool) *point.Field {
+	if point.GetPointPool() == nil {
+		switch val := v.(type) {
+		case string:
+			w := &fieldWithS{
+				f: point.Field{Key: k, IsTag: asTag},
+				v: point.Field_S{S: val},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case int64:
+			w := &fieldWithI{
+				f: point.Field{Key: k},
+				v: point.Field_I{I: val},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case int:
+			w := &fieldWithI{
+				f: point.Field{Key: k},
+				v: point.Field_I{I: int64(val)},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case float64:
+			w := &fieldWithF{
+				f: point.Field{Key: k},
+				v: point.Field_F{F: val},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case bool:
+			w := &fieldWithB{
+				f: point.Field{Key: k},
+				v: point.Field_B{B: val},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		}
+	}
+
+	kv := point.NewKV(k, v)
+	if asTag {
+		if _, ok := kv.Val.(*point.Field_S); ok {
+			kv.IsTag = true
+		}
+	}
+	return kv
+}
+
 func (pp *Pt) _set(k string, v any, asTag bool, asField bool) {
 	// replace high level
 	kvs := pp.pt.KVs()
@@ -156,19 +227,65 @@ func (pp *Pt) _set(k string, v any, asTag bool, asField bool) {
 	}
 
 	if asTag {
-		v, _ = normalVal(v, true, false)
-	} else if normalized, ok := normalizePointFieldValue(v); ok {
-		v = normalized
+		if _, ok := v.(string); !ok {
+			v, _ = normalVal(v, true, false)
+		}
 	} else {
-		v, _ = normalVal(v, false, false)
+		switch v.(type) {
+		case string, int64, float64, bool:
+			// already normalized scalar
+		default:
+			if normalized, ok := normalizePointFieldValue(v); ok {
+				v = normalized
+			} else {
+				v, _ = normalVal(v, false, false)
+			}
+		}
 	}
 
-	kv := point.NewKV(k, v, point.WithKVTagSet(asTag))
 	if idx >= 0 {
-		kvs[idx] = kv
-	} else {
-		kvs = append(kvs, kv)
+		existing := kvs[idx]
+		if existing.IsTag == asTag {
+			switch val := v.(type) {
+			case string:
+				if f, ok := existing.Val.(*point.Field_S); ok {
+					f.S = val
+					existing.Type = point.UNSPECIFIED
+					existing.Unit = ""
+					existing.Description = ""
+					return
+				}
+			case int64:
+				if f, ok := existing.Val.(*point.Field_I); ok {
+					f.I = val
+					existing.Type = point.UNSPECIFIED
+					existing.Unit = ""
+					existing.Description = ""
+					return
+				}
+			case float64:
+				if f, ok := existing.Val.(*point.Field_F); ok {
+					f.F = val
+					existing.Type = point.UNSPECIFIED
+					existing.Unit = ""
+					existing.Description = ""
+					return
+				}
+			case bool:
+				if f, ok := existing.Val.(*point.Field_B); ok {
+					f.B = val
+					existing.Type = point.UNSPECIFIED
+					existing.Unit = ""
+					existing.Description = ""
+					return
+				}
+			}
+		}
+		kvs[idx] = newPointField(k, v, asTag)
+		return
 	}
+
+	kvs = append(kvs, newPointField(k, v, asTag))
 	pp.pt.PBPoint().Fields = kvs
 }
 
@@ -387,7 +504,25 @@ func normalVal(v any, conv2Str bool, allowComposite bool) (any, ast.DType) {
 
 func Conv2String(v any, dtype ast.DType) (string, error) {
 	switch dtype { //nolint:exhaustive
-	case ast.Int, ast.Float, ast.Bool, ast.String:
+	case ast.String:
+		if s, ok := v.(string); ok {
+			return s, nil
+		}
+		return cast.ToString(v), nil
+	case ast.Int:
+		if i, ok := v.(int64); ok {
+			return strconv.FormatInt(i, 10), nil
+		}
+		return cast.ToString(v), nil
+	case ast.Float:
+		if f, ok := v.(float64); ok {
+			return strconv.FormatFloat(f, 'f', -1, 64), nil
+		}
+		return cast.ToString(v), nil
+	case ast.Bool:
+		if b, ok := v.(bool); ok {
+			return strconv.FormatBool(b), nil
+		}
 		return cast.ToString(v), nil
 	case ast.List, ast.Map:
 		res, err := json.Marshal(v)
@@ -402,9 +537,15 @@ func Conv2String(v any, dtype ast.DType) (string, error) {
 func NewPlPt(cat point.Category, name string,
 	tags map[string]string, fields map[string]any, ptTime time.Time,
 ) PlInputPt {
-	kvs := point.NewKVs(fields)
+	kvs := make(point.KVs, 0, len(tags)+len(fields))
 	for k, v := range tags {
-		kvs = kvs.SetTag(k, v)
+		kvs = append(kvs, newPointField(k, v, true))
+	}
+	for k, v := range fields {
+		if _, isTag := tags[k]; isTag {
+			continue
+		}
+		kvs = append(kvs, newPointField(k, v, false))
 	}
 
 	opt := utils.PtCatOption(cat)

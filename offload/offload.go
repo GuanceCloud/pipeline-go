@@ -157,33 +157,40 @@ func (offload *OffloadWorker) sendOrCache(s uint64, cat point.Category, cache []
 		cache = append(cache, ptsInput...)
 
 	case diff == len(ptsInput):
-		// append and send
-		cache = append(cache, ptsInput...)
-		if err := offload.sender.Send(s, cat, cache); err != nil {
-			l.Errorf("offload send failed: %w", err)
+		if len(cache) == 0 {
+			if err := offload.sender.Send(s, cat, ptsInput[:ptsBuf:ptsBuf]); err != nil {
+				l.Errorf("offload send failed: %w", err)
+			}
+		} else {
+			// append and send
+			cache = append(cache, ptsInput...)
+			if err := offload.sender.Send(s, cat, cache); err != nil {
+				l.Errorf("offload send failed: %w", err)
+			}
+			// new slice
+			cache = make([]*point.Point, 0, ptsBuf)
 		}
-		// new slice
-		cache = make([]*point.Point, 0, ptsBuf)
 		s++
 
 	case diff < len(ptsInput):
-		cache = append(cache, ptsInput[:diff]...)
-		if err := offload.sender.Send(s, cat, cache); err != nil {
-			l.Errorf("offload send failed: %w", err)
-		}
-		cache = make([]*point.Point, 0, ptsBuf)
-
-		ptsInput = ptsInput[diff:]
-		for i := 0; i < len(ptsInput)/ptsBuf; i++ {
-			cache = append(cache, ptsInput[i*ptsBuf:(i+1)*ptsBuf]...)
+		if len(cache) > 0 {
+			cache = append(cache, ptsInput[:diff]...)
 			if err := offload.sender.Send(s, cat, cache); err != nil {
 				l.Errorf("offload send failed: %w", err)
 			}
 			cache = make([]*point.Point, 0, ptsBuf)
+			ptsInput = ptsInput[diff:]
 		}
 
-		if i := len(ptsInput) % ptsBuf; i > 0 {
-			cache = append(cache, ptsInput[len(ptsInput)-i:]...)
+		for len(ptsInput) >= ptsBuf {
+			if err := offload.sender.Send(s, cat, ptsInput[:ptsBuf:ptsBuf]); err != nil {
+				l.Errorf("offload send failed: %w", err)
+			}
+			ptsInput = ptsInput[ptsBuf:]
+		}
+
+		if len(ptsInput) > 0 {
+			cache = append(cache, ptsInput...)
 		}
 		s++
 	}

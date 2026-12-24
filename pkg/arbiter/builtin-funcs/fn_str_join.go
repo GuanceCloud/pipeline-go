@@ -41,23 +41,52 @@ func FnStrJoinCheck(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlErr
 }
 
 func FnStrJoin(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
-	val, err := runtimev2.GetParamList(ctx, funcExpr, FnDeleteDesc.Params, 0)
+	val, err := runtimev2.GetParamList(ctx, funcExpr, FnStrJoinDesc.Params, 0)
 	if err != nil {
 		return err
 	}
-	sep, err := runtimev2.GetParamString(ctx, funcExpr, FnDeleteDesc.Params, 1)
+	sep, err := runtimev2.GetParamString(ctx, funcExpr, FnStrJoinDesc.Params, 1)
 	if err != nil {
 		return err
 	}
 
-	var li []string
+	var (
+		firstStr string
+		totalLen int
+		count    int
+	)
 	for _, v := range val {
-		if v, ok := v.(string); ok {
-			li = append(li, v)
+		if s, ok := v.(string); ok {
+			if count == 0 {
+				firstStr = s
+			}
+			totalLen += len(s)
+			count++
 		}
 	}
 
-	r := strings.Join(li, sep)
+	var r string
+	switch count {
+	case 0:
+		r = ""
+	case 1:
+		r = firstStr
+	default:
+		var b strings.Builder
+		b.Grow(totalLen + (count-1)*len(sep))
+		wrote := false
+		for _, v := range val {
+			if s, ok := v.(string); ok {
+				if wrote {
+					b.WriteString(sep)
+				}
+				b.WriteString(s)
+				wrote = true
+			}
+		}
+		r = b.String()
+	}
+
 	ctx.Regs.ReturnAppend(runtimev2.V{
 		V: r,
 		T: ast.String,

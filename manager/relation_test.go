@@ -254,3 +254,103 @@ func TestRelationUpdateAndQueryConcurrent(t *testing.T) {
 	default:
 	}
 }
+
+func TestRelationExactOnlyMissNoAlloc(t *testing.T) {
+	rel := make(map[string]string, 1000)
+	for i := 0; i < 1000; i++ {
+		rel[fmt.Sprintf("exact-source-%04d", i)] = fmt.Sprintf("script-%04d.p", i)
+	}
+
+	rl := NewPipelineRelation()
+	rl.UpdateRelation(1, map[point.Category]map[string]string{
+		point.Logging: rel,
+	})
+
+	name, ok := rl.Query(point.Logging, "exact-source-0500")
+	assert.True(t, ok)
+	assert.Equal(t, "script-0500.p", name)
+
+	name, ok = rl.Query(point.Logging, "missing-source")
+	assert.False(t, ok)
+	assert.Equal(t, "", name)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = rl.Query(point.Logging, "missing-source")
+	})
+	assert.Equal(t, float64(0), allocs)
+}
+
+func TestRelationCacheEvictionAboveLimit(t *testing.T) {
+	rl := NewPipelineRelation()
+	rl.UpdateRelation(1, map[point.Category]map[string]string{
+		point.Logging: {
+			"svc-*": "svc.p",
+		},
+	})
+
+	// Fill well past the 4096 cache capacity.
+	for i := 0; i < 6000; i++ {
+		name, ok := rl.Query(point.Logging, fmt.Sprintf("svc-item-%05d", i))
+		assert.True(t, ok)
+		assert.Equal(t, "svc.p", name)
+	}
+
+	// Newly queried hot key after 4096 must be cached (not permanently locked out).
+	hotKey := "svc-new-hot-key-99999"
+	name, ok := rl.Query(point.Logging, hotKey)
+	assert.True(t, ok)
+	assert.Equal(t, "svc.p", name)
+
+	state := rl.loadState()
+	assert.NotNil(t, state)
+	cached, hit := state.cache.Load(point.Logging, hotKey)
+	assert.True(t, hit)
+	assert.True(t, cached.ok)
+	assert.Equal(t, "svc.p", cached.name)
+}
+
+func TestLiteralAnchorDeduplication(t *testing.T) {
+	rel := make(map[string]string, 50)
+	for i := 0; i < 50; i++ {
+		rel[fmt.Sprintf("*sharedanchor*%02d*", i)] = fmt.Sprintf("r-%02d.p", i)
+	}
+	idx := buildLiteralAnchorIndex(rel)
+	assert.Equal(t, 1, len(idx.anchorRules))
+	assert.Equal(t, 50, len(idx.anchorRules[0]))
+
+	name, ok := idx.query("xx-sharedanchor-yy-25-zz")
+	assert.True(t, ok)
+	assert.Equal(t, "r-25.p", name)
+}
+
+func TestRelationWildcardUnicodeAndASCII(t *testing.T) {
+	rl := NewPipelineRelation()
+	rl.UpdateRelation(1, map[point.Category]map[string]string{
+		point.Logging: {
+			"日志-*":     "zh-prefix.p",
+			"*-错误":     "zh-suffix.p",
+			"*中文*服务*":  "zh-anchor.p",
+			"svc-??":   "ascii-q.p",
+			"svc-*-ok": "ascii-star.p",
+		},
+	})
+
+	cases := []struct {
+		src  string
+		want string
+		ok   bool
+	}{
+		{"日志-abc", "zh-prefix.p", true},
+		{"app-错误", "zh-suffix.p", true},
+		{"aa中文bb服务cc", "zh-anchor.p", true},
+		{"svc-ab", "ascii-q.p", true},
+		{"svc-prod-ok", "ascii-star.p", true},
+		{"svc-中文", "ascii-q.p", true},
+		{"nomatch", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := rl.Query(point.Logging, tc.src)
+		assert.Equal(t, tc.ok, ok, tc.src)
+		assert.Equal(t, tc.want, got, tc.src)
+	}
+}

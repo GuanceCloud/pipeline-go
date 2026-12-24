@@ -65,3 +65,24 @@ func TestParseIPCIDR(t *testing.T) {
 		}
 	}
 }
+
+func TestParseIPCIDRBoundsAndEdgeCases(t *testing.T) {
+	bits, err := ParseIPCIDR("1.0.0.0/0")
+	assert.NoError(t, err)
+	assert.Equal(t, "", bits)
+
+	bits, err = ParseIPCIDR("1.2.3.4")
+	assert.NoError(t, err)
+	assert.Equal(t, 32, len(bits))
+
+	for _, invalid := range []string{
+		"1.0.0.0/-1",
+		"1.0.0.0/33",
+		"-1.0.0.0/24",
+		"1.0.0.0/24/1",
+		"2001:db8::1/64",
+	} {
+		_, err := ParseIPCIDR(invalid)
+		assert.Error(t, err, invalid)
+	}
+}

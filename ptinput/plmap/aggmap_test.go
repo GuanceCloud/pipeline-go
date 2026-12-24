@@ -6,6 +6,7 @@
 package plmap
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -153,4 +154,24 @@ func TestAggMetric(t *testing.T) {
 			assert.Equal(t, tc.o, v.Value())
 		})
 	}
+}
+
+func TestAggBucketsCreateBucketConcurrent(t *testing.T) {
+	buks := NewAggBkt(nil, nil)
+	defer buks.StopAllBukScanner()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				buks.CreateBucket(point.Metric, "shared_bucket", 0, 100, false, map[string]string{"env": "prod"})
+				buk, ok := buks.GetBucket(point.Metric, "shared_bucket")
+				assert.True(t, ok)
+				assert.NotNil(t, buk)
+			}
+		}()
+	}
+	wg.Wait()
 }

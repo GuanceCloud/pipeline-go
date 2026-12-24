@@ -9,15 +9,110 @@ import (
 	"math"
 )
 
+func queryFirst(index map[string]map[any][]int,
+	keys []string, values []any,
+) (int, bool) {
+	n := len(keys)
+	if n != len(values) || n == 0 {
+		return 0, false
+	}
+
+	if n == 1 {
+		m, ok := index[keys[0]]
+		if !ok {
+			return 0, false
+		}
+		dIdxs := m[values[0]]
+		if len(dIdxs) == 0 {
+			return 0, false
+		}
+		return dIdxs[0], true
+	}
+
+	var tmpBuf [4][]int
+	tmp := tmpBuf[:0]
+	var startDataIdxs []int
+
+	headerDataIdx := 0
+	tailDataIdx := math.MaxInt
+
+	for kIdx, key := range keys {
+		m, ok := index[key]
+		if !ok {
+			return 0, false
+		}
+		dIdxs := m[values[kIdx]]
+		lenDIdxs := len(dIdxs)
+		if lenDIdxs == 0 {
+			return 0, false
+		}
+		if dIdxs[0] > headerDataIdx {
+			headerDataIdx = dIdxs[0]
+		}
+		if dIdxs[lenDIdxs-1] < tailDataIdx {
+			tailDataIdx = dIdxs[lenDIdxs-1]
+		}
+		if headerDataIdx > tailDataIdx {
+			return 0, false
+		}
+
+		if len(startDataIdxs) == 0 {
+			startDataIdxs = dIdxs
+		} else if len(dIdxs) < len(startDataIdxs) {
+			tmp = append(tmp, startDataIdxs)
+			startDataIdxs = dIdxs
+		} else {
+			tmp = append(tmp, dIdxs)
+		}
+	}
+
+	for _, idx := range startDataIdxs {
+		if idx < headerDataIdx {
+			continue
+		}
+		if idx > tailDataIdx {
+			break
+		}
+
+		flag := true
+		for _, idxs := range tmp {
+			if _, ok := binSearch(idxs, idx); !ok {
+				flag = false
+				break
+			}
+		}
+		if flag {
+			return idx, true
+		}
+	}
+	return 0, false
+}
+
 func query(index map[string]map[any][]int,
 	keys []string, values []any, count int,
 ) ([]int, bool) {
-	if len(keys) != len(values) {
+	if len(keys) != len(values) || len(keys) == 0 {
 		return nil, false
 	}
 
+	if len(keys) == 1 {
+		m, ok := index[keys[0]]
+		if !ok {
+			return nil, false
+		}
+		dIdxs := m[values[0]]
+		if len(dIdxs) == 0 {
+			return nil, false
+		}
+		if count > 0 && count < len(dIdxs) {
+			return dIdxs[:count], true
+		}
+		return dIdxs, true
+	}
+
 	// index 数据索引递增排序
-	tmp := [][]int{}
+	var tmpBuf [4][]int
+	tmp := tmpBuf[:0]
 
 	// key 中结果数量最少的
 	var startDataIdxs []int
@@ -58,6 +153,10 @@ func query(index map[string]map[any][]int,
 				tmp = append(tmp, dIdxs)
 			}
 		}
+	}
+
+	if headerDataIdx > tailDataIdx {
+		return nil, false
 	}
 
 	var ret []int

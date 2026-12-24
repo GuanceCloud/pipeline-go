@@ -15,6 +15,11 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
 
+type compiledCIDRPrefix struct {
+	prefix netip.Prefix
+	valid  bool
+}
+
 func CIDRChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if len(funcExpr.Param) != 2 {
 		return runtime.NewRunError(ctx, fmt.Sprintf(
@@ -35,6 +40,14 @@ func CIDRChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			param1.NodeType), param1.StartPos())
 	}
 
+	if param1.NodeType == ast.TypeStringLiteral {
+		if network, err := netip.ParsePrefix(param1.StringLiteral().Val); err == nil {
+			funcExpr.PrivateData = &compiledCIDRPrefix{prefix: network, valid: true}
+		} else {
+			funcExpr.PrivateData = &compiledCIDRPrefix{valid: false}
+		}
+	}
+
 	return nil
 }
 
@@ -50,6 +63,21 @@ func CIDR(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if err != nil {
 		l.Debug(err)
 		ctx.Regs.ReturnAppend(false, ast.Bool)
+		return nil
+	}
+
+	if compiled, ok := funcExpr.PrivateData.(*compiledCIDRPrefix); ok && compiled != nil {
+		if !compiled.valid {
+			ctx.Regs.ReturnAppend(false, ast.Bool)
+			return nil
+		}
+		ip, err := netip.ParseAddr(ipAddr)
+		if err != nil {
+			l.Debug(err)
+			ctx.Regs.ReturnAppend(false, ast.Bool)
+			return nil
+		}
+		ctx.Regs.ReturnAppend(compiled.prefix.Contains(ip), ast.Bool)
 		return nil
 	}
 

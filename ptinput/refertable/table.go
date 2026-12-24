@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/goccy/go-json"
 
@@ -30,11 +31,14 @@ type PlReferTables interface {
 	Stats() *ReferTableStats
 }
 
+type referTablesSnapshot struct {
+	tables     map[string]*referTable
+	tablesName []string
+}
+
 type PlReferTablesInMemory struct {
-	tables       map[string]*referTable
-	tablesName   []string
-	updateMutex  sync.Mutex
-	queryRWmutex sync.RWMutex
+	snapshot    atomic.Pointer[referTablesSnapshot]
+	updateMutex sync.Mutex
 }
 
 type ReferTableStats struct {
@@ -45,30 +49,29 @@ type ReferTableStats struct {
 func (plrefer *PlReferTablesInMemory) Query(tableName string, colName []string, colValue []any,
 	kGet []string,
 ) (map[string]any, bool) {
-	plrefer.queryRWmutex.RLock()
-	defer plrefer.queryRWmutex.RUnlock()
-
-	var table *referTable
-
 	if tableName == "" {
 		return nil, false
 	}
 
-	table = plrefer.tables[tableName]
+	snap := plrefer.snapshot.Load()
+	if snap == nil {
+		return nil, false
+	}
+
+	table := snap.tables[tableName]
 	if table == nil {
 		return nil, false
 	}
 
-	var row []any
-	if allRow, ok := query(table.index, colName, colValue, 1); ok {
-		row = table.RowData[allRow[0]]
-	} else {
+	rowIdx, ok := queryFirst(table.index, colName, colValue)
+	if !ok {
 		return nil, false
 	}
+	row := table.RowData[rowIdx]
 
-	result := map[string]any{}
-
+	var result map[string]any
 	if len(kGet) != 0 {
+		result = make(map[string]any, len(kGet))
 		for _, key := range kGet {
 			cIdx, ok := table.colIndex[key]
 			if !ok {
@@ -77,6 +80,7 @@ func (plrefer *PlReferTablesInMemory) Query(tableName string, colName []string, 
 			result[key] = row[cIdx]
 		}
 	} else {
+		result = make(map[string]any, len(table.colIndex))
 		for k, v := range table.colIndex {
 			result[k] = row[v]
 		}
@@ -99,8 +103,8 @@ func (plrefer *PlReferTablesInMemory) updateAllContext(ctx context.Context, tabl
 	plrefer.updateMutex.Lock()
 	defer plrefer.updateMutex.Unlock()
 
-	refTableMap := map[string]*referTable{}
-	tablesName := []string{}
+	refTableMap := make(map[string]*referTable, len(tables))
+	tablesName := make([]string, 0, len(tables))
 	for idx := range tables {
 		table := tables[idx]
 		if err := table.buildTableIndexContext(ctx); err != nil {
@@ -112,26 +116,31 @@ func (plrefer *PlReferTablesInMemory) updateAllContext(ctx context.Context, tabl
 		}
 	}
 
-	plrefer.queryRWmutex.Lock()
-	defer plrefer.queryRWmutex.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	plrefer.tables = refTableMap
-	plrefer.tablesName = tablesName
+	plrefer.snapshot.Store(&referTablesSnapshot{
+		tables:     refTableMap,
+		tablesName: tablesName,
+	})
 	return nil
 }
 
 func (plrefer *PlReferTablesInMemory) Stats() *ReferTableStats {
-	plrefer.queryRWmutex.RLock()
-	defer plrefer.queryRWmutex.RUnlock()
+	snap := plrefer.snapshot.Load()
+	if snap == nil {
+		return &ReferTableStats{}
+	}
 
-	tableStats := ReferTableStats{}
-	for _, name := range plrefer.tablesName {
+	tableStats := ReferTableStats{
+		Name: make([]string, 0, len(snap.tablesName)),
+		Row:  make([]int, 0, len(snap.tablesName)),
+	}
+	for _, name := range snap.tablesName {
 		tableStats.Name = append(tableStats.Name, name)
 
 		tableStats.Row = append(tableStats.Row,
-			len(plrefer.tables[name].RowData))
+			len(snap.tables[name].RowData))
 	}
 
 	return &tableStats

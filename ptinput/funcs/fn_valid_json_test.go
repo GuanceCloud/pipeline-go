@@ -98,3 +98,35 @@ func TestValidJson(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkValidJSON(b *testing.B) {
+	runner, err := NewTestingRunner(`add_key("is_valid", valid_json(_))`)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	const validPayload = `{"a":{"first":[2.2,1.1],"ff":"[2.2, 1.1]","second":2,"third":"aBC","forth":true},"age":47,"service":"api","status":"ok","trace_id":"abc123"}`
+	const invalidPayload = `{"a"??:{"first":[2.2,1.1],"age":47}`
+
+	b.Run("valid", func(b *testing.B) {
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": validPayload}, time.Now())
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if errR := runScript(runner, pt); errR != nil {
+				b.Fatal(errR)
+			}
+		}
+	})
+
+	b.Run("invalid", func(b *testing.B) {
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": invalidPayload}, time.Now())
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if errR := runScript(runner, pt); errR != nil {
+				b.Fatal(errR)
+			}
+		}
+	})
+}

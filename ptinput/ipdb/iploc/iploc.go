@@ -8,9 +8,13 @@ package iploc
 
 import (
 	"bufio"
+	"encoding/binary"
 	"fmt"
+	"math/bits"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/GuanceCloud/cliutils/logger"
@@ -51,8 +55,9 @@ func InitLog() {
 }
 
 type IPloc struct {
-	db    DB
-	ispDB map[string]string
+	db         DB
+	ispPrefix  [33]map[uint32]string
+	ispLenMask uint64
 }
 
 func NewIPLoc(dir string, config map[string]string) *IPloc {
@@ -75,8 +80,6 @@ func NewIPLoc(dir string, config map[string]string) *IPloc {
 	if err := iploc.loadIPLib(filepath.Join(dir, iplocFile)); err != nil {
 		l.Warnf("iploc load ip lib error: %s", err.Error())
 	}
-
-	iploc.ispDB = map[string]string{}
 
 	if err := iploc.loadISP(filepath.Join(dir, ispFile)); err != nil {
 		l.Warnf("isp file load error: %s", err.Error())
@@ -107,7 +110,8 @@ func (iploc *IPloc) Init(dataDir string, config map[string]string) {
 		l.Warnf("iploc load ip lib error: %s", err.Error())
 	}
 
-	iploc.ispDB = map[string]string{}
+	iploc.ispPrefix = [33]map[uint32]string{}
+	iploc.ispLenMask = 0
 
 	if err := iploc.loadISP(filepath.Join(ipdbDir, ispFile)); err != nil {
 		l.Warnf("isp file load error: %s", err.Error())
@@ -130,8 +134,36 @@ func (iploc *IPloc) loadIPLib(f string) error {
 	return nil
 }
 
+func parseIPv4PrefixKey(ipCidr string) (uint32, int, bool) {
+	ipPart, maskPart, hasSlash := strings.Cut(ipCidr, "/")
+	prefixLen := 32
+	if hasSlash {
+		if strings.IndexByte(maskPart, '/') >= 0 {
+			return 0, 0, false
+		}
+		n, err := strconv.Atoi(maskPart)
+		if err != nil || n < 1 || n > 32 {
+			return 0, 0, false
+		}
+		prefixLen = n
+	}
+
+	addr, err := netip.ParseAddr(ipPart)
+	if err != nil || !addr.Is4() {
+		return 0, 0, false
+	}
+	b := addr.As4()
+	ipU32 := binary.BigEndian.Uint32(b[:])
+	mask := ^uint32(0) << (32 - prefixLen)
+	return ipU32 & mask, prefixLen, true
+}
+
 func (iploc *IPloc) loadISP(f string) error {
-	m := make(map[string]string)
+	var (
+		prefixes  [33]map[uint32]string
+		lenMask   uint64
+		ruleCount int
+	)
 
 	if !utils.FileExist(f) {
 		l.Warnf("%v not found", f)
@@ -152,16 +184,26 @@ func (iploc *IPloc) loadISP(f string) error {
 			continue
 		}
 
-		ipBitStr, err := ipdb.ParseIPCIDR(contents[0])
-		if err != nil {
+		maskedIP, prefixLen, ok := parseIPv4PrefixKey(contents[0])
+		if !ok {
 			continue
 		}
-		m[ipBitStr] = contents[1]
+		m := prefixes[prefixLen]
+		if m == nil {
+			m = make(map[uint32]string)
+			prefixes[prefixLen] = m
+		}
+		if _, exists := m[maskedIP]; !exists {
+			ruleCount++
+		}
+		m[maskedIP] = contents[1]
+		lenMask |= uint64(1) << prefixLen
 	}
 
-	if len(m) != 0 {
-		iploc.ispDB = m
-		l.Infof("found new %d rules", len(m))
+	if ruleCount != 0 {
+		iploc.ispPrefix = prefixes
+		iploc.ispLenMask = lenMask
+		l.Infof("found new %d rules", ruleCount)
 	} else {
 		l.Infof("no rules founded")
 	}
@@ -170,14 +212,23 @@ func (iploc *IPloc) loadISP(f string) error {
 }
 
 func (iploc *IPloc) SearchIsp(ip string) string {
-	if len(iploc.ispDB) == 0 {
+	if iploc.ispLenMask == 0 {
 		return "unknown"
 	}
 
-	for i := 32; i > 0; i-- {
-		ipCidr := fmt.Sprintf("%s/%v", ip, i)
-		ipBitStr, _ := ipdb.ParseIPCIDR(ipCidr)
-		if v, ok := iploc.ispDB[ipBitStr]; ok {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || !addr.Is4() {
+		return "unknown"
+	}
+	b := addr.As4()
+	ipU32 := binary.BigEndian.Uint32(b[:])
+
+	remaining := iploc.ispLenMask
+	for remaining != 0 {
+		prefixLen := bits.Len64(remaining) - 1
+		remaining &^= uint64(1) << prefixLen
+		mask := ^uint32(0) << (32 - prefixLen)
+		if v, ok := iploc.ispPrefix[prefixLen][ipU32&mask]; ok {
 			return v
 		}
 	}
