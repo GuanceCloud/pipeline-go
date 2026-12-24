@@ -57,6 +57,11 @@ func ParseIPCIDR(ipCidr string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if cidrLen < 0 || cidrLen > 32 {
+			return "", fmt.Errorf("invalid cidr length: %s", ipCidrs[1])
+		}
+	} else if len(ipCidrs) > 2 {
+		return "", fmt.Errorf("invalid ip cidr: %s", ipCidr)
 	}
 
 	ipBytes := strings.Split(ipCidrs[0], ".")
@@ -69,7 +74,7 @@ func ParseIPCIDR(ipCidr string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if ip >= int64(len(BitConvTemplate)) {
+		if ip < 0 || ip >= int64(len(BitConvTemplate)) {
 			return "", fmt.Errorf("invalid ip number: %s", ipByteStr)
 		}
 		if cidrLen >= 8 {

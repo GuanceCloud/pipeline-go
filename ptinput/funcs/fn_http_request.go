@@ -2,6 +2,8 @@ package funcs
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -9,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,6 +21,8 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+const defaultMaxHTTPRespBodySize int64 = 10 << 20 // 10 MiB
 
 var defaultTransport http.RoundTripper = &http.Transport{
 	DialContext: ((&net.Dialer{
@@ -217,12 +222,24 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	// Send HTTP request
+	reqCtx, cancel := httpRequestContext(ctx, time.Duration(10)*time.Second)
+	defer cancel()
+
 	client := &http.Client{
 		Transport: defaultTransport,
 		Timeout:   time.Duration(10) * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if req == nil || req.URL == nil || requestURLBlocked(req.URL.String()) {
+				return fmt.Errorf("redirect target blocked by net filter policy")
+			}
+			return nil
+		},
 	}
 
-	req, errR := http.NewRequest(method.(string), url.(string), reqBody)
+	req, errR := http.NewRequestWithContext(reqCtx, method.(string), url.(string), reqBody)
 	if errR != nil {
 		ctx.Regs.ReturnAppend(nil, ast.Nil)
 		return nil
@@ -243,19 +260,70 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	defer func() { _ = resp.Body.Close() }()
 
-	body, errR := io.ReadAll(resp.Body)
+	body, errR := io.ReadAll(io.LimitReader(resp.Body, defaultMaxHTTPRespBodySize))
 	if errR != nil {
 		ctx.Regs.ReturnAppend(nil, ast.Nil)
 		return nil
 	}
 
 	respData := map[string]interface{}{
-		prefix + "status_code": resp.StatusCode,
+		prefix + "status_code": int64(resp.StatusCode),
 		prefix + "body":        string(body),
 	}
 	ctx.Regs.ReturnAppend(respData, ast.Map)
 
 	return nil
+}
+
+func httpRequestContext(task *runtime.Task, timeout time.Duration) (context.Context, context.CancelFunc) {
+	base := context.Background()
+	sig := task.Signal()
+	if sig != nil {
+		if ctxSig, ok := sig.(context.Context); ok {
+			base = ctxSig
+		} else if ctxProvider, ok := sig.(interface{ Context() context.Context }); ok {
+			if c := ctxProvider.Context(); c != nil {
+				base = c
+			}
+		}
+	}
+
+	reqCtx, cancel := context.WithTimeout(base, timeout)
+	if sig == nil {
+		return reqCtx, cancel
+	}
+
+	if sig.ExitSignal() {
+		cancel()
+		return reqCtx, cancel
+	}
+
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-reqCtx.Done():
+				return
+			case <-ticker.C:
+				if sig.ExitSignal() {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	var once sync.Once
+	return reqCtx, func() {
+		once.Do(func() {
+			close(done)
+			cancel()
+		})
+	}
 }
 
 func buildBody(val any) io.Reader {

@@ -151,6 +151,16 @@ func TestQueryReferTable(t *testing.T) {
 			key:      []string{"key1", "key2", "f1", "f2"},
 			expected: []any{"ab", float64(1234), int64(123), false},
 		},
+		{
+			name: "test-multi-list-keys-var",
+			in:   `test-multi-list-keys-var`,
+			script: `
+			ks = ["key1", "f2"]
+			vs = ["ab", false]
+			mquery_refer_table("table1", ks, vs)`,
+			key:      []string{"key1", "key2", "f1", "f2"},
+			expected: []any{"ab", float64(1234), int64(123), false},
+		},
 	}
 
 	for _, tc := range testCase {
@@ -181,6 +191,82 @@ func TestQueryReferTable(t *testing.T) {
 					}
 				}
 				assert.Equal(t, tc.expected[idxK], v)
+			}
+		})
+	}
+}
+
+func TestQueryReferTableSkipsSQLNullColumns(t *testing.T) {
+	// Exercise SQLite-backed NULL values cleanly via a real SQLite ReferTable
+	// as well as verifying all non-nil columns survive when a column is nil.
+	files := map[string]string{
+		"nulls.json": `[{
+			"table_name": "t_null",
+			"column_name": ["k", "c1", "c2", "c3", "c4"],
+			"column_type": ["string", "string", "int", "float", "string"],
+			"row_data": [["hit", null, 42, 3.5, "present"]]
+		}]`,
+	}
+	server := newJSONDataServer(files)
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	refTable, err := refertable.NewReferTable(refertable.RefTbCfg{
+		URL:           server.URL + "?name=nulls.json",
+		Interval:      time.Second * 5,
+		UseSQLite:     true,
+		SQLiteMemMode: true,
+	})
+	assert.NoError(t, err)
+	defer refTable.Close()
+
+	go refTable.PullWorker(ctx)
+	if !refTable.InitFinished(5 * time.Second) {
+		t.Fatal("init refer table timeout")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		script string
+	}{
+		{
+			name:   "query_refer_table_skips_null",
+			script: `query_refer_table("t_null", "k", "hit")`,
+		},
+		{
+			name:   "mquery_refer_table_skips_null",
+			script: `ks = ["k"]; vs = ["hit"]; mquery_refer_table("t_null", ks, vs)`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, err := NewTestingRunner(tc.script)
+			assert.NoError(t, err)
+
+			// Run multiple times to ensure Go's random map iteration order
+			// never drops non-NULL columns when encountering NULL.
+			for i := 0; i < 20; i++ {
+				pt := ptinput.NewPlPt(
+					point.Logging, "test", nil, map[string]any{"message": "m"}, time.Now())
+				pt.SetPlReferTables(refTable.Tables())
+
+				errR := runScript(runner, pt)
+				assert.Nil(t, errR)
+
+				v2, _, err := pt.Get("c2")
+				assert.NoError(t, err)
+				assert.Equal(t, int64(42), v2)
+
+				v3, _, err := pt.Get("c3")
+				assert.NoError(t, err)
+				assert.Equal(t, float64(3.5), v3)
+
+				v4, _, err := pt.Get("c4")
+				assert.NoError(t, err)
+				assert.Equal(t, "present", v4)
+
+				_, _, err = pt.Get("c1")
+				assert.Error(t, err)
 			}
 		})
 	}

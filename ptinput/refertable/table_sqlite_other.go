@@ -41,6 +41,9 @@ func (p *PlReferTablesSqlite) Close() error {
 }
 
 func (p *PlReferTablesSqlite) Query(tableName string, colName []string, colValue []any, kGet []string) (map[string]any, bool) {
+	if len(colName) != len(colValue) {
+		return nil, false
+	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if p.db == nil {
@@ -146,34 +149,92 @@ func (p *PlReferTablesSqlite) updateAllContext(ctx context.Context, tables []ref
 	}()
 
 	// Drop deprecated tables.
+	// Execute statements with context.Background() and check ctx.Err()
+	// explicitly so modernc.org/sqlite never spawns interruptOnDone
+	// goroutines that can race with tx.Rollback() and corrupt :memory:.
 	for _, t := range p.tableNames {
-		dropStmt := fmt.Sprintf("DROP TABLE IF EXISTS %s", t)
-		if _, err := tx.ExecContext(ctx, dropStmt); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dropStmt := fmt.Sprintf("DROP TABLE IF EXISTS %s", quoteSQLiteIdent(t))
+		if _, err := tx.Exec(dropStmt); err != nil {
 			return fmt.Errorf("failed to execute '%s': %w", dropStmt, err)
 		}
 	}
 	for _, t := range tables {
-		dropStmt := fmt.Sprintf("DROP TABLE IF EXISTS %s", t.TableName)
-		if _, err := tx.ExecContext(ctx, dropStmt); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dropStmt := fmt.Sprintf("DROP TABLE IF EXISTS %s", quoteSQLiteIdent(t.TableName))
+		if _, err := tx.Exec(dropStmt); err != nil {
 			return fmt.Errorf("failed to execute '%s': %w", dropStmt, err)
 		}
 	}
 
 	// Create new tables.
 	for i := range tables {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		createStmt := buildCreateTableStmt(&tables[i])
-		if _, err := tx.ExecContext(ctx, createStmt); err != nil {
+		if _, err := tx.Exec(createStmt); err != nil {
 			return fmt.Errorf("failed to execute '%s': %w", createStmt, err)
 		}
 	}
 
-	// Insert tuples into these tables.
+	// Insert tuples into these tables using a single prepared statement per table.
 	for i := range tables {
-		insertStmt := buildInsertIntoStmts(&tables[i])
-		for j := 0; j < len(tables[i].RowData); j++ {
-			if _, err := tx.ExecContext(ctx, insertStmt, tables[i].RowData[j]...); err != nil {
-				return fmt.Errorf("failed to execute '%s' with params %v: %w", insertStmt, tables[i].RowData[j], err)
+		if err := insertTableRows(ctx, tx, &tables[i]); err != nil {
+			return err
+		}
+	}
+
+	// Create indexes on columns after bulk insert.
+	for i := range tables {
+		for colIdx, colName := range tables[i].ColumnName {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
+			idxName := fmt.Sprintf("idx_%d_%d", i, colIdx)
+			idxStmt := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)",
+				quoteSQLiteIdent(idxName),
+				quoteSQLiteIdent(tables[i].TableName),
+				quoteSQLiteIdent(colName),
+			)
+			if _, err := tx.Exec(idxStmt); err != nil {
+				return fmt.Errorf("failed to execute '%s': %w", idxStmt, err)
+			}
+		}
+	}
+
+	return ctx.Err()
+}
+
+func insertTableRows(ctx context.Context, tx *sql.Tx, table *referTable) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(table.RowData) == 0 {
+		return nil
+	}
+
+	insertStmt := buildInsertIntoStmts(table)
+	stmt, err := tx.Prepare(insertStmt)
+	if err != nil {
+		return fmt.Errorf("failed to prepare '%s': %w", insertStmt, err)
+	}
+	defer func() {
+		_ = stmt.Close()
+	}()
+
+	for j := 0; j < len(table.RowData); j++ {
+		if j&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if _, err := stmt.Exec(table.RowData[j]...); err != nil {
+			return fmt.Errorf("failed to execute '%s' with params %v: %w", insertStmt, table.RowData[j], err)
 		}
 	}
 
@@ -191,13 +252,18 @@ func (p *PlReferTablesSqlite) Stats() *ReferTableStats {
 		numRow int
 	)
 	for _, tableName := range p.tableNames {
-		if err := p.db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM %s", tableName)).Scan(&numRow); err != nil {
+		if err := p.db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM %s", quoteSQLiteIdent(tableName))).Scan(&numRow); err != nil {
 			l.Errorf("Query retuned: %v", err)
 			return nil
 		}
+		res.Name = append(res.Name, tableName)
 		res.Row = append(res.Row, numRow)
 	}
 	return &res
+}
+
+func quoteSQLiteIdent(ident string) string {
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
 }
 
 func buildSelectStmt(tableName string, colName []string, kGet []string) string {
@@ -206,32 +272,37 @@ func buildSelectStmt(tableName string, colName []string, kGet []string) string {
 	if len(kGet) == 0 {
 		items = "*"
 	} else {
-		items = strings.Join(kGet, ", ")
+		quoted := make([]string, len(kGet))
+		for i, col := range kGet {
+			quoted[i] = quoteSQLiteIdent(col)
+		}
+		items = strings.Join(quoted, ", ")
 	}
 
+	quotedTable := quoteSQLiteIdent(tableName)
 	if len(colName) > 0 {
 		var conStmt strings.Builder
 		for i, c := range colName {
 			if i != 0 {
 				conStmt.WriteString(" AND ")
 			}
-			conStmt.WriteString(c + " = ?")
+			conStmt.WriteString(quoteSQLiteIdent(c) + " = ?")
 		}
-		query = fmt.Sprintf("SELECT %s FROM %s WHERE %s", items, tableName, conStmt.String())
+		query = fmt.Sprintf("SELECT %s FROM %s WHERE %s", items, quotedTable, conStmt.String())
 	} else {
-		query = fmt.Sprintf("SELECT %s FROM %s", items, tableName)
+		query = fmt.Sprintf("SELECT %s FROM %s", items, quotedTable)
 	}
 	return query
 }
 
 func buildCreateTableStmt(table *referTable) string {
 	var res strings.Builder
-	res.WriteString("CREATE TABLE " + table.TableName + " (")
+	res.WriteString("CREATE TABLE " + quoteSQLiteIdent(table.TableName) + " (")
 	for i, colName := range table.ColumnName {
 		if i != 0 {
 			res.WriteString(", ")
 		}
-		res.WriteString(colName)
+		res.WriteString(quoteSQLiteIdent(colName))
 		res.WriteString(" " + ColType2SqliteType(table.ColumnType[i]))
 	}
 	res.WriteString(")")
@@ -240,12 +311,12 @@ func buildCreateTableStmt(table *referTable) string {
 
 func buildInsertIntoStmts(table *referTable) string {
 	var sb strings.Builder
-	sb.WriteString("INSERT INTO " + table.TableName + " (")
+	sb.WriteString("INSERT INTO " + quoteSQLiteIdent(table.TableName) + " (")
 	for i, colName := range table.ColumnName {
 		if i != 0 {
 			sb.WriteString(", ")
 		}
-		sb.WriteString(colName)
+		sb.WriteString(quoteSQLiteIdent(colName))
 	}
 	sb.WriteString(") VALUES (")
 	for i := range table.ColumnName {

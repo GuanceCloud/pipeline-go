@@ -13,6 +13,7 @@ import (
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -507,6 +508,17 @@ func TestPtKvsKeysSkipsNonStringTag(t *testing.T) {
 
 	assert.ElementsMatch(t, stringMapKeysAny(pt.Tags()), ptKvsKeyList(pt, true, false))
 	assert.ElementsMatch(t, anyMapKeysAny(pt.Fields()), ptKvsKeyList(pt, false, true))
+}
+
+func TestPtKvsKeysInvalidInputReturnsEmptyList(t *testing.T) {
+	task := &runtime.Task{}
+
+	err := ptKvsKeys(task, nil, true, true)
+	assert.Nil(t, err)
+	v, dt, gErr := task.Regs.Get(0)
+	assert.NoError(t, gErr)
+	assert.Equal(t, ast.List, dt)
+	assert.Equal(t, []any{}, v)
 }
 
 func stringMapKeysAny(m map[string]string) []any {

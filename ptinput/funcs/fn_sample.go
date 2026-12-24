@@ -50,12 +50,15 @@ func Sample(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 				"data type of the result of arithmetic expression is neither float nor int",
 				funcExpr.Param[0].StartPos())
 		}
-		p, ok := res.(float64)
-		if !ok {
+		switch p := res.(type) {
+		case float64:
+			probability = p
+		case int64:
+			probability = float64(p)
+		default:
 			return runtime.NewRunError(ctx, "failed to convert expression evaluation result to float",
 				funcExpr.Param[0].StartPos())
 		}
-		probability = p
 
 	case ast.TypeFloatLiteral:
 		probability = funcExpr.Param[0].FloatLiteral().Val
@@ -69,12 +72,11 @@ func Sample(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	if probability < 0 || probability > 1 {
 		l.Error("sampling probability should be in the range [0, 1]")
+		ctx.Regs.ReturnAppend(false, ast.Bool)
 		return nil
-		// return runtime.NewRunError(ctx,
-		// 	"sampling probability should be in the range [0, 1]", funcExpr.NamePos)
 	}
 
-	res := time.Now().UnixMicro()%100 <= int64(probability*100)
+	res := time.Now().UnixMicro()%100 < int64(probability*100)
 	ctx.Regs.ReturnAppend(res, ast.Bool)
 	return nil
 }

@@ -6,11 +6,13 @@
 package plmap
 
 import (
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAggBuckets(t *testing.T) {
@@ -153,4 +155,95 @@ func TestAggMetric(t *testing.T) {
 			assert.Equal(t, tc.o, v.Value())
 		})
 	}
+}
+
+func TestAggBucketsUploadOutsideLockAndClonesTags(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		uploaded []*point.Point
+		buks     *AggBuckets
+	)
+
+	fn := func(cat point.Category, n string, d any) error {
+		// Re-entering AggBuckets/bucket inside UploadFunc must NOT deadlock.
+		_, _ = buks.GetBucket(cat, n)
+		mu.Lock()
+		uploaded = append(uploaded, d.([]*point.Point)...)
+		mu.Unlock()
+		return nil
+	}
+
+	buks = NewAggBkt(fn, [][2]string{{"g", "gv"}})
+
+	// 1. Count-only bucket (interval <= 0): flushes on count limit AND on StopAllBukScanner.
+	constTags := map[string]string{"env": "prod"}
+	buks.CreateBucket(point.Metric, "count_only", 0, 2, false, constTags)
+	// Mutating caller's constTags after CreateBucket must not affect bucket tags.
+	constTags["env"] = "mutated"
+
+	buk, ok := buks.GetBucket(point.Metric, "count_only")
+	require.True(t, ok)
+
+	// Mismatched tagsName / tagsValue length is rejected cleanly.
+	assert.False(t, buk.AddMetric("v", "sum", []string{"t1", "t2"}, []string{"only_one"}, 1))
+
+	tagsVal := []string{"v1"}
+	assert.True(t, buk.AddMetric("v", "sum", []string{"t1"}, tagsVal, 10))
+	// Mutating caller's tagsVal slice after AddMetric must not affect aggregated point.
+	tagsVal[0] = "mutated_val"
+
+	// Second metric triggers count flush (10 + 20 = 30).
+	assert.True(t, buk.AddMetric("v", "sum", []string{"t1"}, []string{"v1"}, 20))
+	// Third metric stays buffered until StopAllBukScanner flushes count-only bucket.
+	assert.True(t, buk.AddMetric("v", "sum", []string{"t1"}, []string{"v2"}, 5))
+
+	buks.StopAllBukScanner()
+	// Calling StopAllBukScanner again must not double-flush.
+	buks.StopAllBukScanner()
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, uploaded, 2)
+
+	byT1 := map[string]*point.Point{}
+	for _, pt := range uploaded {
+		byT1[pt.MapTags()["t1"]] = pt
+	}
+	require.Contains(t, byT1, "v1")
+	require.Contains(t, byT1, "v2")
+	assert.Equal(t, "prod", byT1["v1"].MapTags()["env"])
+	assert.Equal(t, float64(30), byT1["v1"].InfluxFields()["v"])
+	assert.Equal(t, "prod", byT1["v2"].MapTags()["env"])
+	assert.Equal(t, float64(5), byT1["v2"].InfluxFields()["v"])
+}
+
+func TestAggBucketIntervalUploadOutsideLockNoDeadlock(t *testing.T) {
+	done := make(chan struct{}, 1)
+	var buks *AggBuckets
+
+	fn := func(cat point.Category, n string, d any) error {
+		if b, ok := buks.GetBucket(cat, n); ok {
+			// Acquire bucket lock inside uploadFn; deadlocks if uploadFn was invoked while holding buk.Lock().
+			b.AddMetric("f", "sum", []string{"k"}, []string{"v2"}, 1)
+		}
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+
+	buks = NewAggBkt(fn, nil)
+	buks.CreateBucket(point.Metric, "tick_bkt", 15*time.Millisecond, 0, false, nil)
+	buk, ok := buks.GetBucket(point.Metric, "tick_bkt")
+	require.True(t, ok)
+	assert.True(t, buk.AddMetric("f", "sum", []string{"k"}, []string{"v1"}, 1))
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("interval upload deadlocked or did not fire")
+	}
+
+	buks.StopAllBukScanner()
 }

@@ -161,6 +161,9 @@ func getValDtype(v any) ast.DType {
 
 func checkParams(ctx *runtime.Task, funcExpr *ast.CallExpr, paramDesc []*Param) *errchain.PlError {
 	lenP := len(paramDesc)
+	if lenP == 0 {
+		return nil
+	}
 	varP := false
 	if paramDesc[lenP-1].VariableP {
 		lenP -= 1

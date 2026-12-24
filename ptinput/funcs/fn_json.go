@@ -78,13 +78,13 @@ func JSONChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if funcExpr.Param[4] != nil {
 		switch funcExpr.Param[4].NodeType { //nolint:exhaustive
 		case ast.TypeBoolLiteral:
-			if funcExpr.Param[4].BoolLiteral().Val == lastIdxExpr {
+			if funcExpr.Param[4].BoolLiteral().Val && lastIdxExpr {
 				return runtime.NewRunError(ctx, "does not support deleting elements in the list",
 					funcExpr.Param[4].StartPos())
 			}
 		default:
 			return runtime.NewRunError(ctx, fmt.Sprintf("expect BoolLiteral, got %s",
-				funcExpr.Param[3].NodeType), funcExpr.Param[4].StartPos())
+				funcExpr.Param[4].NodeType), funcExpr.Param[4].StartPos())
 		}
 	}
 
@@ -152,7 +152,7 @@ func JSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 				deleteAfterExtract = funcExpr.Param[4].BoolLiteral().Val
 			default:
 				return runtime.NewRunError(ctx, fmt.Sprintf("expect BoolLiteral, got %s",
-					funcExpr.Param[3].NodeType), funcExpr.Param[4].StartPos())
+					funcExpr.Param[4].NodeType), funcExpr.Param[4].StartPos())
 			}
 		}
 
@@ -613,9 +613,15 @@ func gjsonResultValue(res gjson.Result) (any, ast.DType, error) {
 }
 
 func lastIsIndex(expr *ast.Node) (bool, error) {
+	if expr == nil {
+		return false, nil
+	}
 	switch expr.NodeType { //nolint:exhaustive
 	case ast.TypeAttrExpr:
-		return lastIsIndex(expr.AttrExpr().Attr)
+		if expr.AttrExpr().Attr != nil {
+			return lastIsIndex(expr.AttrExpr().Attr)
+		}
+		return lastIsIndex(expr.AttrExpr().Obj)
 	case ast.TypeIdentifier:
 		return false, nil
 	case ast.TypeIndexExpr:

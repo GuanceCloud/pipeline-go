@@ -11,7 +11,12 @@ import (
 
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
+	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb/ipip"
+	"github.com/GuanceCloud/pipeline-go/ptinput/plcache"
+	"github.com/GuanceCloud/pipeline-go/ptinput/plmap"
+	"github.com/GuanceCloud/pipeline-go/ptinput/ptwindow"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCreatePoint(t *testing.T) {
@@ -333,4 +338,77 @@ func TestCreatePoint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreatePointPropagatesContextAndErrors(t *testing.T) {
+	t.Run("propagates_parent_context_to_after_use", func(t *testing.T) {
+		pls, errs := NewTestingRunner2(map[string]string{
+			"main.p": `
+				cache_set("shared_k", "from_parent", 60)
+				create_point("sub_pt", {"t": "v"}, {"f": 1}, after_use="sub.p")
+			`,
+			"sub.p": `
+				v = cache_get("shared_k")
+				add_key("from_cache", v)
+			`,
+		})
+		require.Empty(t, errs)
+
+		cache, err := plcache.NewCache(time.Second, 10)
+		require.NoError(t, err)
+		defer cache.Stop()
+
+		buks := plmap.NewAggBkt(nil, nil)
+		defer buks.StopAllBukScanner()
+
+		winPool := ptwindow.NewManager()
+		defer winPool.Deprecated()
+
+		db := &ipip.IPIP{}
+
+		pt := ptinput.NewPlPt(point.Logging, "parent", nil, map[string]any{"message": "hi"}, time.Now())
+		pt.SetCache(cache)
+		pt.SetAggBuckets(buks)
+		pt.SetPtWinPool(winPool)
+		pt.SetIPDB(db)
+
+		errR := runScript(pls["main.p"], pt)
+		require.Nil(t, errR)
+
+		subs := pt.GetSubPoint()
+		require.Len(t, subs, 1)
+		sub := subs[0]
+
+		v, _, err := sub.Get("from_cache")
+		require.NoError(t, err)
+		assert.Equal(t, "from_parent", v)
+		assert.Equal(t, cache, sub.GetCache())
+		assert.Equal(t, buks, sub.GetAggBuckets())
+		assert.Equal(t, db, sub.GetIPDB())
+		if wp, ok := sub.(interface{ GetPtWinPool() *ptwindow.WindowPool }); ok {
+			assert.Equal(t, winPool, wp.GetPtWinPool())
+		} else {
+			t.Fatal("sub-point missing GetPtWinPool")
+		}
+	})
+
+	t.Run("non_string_name_reports_actual_type", func(t *testing.T) {
+		runner, err := NewTestingRunner(`create_point(123, {}, {})`)
+		require.NoError(t, err)
+
+		pt := ptinput.NewPlPt(point.Logging, "parent", nil, map[string]any{"message": ""}, time.Now())
+		errR := runScript(runner, pt)
+		require.NotNil(t, errR)
+		assert.Contains(t, errR.Error(), "got int64")
+	})
+
+	t.Run("propagates_stmt_runtime_error", func(t *testing.T) {
+		// cache_get(123) triggers a runtime error when evaluating tags argument.
+		runner, err := NewTestingRunner(`create_point("n1", cache_get(123), {})`)
+		require.NoError(t, err)
+
+		pt := ptinput.NewPlPt(point.Logging, "parent", nil, map[string]any{"message": ""}, time.Now())
+		errR := runScript(runner, pt)
+		require.NotNil(t, errR)
+	})
 }

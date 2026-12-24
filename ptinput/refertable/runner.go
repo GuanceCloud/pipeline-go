@@ -68,12 +68,32 @@ type ReferTable struct {
 }
 
 func NewReferTable(cfg RefTbCfg) (*ReferTable, error) {
-	ref := &ReferTable{
-		initFinished: make(chan struct{}),
-	}
-
 	if cfg.URL == "" {
 		return nil, fmt.Errorf("empty url")
+	}
+
+	scheme, err := checkURL(cfg.URL)
+	if err != nil {
+		l.Error(err)
+		return nil, err
+	}
+
+	switch scheme {
+	case SchemeHTTP, SchemeHTTPS:
+	default:
+		return nil, fmt.Errorf("unsupported scheme: %s", scheme)
+	}
+
+	if cfg.Interval < PullDuration {
+		cfg.Interval = PullDuration
+	}
+
+	ref := &ReferTable{
+		initFinished: make(chan struct{}),
+		inConfig: InConfig{
+			Interval: cfg.Interval,
+			URL:      cfg.URL,
+		},
 	}
 
 	if cfg.UseSQLite {
@@ -101,25 +121,6 @@ func NewReferTable(cfg RefTbCfg) (*ReferTable, error) {
 		ref.tables = &PlReferTablesInMemory{}
 	}
 
-	if cfg.Interval < PullDuration {
-		cfg.Interval = PullDuration
-	}
-
-	ref.inConfig.Interval = cfg.Interval
-	ref.inConfig.URL = cfg.URL
-
-	scheme, err := checkURL(ref.inConfig.URL)
-	if err != nil {
-		l.Error(err)
-		return nil, err
-	}
-
-	switch scheme {
-	case SchemeHTTP, SchemeHTTPS:
-	default:
-		return nil, fmt.Errorf("unsupported scheme: %s", scheme)
-	}
-
 	return ref, nil
 }
 
@@ -141,17 +142,26 @@ func checkURL(tableURL string) (string, error) {
 
 // InitFinished used to check init status.
 func (refT *ReferTable) InitFinished(waitTime time.Duration) bool {
-	ticker := time.NewTicker(waitTime)
-	defer ticker.Stop()
-
-	if refT.initFinished == nil {
+	if refT == nil || refT.initFinished == nil {
 		return false
 	}
+
+	if waitTime <= 0 {
+		select {
+		case <-refT.initFinished:
+			return true
+		default:
+			return false
+		}
+	}
+
+	timer := time.NewTimer(waitTime)
+	defer timer.Stop()
 
 	select {
 	case <-refT.initFinished:
 		return true
-	case <-ticker.C:
+	case <-timer.C:
 		return false
 	}
 }

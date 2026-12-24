@@ -43,6 +43,27 @@ func TestCIDR(t *testing.T) {
 			outKey: "ip_prefix",
 			fail:   false,
 		},
+		{
+			name: "ipv4_call_expr",
+			pl: `pt_kvs_set("ip", "192.0.2.233")
+			if cidr(pt_kvs_get("ip"), "192.0.2.0/24") {
+				add_key(ip_prefix, "matched")
+			}`,
+			in:       ``,
+			outKey:   "ip_prefix",
+			expected: "matched",
+			fail:     false,
+		},
+		{
+			name: "non_string_var_returns_false",
+			pl: `ip = 12345
+			if cidr(ip, "192.0.2.0/24") {
+				add_key(ip_prefix, "bad")
+			}`,
+			in:     ``,
+			outKey: "ip_prefix",
+			fail:   false,
+		},
 	}
 
 	for idx, tc := range cases {

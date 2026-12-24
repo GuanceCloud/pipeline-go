@@ -142,7 +142,7 @@ func TestPtWindow(t *testing.T) {
 				{"a", "b"},
 			},
 			expected: []string{
-				"3", "1", "2", "4", "5", "6",
+				"1", "2", "3", "4", "5", "6",
 			},
 			outkey: "message",
 		},
@@ -175,6 +175,33 @@ func TestPtWindow(t *testing.T) {
 			}
 
 			assert.Equal(t, c.expected, r)
+		})
+	}
+}
+
+func TestPtWindowInvalidParamTypesNoPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pl   string
+	}{
+		{name: "before_string", pl: `point_window("3", 3)`},
+		{name: "after_string", pl: `point_window(3, "3")`},
+		{name: "before_bool", pl: `point_window(true, 3)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, err := NewTestingRunner(tc.pl)
+			assert.NoError(t, err)
+			pt := ptinput.NewPlPt(
+				point.Logging, "test", map[string]string{"host": "a", "filepath": "b"},
+				map[string]any{"message": "hello"}, time.Now())
+			ptPool := ptwindow.NewManager()
+			defer ptPool.Deprecated()
+			pt.SetPtWinPool(ptPool)
+
+			assert.NotPanics(t, func() {
+				errR := runScript(runner, pt)
+				assert.NotNil(t, errR)
+			})
 		})
 	}
 }

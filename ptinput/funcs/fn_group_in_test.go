@@ -12,6 +12,7 @@ import (
 	"github.com/GuanceCloud/cliutils/point"
 	tu "github.com/GuanceCloud/cliutils/testutil"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
+	"github.com/GuanceCloud/platypus/pkg/ast"
 )
 
 func TestGroupIn(t *testing.T) {
@@ -107,4 +108,25 @@ func TestGroupIn(t *testing.T) {
 			t.Logf("[%d] PASS", idx)
 		})
 	}
+}
+
+func TestGroupInBoolLiteralDType(t *testing.T) {
+	runner, err := NewTestingRunner(`
+		json(_, status)
+		group_in(status, ["ok"], true, "is_ok")
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": `{"status":"ok"}`}, time.Now())
+	if errR := runScript(runner, pt); errR != nil {
+		t.Fatal(errR)
+	}
+	v, dt, err := pt.Get("is_ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tu.Equals(t, true, v)
+	tu.Equals(t, ast.Bool, dt)
 }

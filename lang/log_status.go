@@ -54,7 +54,7 @@ func normalizeStatus(status string) string {
 
 func filterByStatus(stats string, filterRule []string) bool {
 	for _, v := range filterRule {
-		if strings.ToLower(v) == stats {
+		if strings.EqualFold(v, stats) {
 			return true
 		}
 	}

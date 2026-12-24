@@ -32,7 +32,7 @@ func Test_buildCreateTableStmt(t *testing.T) {
 				ColumnName: []string{"c1", "c2"},
 				ColumnType: []string{columnTypeStr, columnTypeInt},
 			}},
-			want: "CREATE TABLE test_table (c1 TEXT, c2 INTEGER)",
+			want: `CREATE TABLE "test_table" ("c1" TEXT, "c2" INTEGER)`,
 		},
 		{
 			name: "normal",
@@ -41,7 +41,7 @@ func Test_buildCreateTableStmt(t *testing.T) {
 				ColumnName: []string{"c1", "c2"},
 				ColumnType: []string{columnTypeFloat, columnTypeBool},
 			}},
-			want: "CREATE TABLE employee (c1 REAL, c2 NUMERIC)",
+			want: `CREATE TABLE "employee" ("c1" REAL, "c2" NUMERIC)`,
 		},
 	}
 	for _, tt := range tests {
@@ -70,7 +70,7 @@ func Test_buildInsertIntoStmts(t *testing.T) {
 				ColumnType: []string{columnTypeStr, columnTypeInt},
 				RowData:    [][]any{{"fiona", 20}, {"michael", 25}},
 			}},
-			want: "INSERT INTO test_table (c1, c2) VALUES (?, ?)",
+			want: `INSERT INTO "test_table" ("c1", "c2") VALUES (?, ?)`,
 		},
 	}
 	for _, tt := range tests {
@@ -102,7 +102,7 @@ func Test_buildSelectStmt(t *testing.T) {
 				colValue:  []any{},
 				kGet:      []string{"id"},
 			},
-			want: "SELECT id FROM test_table",
+			want: `SELECT "id" FROM "test_table"`,
 		},
 		{
 			name: "normal",
@@ -112,7 +112,7 @@ func Test_buildSelectStmt(t *testing.T) {
 				colValue:  []any{50.5},
 				kGet:      []string{"id"},
 			},
-			want: "SELECT id FROM test_table WHERE weight = ?",
+			want: `SELECT "id" FROM "test_table" WHERE "weight" = ?`,
 		},
 		{
 			name: "normal",
@@ -122,7 +122,7 @@ func Test_buildSelectStmt(t *testing.T) {
 				colValue:  []any{"fiona", 21},
 				kGet:      []string{"id", "name", "age"},
 			},
-			want: "SELECT id, name, age FROM test_table WHERE name = ? AND age = ?",
+			want: `SELECT "id", "name", "age" FROM "test_table" WHERE "name" = ? AND "age" = ?`,
 		},
 	}
 
@@ -218,5 +218,70 @@ func TestPlReferTablesSqlite_query(t *testing.T) {
 				t.Errorf("PlReferTablesSqlite.query() got1 = %v, want %v", got1, tt.want1)
 			}
 		})
+	}
+}
+
+func TestPlReferTablesSqlite_StatsQuotedIdentifiersAndIndexes(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	p := &PlReferTablesSqlite{db: db}
+	defer p.Close()
+
+	tables := []referTable{
+		{
+			TableName:  `select`,
+			ColumnName: []string{"order", `a"b`},
+			ColumnType: []string{columnTypeStr, columnTypeInt},
+			RowData: [][]any{
+				{"first", int64(10)},
+				{"second", int64(20)},
+			},
+		},
+		{
+			TableName:  `my"table`,
+			ColumnName: []string{"group"},
+			ColumnType: []string{columnTypeStr},
+			RowData:    [][]any{{"g1"}},
+		},
+	}
+	if err := p.updateAll(tables); err != nil {
+		t.Fatalf("updateAll failed: %v", err)
+	}
+
+	stats := p.Stats()
+	if stats == nil {
+		t.Fatal("Stats returned nil")
+	}
+	if !reflect.DeepEqual(stats.Name, []string{`select`, `my"table`}) {
+		t.Fatalf("Stats().Name = %v, want [select my\"table]", stats.Name)
+	}
+	if !reflect.DeepEqual(stats.Row, []int{2, 1}) {
+		t.Fatalf("Stats().Row = %v, want [2 1]", stats.Row)
+	}
+
+	got, ok := p.Query(`select`, []string{"order"}, []any{"second"}, []string{"order", `a"b`})
+	if !ok {
+		t.Fatal("Query on reserved/quoted table failed")
+	}
+	if got["order"] != "second" || got[`a"b`] != int64(20) {
+		t.Fatalf("unexpected query result: %v", got)
+	}
+
+	// Mismatched column/value lengths return ok=false cleanly.
+	if _, ok := p.Query(`select`, []string{"order", `a"b`}, []any{"second"}, nil); ok {
+		t.Fatal("expected ok=false for mismatched colName/colValue lengths")
+	}
+
+	// Verify indexes were created for queried columns.
+	var idxCount int
+	if err := p.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'select'`).Scan(&idxCount); err != nil {
+		t.Fatalf("query sqlite_master failed: %v", err)
+	}
+	if idxCount != 2 {
+		t.Fatalf("expected 2 indexes on table select, got %d", idxCount)
 	}
 }

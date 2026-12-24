@@ -30,11 +30,31 @@ var l = logger.DefaultSLogger("iploc")
 
 type DB interface {
 	Get_all(ipaddress string) (ip2location.IP2Locationrecord, error)
+	Close() error
+}
+
+type ip2locDB struct {
+	db *ip2location.DB
+}
+
+func (d *ip2locDB) Get_all(ipaddress string) (ip2location.IP2Locationrecord, error) {
+	return d.db.Get_all(ipaddress)
+}
+
+func (d *ip2locDB) Close() error {
+	if d == nil || d.db == nil {
+		return nil
+	}
+	d.db.Close()
+	return nil
 }
 
 var openDB = func(f string) (DB, error) {
 	db, err := ip2location.OpenDB(f)
-	return db, err
+	if err != nil {
+		return nil, err
+	}
+	return &ip2locDB{db: db}, nil
 }
 
 const (
@@ -114,6 +134,19 @@ func (iploc *IPloc) Init(dataDir string, config map[string]string) {
 	}
 }
 
+// Close releases the underlying ip2location database handle.
+func (iploc *IPloc) Close() error {
+	if iploc == nil {
+		return nil
+	}
+	if iploc.db != nil {
+		err := iploc.db.Close()
+		iploc.db = nil
+		return err
+	}
+	return nil
+}
+
 func (iploc *IPloc) loadIPLib(f string) error {
 	if !utils.FileExist(f) {
 		l.Warnf("%v not found", f)
@@ -123,9 +156,11 @@ func (iploc *IPloc) loadIPLib(f string) error {
 	db, err := openDB(f)
 	if err != nil {
 		return err
-	} else {
-		iploc.db = db
 	}
+	if iploc.db != nil {
+		_ = iploc.db.Close()
+	}
+	iploc.db = db
 
 	return nil
 }

@@ -8,7 +8,6 @@ package funcs
 import (
 	"fmt"
 	"net/netip"
-	"reflect"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
@@ -84,8 +83,25 @@ func CIDRContains(ipAddr, prefix string) (bool, error) {
 }
 
 func getStr(ctx *runtime.Task, node *ast.Node) (string, error) {
-	if node.NodeType == ast.TypeStringLiteral {
+	if node == nil {
+		return "", fmt.Errorf("nil node")
+	}
+
+	switch node.NodeType { //nolint:exhaustive
+	case ast.TypeStringLiteral:
 		return node.StringLiteral().Val, nil
+	case ast.TypeCallExpr:
+		val, dtype, errP := runtime.RunStmt(ctx, node)
+		if errP != nil {
+			return "", errP
+		}
+		if dtype != ast.String {
+			return "", fmt.Errorf("expect string, got %s", dtype)
+		}
+		if s, ok := val.(string); ok {
+			return s, nil
+		}
+		return "", fmt.Errorf("type: %T", val)
 	}
 
 	keyName, err := getKeyName(node)
@@ -97,12 +113,12 @@ func getStr(ctx *runtime.Task, node *ast.Node) (string, error) {
 		return "", err
 	}
 	if v.DType != ast.String {
-		return "", err
+		return "", fmt.Errorf("expect string, got %s", v.DType)
 	}
 
 	if addr, ok := v.Value.(string); ok {
 		return addr, nil
 	} else {
-		return "", fmt.Errorf("type: %s", reflect.TypeOf(v.Value).String())
+		return "", fmt.Errorf("type: %T", v.Value)
 	}
 }

@@ -214,14 +214,16 @@ func TimestampHandle(value, tz string) (int64, error) {
 	timezone := time.Local
 
 	if tz != "" {
-		// parse timezone as +x or -x
+		// parse timezone as +x or -x using fixed offsets (never DST-observing cities)
 		if tz[0] == '+' || tz[0] == '-' {
-			if _, has := timezoneList[tz]; !has {
+			loc, has := fixedTimezoneLocations[tz]
+			if !has {
 				return 0, fmt.Errorf("fail to parse timezone %s", tz)
 			}
-			tz = timezoneList[tz]
-		}
-		if timezone, err = time.LoadLocation(tz); err != nil {
+			timezone = loc
+		} else if loc, has := fixedTimezoneLocations[tz]; has {
+			timezone = loc
+		} else if timezone, err = time.LoadLocation(tz); err != nil {
 			return 0, err
 		}
 	}
@@ -343,46 +345,51 @@ var monthMaps = map[string]time.Month{
 	"dec": time.December,
 }
 
-var timezoneList = map[string]string{
-	"-11":    "Pacific/Midway",
-	"-10":    "Pacific/Honolulu",
-	"-9:30":  "Pacific/Marquesas",
-	"-9":     "America/Anchorage",
-	"-8":     "America/Los_Angeles",
-	"-7":     "America/Phoenix",
-	"-6":     "America/Chicago",
-	"-5":     "America/New_York",
-	"-4":     "America/Santiago",
-	"-3:30":  "America/St_Johns",
-	"-3":     "America/Sao_Paulo",
-	"-2":     "America/Noronha",
-	"-1":     "America/Scoresbysund",
-	"+0":     "Europe/London",
-	"+1":     "Europe/Vatican",
-	"+2":     "Europe/Kiev",
-	"+3":     "Europe/Moscow",
-	"+3:30":  "Asia/Tehran",
-	"+4":     "Asia/Dubai",
-	"+4:30":  "Asia/Kabul",
-	"+5":     "Asia/Samarkand",
-	"+5:30":  "Asia/Kolkata",
-	"+5:45":  "Asia/Kathmandu",
-	"+6":     "Asia/Almaty",
-	"+6:30":  "Asia/Yangon",
-	"+7":     "Asia/Jakarta",
-	"+8":     "Asia/Shanghai",
-	"+8:45":  "Australia/Eucla",
-	"+9":     "Asia/Tokyo",
-	"+9:30":  "Australia/Darwin",
-	"+10":    "Australia/Sydney",
-	"+10:30": "Australia/Lord_Howe",
-	"+11":    "Pacific/Guadalcanal",
-	"+12":    "Pacific/Auckland",
-	"+12:45": "Pacific/Chatham",
-	"+13":    "Pacific/Apia",
-	"+14":    "Pacific/Kiritimati",
+var fixedTimezoneLocations = map[string]*time.Location{
+	"-12":    time.FixedZone("UTC-12", -12*3600),
+	"-11":    time.FixedZone("UTC-11", -11*3600),
+	"-10":    time.FixedZone("UTC-10", -10*3600),
+	"-9:30":  time.FixedZone("UTC-9:30", -(9*3600 + 30*60)),
+	"-9":     time.FixedZone("UTC-9", -9*3600),
+	"-8":     time.FixedZone("UTC-8", -8*3600),
+	"-7":     time.FixedZone("UTC-7", -7*3600),
+	"-6":     time.FixedZone("UTC-6", -6*3600),
+	"-5":     time.FixedZone("UTC-5", -5*3600),
+	"-4":     time.FixedZone("UTC-4", -4*3600),
+	"-3:30":  time.FixedZone("UTC-3:30", -(3*3600 + 30*60)),
+	"-3":     time.FixedZone("UTC-3", -3*3600),
+	"-2":     time.FixedZone("UTC-2", -2*3600),
+	"-1":     time.FixedZone("UTC-1", -1*3600),
+	"-0":     time.UTC,
+	"+0":     time.UTC,
+	"+1":     time.FixedZone("UTC+1", 1*3600),
+	"+2":     time.FixedZone("UTC+2", 2*3600),
+	"+3":     time.FixedZone("UTC+3", 3*3600),
+	"+3:30":  time.FixedZone("UTC+3:30", 3*3600+30*60),
+	"+4":     time.FixedZone("UTC+4", 4*3600),
+	"+4:30":  time.FixedZone("UTC+4:30", 4*3600+30*60),
+	"+5":     time.FixedZone("UTC+5", 5*3600),
+	"+5:30":  time.FixedZone("UTC+5:30", 5*3600+30*60),
+	"+5:45":  time.FixedZone("UTC+5:45", 5*3600+45*60),
+	"+6":     time.FixedZone("UTC+6", 6*3600),
+	"+6:30":  time.FixedZone("UTC+6:30", 6*3600+30*60),
+	"+7":     time.FixedZone("UTC+7", 7*3600),
+	"+8":     time.FixedZone("CST", 8*3600),
+	"+8:45":  time.FixedZone("UTC+8:45", 8*3600+45*60),
+	"+9":     time.FixedZone("UTC+9", 9*3600),
+	"+9:30":  time.FixedZone("UTC+9:30", 9*3600+30*60),
+	"+10":    time.FixedZone("UTC+10", 10*3600),
+	"+10:30": time.FixedZone("UTC+10:30", 10*3600+30*60),
+	"+11":    time.FixedZone("UTC+11", 11*3600),
+	"+12":    time.FixedZone("UTC+12", 12*3600),
+	"+12:45": time.FixedZone("UTC+12:45", 12*3600+45*60),
+	"+13":    time.FixedZone("UTC+13", 13*3600),
+	"+14":    time.FixedZone("UTC+14", 14*3600),
 
+	"UTC": time.UTC,
+}
+
+var timezoneList = map[string]string{
 	"CST": "Asia/Shanghai",
-	"UTC": "Europe/London",
-	// TODO: add more...
+	"UTC": "UTC",
 }

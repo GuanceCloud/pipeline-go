@@ -93,6 +93,9 @@ func BuildContryCity(csvFile, outputFile string) error {
 	}
 
 	for _, ip := range data {
+		if len(ip) < 6 {
+			continue
+		}
 		contry := ip[3]
 		province := ip[4]
 		city := ip[5]

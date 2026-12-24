@@ -38,7 +38,7 @@ func NewAggBkt(upFn UploadFunc, globalTags [][2]string) *AggBuckets {
 	return &AggBuckets{
 		uploadDataFn: upFn,
 		data:         map[point.Category]map[string]*bucket{},
-		gTags:        globalTags,
+		gTags:        append([][2]string(nil), globalTags...),
 	}
 }
 
@@ -78,13 +78,17 @@ func (a *AggBuckets) SetUploadFunc(fn UploadFunc) {
 
 func (a *AggBuckets) StopAllBukScanner() {
 	a.Lock()
-	defer a.Unlock()
-
+	var buckets []*bucket
 	for _, catBuk := range a.data {
 		for name, b := range catBuk {
-			b.stopScan()
+			buckets = append(buckets, b)
 			delete(catBuk, name)
 		}
+	}
+	a.Unlock()
+
+	for _, b := range buckets {
+		b.stopScan()
 	}
 }
 
@@ -123,8 +127,10 @@ func (g *ptsGroup) addMetric(tagsValue []string, name, action string, value any)
 
 	agg, ok := g.timeline[tagsHash]
 	if !ok {
+		clonedTags := make([]string, len(tagsValue))
+		copy(clonedTags, tagsValue)
 		agg = &aggFields{
-			tags:   tagsValue,
+			tags:   clonedTags,
 			fields: map[string]aggMetric{},
 		}
 		g.timeline[tagsHash] = agg
@@ -161,7 +167,8 @@ type bucket struct {
 	extraTags  map[string]string
 	globalTags [][2]string
 
-	stop chan struct{}
+	stop    chan struct{}
+	stopped bool
 
 	uploadFn UploadFunc
 
@@ -188,7 +195,7 @@ func (buk *bucket) startScan() {
 				if e, ok := r.(error); ok {
 					buf = append([]byte(fmt.Sprintf("%s\n", e.Error())), buf...)
 				}
-				l.Error("%s", buf)
+				l.Errorf("%s", buf)
 			}
 		}()
 
@@ -197,10 +204,13 @@ func (buk *bucket) startScan() {
 			case <-ticker.C:
 				buk.Lock()
 				pts := endAgg(buk)
-				if len(pts) > 0 && buk.uploadFn != nil {
-					_ = buk.uploadFn(buk.category, buk.bukName, pts)
-				}
+				uploadFn := buk.uploadFn
+				cat := buk.category
+				bukName := buk.bukName
 				buk.Unlock()
+				if len(pts) > 0 && uploadFn != nil {
+					_ = uploadFn(cat, bukName, pts)
+				}
 			case <-stop:
 				return
 			}
@@ -210,34 +220,62 @@ func (buk *bucket) startScan() {
 
 func (buk *bucket) stopScan() {
 	buk.Lock()
-	defer buk.Unlock()
-
-	if buk.stop == nil {
+	if buk.stopped {
+		buk.Unlock()
 		return
 	}
-	close(buk.stop)
-	buk.stop = nil
+	buk.stopped = true
+	if buk.stop != nil {
+		close(buk.stop)
+		buk.stop = nil
+	}
 
-	if buk.uploadFn != nil {
-		pts := endAgg(buk)
-		_ = buk.uploadFn(buk.category, buk.bukName, pts)
+	var pts []*point.Point
+	uploadFn := buk.uploadFn
+	cat := buk.category
+	bukName := buk.bukName
+	if uploadFn != nil {
+		pts = endAgg(buk)
+	}
+	buk.curCount = 0
+	buk.Unlock()
+
+	if len(pts) > 0 && uploadFn != nil {
+		_ = uploadFn(cat, bukName, pts)
 	}
 }
 
 func (buk *bucket) setExtraTag(extra map[string]string) {
+	var cloned map[string]string
+	if len(extra) > 0 {
+		cloned = make(map[string]string, len(extra))
+		for k, v := range extra {
+			cloned[k] = v
+		}
+	}
+
 	buk.Lock()
 	defer buk.Unlock()
 
-	buk.extraTags = extra
+	buk.extraTags = cloned
 }
 
 func (buk *bucket) AddMetric(fieldName, action string, tagsName,
 	tagsValue []string, aggField any,
 ) bool {
+	if len(tagsName) != len(tagsValue) {
+		return false
+	}
 	tagNameHash := hash.Fnv1aHash(tagsName)
 
+	var (
+		pts      []*point.Point
+		uploadFn UploadFunc
+		cat      point.Category
+		bukName  string
+	)
+
 	buk.Lock()
-	defer buk.Unlock()
 
 	if buk.by == nil {
 		buk.by = map[uint64][]string{}
@@ -248,7 +286,7 @@ func (buk *bucket) AddMetric(fieldName, action string, tagsName,
 	}
 
 	if _, ok := buk.by[tagNameHash]; !ok {
-		t := make([]string, len(tagsValue))
+		t := make([]string, len(tagsName))
 		copy(t, tagsName)
 		buk.by[tagNameHash] = t
 	}
@@ -261,21 +299,27 @@ func (buk *bucket) AddMetric(fieldName, action string, tagsName,
 		buk.group[tagNameHash] = group
 	}
 
-	if ok := group.addMetric(tagsValue, fieldName, action, aggField); ok {
-		if buk.countLimit > 0 {
-			buk.curCount++
-			if buk.curCount >= buk.countLimit {
-				if buk.uploadFn != nil {
-					pts := endAgg(buk)
-					_ = buk.uploadFn(buk.category, buk.bukName, pts)
-				}
-				buk.curCount = 0
+	added := group.addMetric(tagsValue, fieldName, action, aggField)
+	if added && buk.countLimit > 0 {
+		buk.curCount++
+		if buk.curCount >= buk.countLimit {
+			if buk.uploadFn != nil {
+				pts = endAgg(buk)
+				uploadFn = buk.uploadFn
+				cat = buk.category
+				bukName = buk.bukName
 			}
+			buk.curCount = 0
 		}
-		return true
 	}
 
-	return false
+	buk.Unlock()
+
+	if len(pts) > 0 && uploadFn != nil {
+		_ = uploadFn(cat, bukName, pts)
+	}
+
+	return added
 }
 
 func newBucket(cat point.Category, name string, interval time.Duration,

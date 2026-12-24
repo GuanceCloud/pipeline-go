@@ -110,6 +110,37 @@ func TestCast(t *testing.T) {
 			fail:   false,
 		},
 		{
+			name: "cast string alias",
+			in:   `12345`,
+			pl: `
+	cast(_, "string")
+	`,
+			outkey: "message",
+			expect: "12345",
+			fail:   false,
+		},
+		{
+			name: "cast large int64 string exact precision",
+			in:   `9007199254740993`,
+			pl: `
+	cast(_, "int")
+	`,
+			outkey: "message",
+			expect: int64(9007199254740993),
+			fail:   false,
+		},
+		{
+			name: "cast max int64 value exact precision",
+			in:   `unused`,
+			pl: `
+	add_key(big, 9007199254740993)
+	cast(big, "int")
+	`,
+			outkey: "big",
+			expect: int64(9007199254740993),
+			fail:   false,
+		},
+		{
 			name: "cast intx ",
 			in:   `162.62.81.1 - - [29/Nov/2021:07:30:50 +0000] "+12.6 /?signature=b8d8ea&timestamp=1638171049 HTTP/1.1" 200 413 "-" "Mozilla/4.0"`,
 			pl: `

@@ -17,10 +17,17 @@ import (
 
 var iplocationMockResult ip2location.IP2Locationrecord
 
-type mockDB struct{}
+type mockDB struct {
+	closed int
+}
 
 func (db *mockDB) Get_all(ip string) (ip2location.IP2Locationrecord, error) { //nolint:stylecheck
 	return iplocationMockResult, nil
+}
+
+func (db *mockDB) Close() error {
+	db.closed++
+	return nil
 }
 
 var mockOpenDB = func(f string) (DB, error) {
@@ -75,5 +82,20 @@ func TestIPloc(t *testing.T) {
 		assert.NoError(t, err)
 
 		iplocInstance.db = backDB
+	})
+
+	t.Run("Close", func(t *testing.T) {
+		var nilLoc *IPloc
+		assert.NoError(t, nilLoc.Close())
+
+		mdb := &mockDB{}
+		loc := &IPloc{db: mdb}
+		assert.NoError(t, loc.Close())
+		assert.Equal(t, 1, mdb.closed)
+		assert.Nil(t, loc.db)
+
+		// Idempotent second close.
+		assert.NoError(t, loc.Close())
+		assert.Equal(t, 1, mdb.closed)
 	})
 }

@@ -1,12 +1,16 @@
 package funcs
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +19,7 @@ import (
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFilter(t *testing.T) {
@@ -402,4 +407,126 @@ func HTTPServer() *httptest.Server {
 		},
 	))
 	return server
+}
+
+type testCtxSignal struct {
+	ctx context.Context
+}
+
+func (s testCtxSignal) ExitSignal() bool {
+	return s.ctx != nil && s.ctx.Err() != nil
+}
+
+func TestHTTPRequestHardening(t *testing.T) {
+	t.Run("status_code_is_int64_in_script", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte("created"))
+		}))
+		defer srv.Close()
+
+		runner, err := NewTestingRunner(fmt.Sprintf(`
+			resp = http_request("GET", %q)
+			if resp["status_code"] == 201 {
+				add_key(matched, true)
+			}
+		`, srv.URL))
+		require.NoError(t, err)
+
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		require.Nil(t, runScript(runner, pt))
+		v, _, err := pt.Get("matched")
+		require.NoError(t, err)
+		assert.Equal(t, true, v)
+	})
+
+	t.Run("redirect_ssrf_blocked", func(t *testing.T) {
+		old := gNetFilterPolicy.Load()
+		defer gNetFilterPolicy.Store(old)
+
+		var secretHit atomic.Bool
+		secretSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			secretHit.Store(true)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("secret"))
+		}))
+		defer secretSrv.Close()
+
+		// Allow only 127.0.0.1; redirect to localhost (which is NOT in hostWhitelist).
+		ReplaceNetFilter(true, nil, []string{"127.0.0.1"})
+
+		blockedTarget := strings.Replace(secretSrv.URL, "127.0.0.1", "localhost", 1)
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, blockedTarget, http.StatusFound)
+		}))
+		defer redirectSrv.Close()
+
+		runner, err := NewTestingRunner(fmt.Sprintf(`
+			resp = http_request("GET", %q)
+			add_key(res, resp)
+		`, redirectSrv.URL))
+		require.NoError(t, err)
+
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		require.Nil(t, runScript(runner, pt))
+		v, _, err := pt.Get("res")
+		require.NoError(t, err)
+		assert.Nil(t, v)
+		assert.False(t, secretHit.Load(), "blocked redirect target should never be requested")
+	})
+
+	t.Run("response_body_capped", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("a"), int(defaultMaxHTTPRespBodySize)+4096)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		}))
+		defer srv.Close()
+
+		runner, err := NewTestingRunner(fmt.Sprintf(`
+			resp = http_request("GET", %q)
+			add_key(body_len, len(resp["body"]))
+		`, srv.URL))
+		require.NoError(t, err)
+
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		require.Nil(t, runScript(runner, pt))
+		v, _, err := pt.Get("body_len")
+		require.NoError(t, err)
+		assert.Equal(t, defaultMaxHTTPRespBodySize, v)
+	})
+
+	t.Run("signal_cancels_slow_request", func(t *testing.T) {
+		unblock := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		}))
+		defer func() {
+			close(unblock)
+			srv.Close()
+		}()
+
+		runner, err := NewTestingRunner(fmt.Sprintf(`
+			resp = http_request("GET", %q)
+			add_key(res, resp)
+		`, srv.URL))
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		start := time.Now()
+		errR := runner.Run(pt, testCtxSignal{ctx: ctx})
+		elapsed := time.Since(start)
+		require.Nil(t, errR)
+		assert.Less(t, elapsed, time.Second, "request did not cancel promptly on signal")
+
+		// Script stops on signal exit before running subsequent statements, so res is never set to a response.
+		v, _, _ := pt.Get("res")
+		assert.Nil(t, v)
+	})
 }

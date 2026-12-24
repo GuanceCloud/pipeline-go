@@ -8,6 +8,7 @@ package ipip
 
 import (
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
@@ -206,4 +207,38 @@ func TestGEOReload(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIPIPConcurrentReloadAndQueryRace(t *testing.T) {
+	InitLog()
+
+	inst := NewIPIP("./testdata/", map[string]string{
+		CfgIPIPLanguage: "CN",
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				rec, err := inst.Geo("221.0.0.0")
+				assert.NoError(t, err)
+				if rec != nil {
+					assert.Equal(t, "中国", rec.Country)
+				}
+				_ = inst.SearchIsp("221.0.0.0")
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 10; j++ {
+			inst.Reload()
+		}
+	}()
+
+	wg.Wait()
 }

@@ -11,9 +11,10 @@ import (
 )
 
 type Opt struct {
-	Bucket   func() *plmap.AggBuckets
-	PtWindow func() *ptwindow.WindowPool
-	Cache    func() *plcache.Cache
+	Bucket       func() *plmap.AggBuckets
+	BucketShared bool
+	PtWindow     func() *ptwindow.WindowPool
+	Cache        func() *plcache.Cache
 
 	CustomFnSet bool
 	FnCall      map[string]plruntime.FuncCall
@@ -27,12 +28,13 @@ type Opt struct {
 
 type Option func(*Opt)
 
-// WithAggBkt set agg bucket
+// WithAggBktUser sets a caller-owned agg bucket shared across scripts.
 func WithAggBktUser(bkt *plmap.AggBuckets) Option {
 	return func(o *Opt) {
 		o.Bucket = func() *plmap.AggBuckets {
 			return bkt
 		}
+		o.BucketShared = true
 	}
 }
 
@@ -41,6 +43,7 @@ func WithAggBkt(upFn plmap.UploadFunc, globalTags [][2]string) Option {
 		o.Bucket = func() *plmap.AggBuckets {
 			return plmap.NewAggBkt(upFn, globalTags)
 		}
+		o.BucketShared = false
 	}
 }
 
