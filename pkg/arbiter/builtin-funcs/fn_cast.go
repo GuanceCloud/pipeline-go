@@ -6,6 +6,7 @@
 package funcs
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -63,6 +64,14 @@ func doCast(result any, tInfo string) (any, ast.DType) {
 		return cast.ToBool(result), ast.Bool
 
 	case "int":
+		switch v := result.(type) {
+		case int64:
+			return v, ast.Int
+		case string:
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				return n, ast.Int
+			}
+		}
 		return cast.ToInt64(cast.ToFloat64(result)), ast.Int
 
 	case "float":

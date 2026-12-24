@@ -203,7 +203,7 @@ func (store *ScriptStore) indexDeleteAndBack(name, ns string,
 	}
 
 	nsCur := NSFindPriority(curScript.NS())
-	if NSFindPriority(ns) != nsCur {
+	if ns != curScript.NS() {
 		return
 	}
 
@@ -295,10 +295,10 @@ func (store *ScriptStore) UpdateScriptsWithNS(ns string,
 		}
 
 		sTags := map[string]string{
-			"name":     name,
-			"ns":       ns,
-			"lang":     "platypus",
-			"category": store.category.String(),
+			"name":      name,
+			"namespace": ns,
+			"lang":      "platypus",
+			"category":  store.category.String(),
 		}
 
 		for k, v := range scriptTags {

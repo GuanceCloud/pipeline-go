@@ -56,11 +56,11 @@ func FnHTTPRequest(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	v, ok := ctx.PValue(PHTTPClient)
 	if !ok {
 		return runtimev2.NewRunError(ctx, fmt.Sprintf(
-			"missing context data named %s", PDQLCli), expr.NamePos)
+			"missing context data named %s", PHTTPClient), expr.NamePos)
 	}
 	httpCLi, ok := v.(request.HTTPCli)
-	if !ok || httpCLi == nil {
-		return runtimev2.NewRunError(ctx, fmt.Sprintf("context data %s type is expected", PDQLCli), expr.NamePos)
+	if !ok || isNilContextValue(httpCLi) {
+		return runtimev2.NewRunError(ctx, fmt.Sprintf("context data %s type is unexpected", PHTTPClient), expr.NamePos)
 	}
 
 	method, err := runtimev2.GetParamString(ctx, expr, FnHTTPRequestDesc.Params, 0)

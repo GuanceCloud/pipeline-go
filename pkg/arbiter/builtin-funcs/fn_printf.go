@@ -33,15 +33,10 @@ func FnPrintfCheck(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 }
 
 func FnPrintf(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
-	var stdout io.Writer
-	if v, ok := ctx.PValue(PStdout); !ok {
+	v, _ := ctx.PValue(PStdout)
+	stdout, ok := v.(io.Writer)
+	if !ok || isNilContextValue(stdout) {
 		return nil
-	} else {
-		if v, ok := v.(io.Writer); ok {
-			stdout = v
-		} else {
-			return nil
-		}
 	}
 
 	format, err := runtimev2.GetParamString(ctx, expr, FnPrintfDesc.Params, 0)

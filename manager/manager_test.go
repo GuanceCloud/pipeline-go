@@ -7,6 +7,7 @@
 package manager
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/GuanceCloud/cliutils/point"
@@ -155,4 +156,22 @@ func TestScriptNameLLM(t *testing.T) {
 	name, ok = ScriptName(nil, point.LLM, point.NewPoint("openai", point.NewKVs(nil)), nil)
 	assert.False(t, ok)
 	assert.Empty(t, name)
+}
+
+func TestMissingWorkspaceLoggingMap(t *testing.T) {
+	files := SearchWorkspaceScripts(filepath.Join(t.TempDir(), "missing"))
+	assert.NotNil(t, files[point.Logging])
+}
+
+func TestUnknownNamespaceDeletion(t *testing.T) {
+	store := NewScriptStore(point.Logging, ManagerCfg{})
+	for _, ns := range []string{"custom1", "custom2"} {
+		assert.Empty(t, store.UpdateScriptsWithNS(ns, map[string]string{"test.p": "if true {}"}, nil))
+	}
+	store.UpdateScriptsWithNS("custom1", nil, nil)
+	s, ok := store.IndexGet("test.p")
+	if !ok || s.NS() != "custom2" {
+		t.Fatal("deleting a different namespace removed the active script")
+	}
+	store.UpdateScriptsWithNS("custom2", nil, nil)
 }

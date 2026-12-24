@@ -3,6 +3,8 @@ package trigger
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 )
 
@@ -37,7 +39,7 @@ func (tr *Trigger) Trigger(result any, status string, dimTags, relatedData map[s
 		Result:        result,
 		Status:        status,
 		DimensionTags: tags,
-		RelatedData:   relatedData,
+		RelatedData:   maps.Clone(relatedData),
 	}
 	if check_workspace_uuid != "" {
 		data.CheckWorkspaceUUID = check_workspace_uuid
@@ -62,5 +64,10 @@ func (tr *Trigger) Result() []Data {
 	tr.rwMutex.RLock()
 	defer tr.rwMutex.RUnlock()
 
-	return tr.vals
+	result := slices.Clone(tr.vals)
+	for i := range result {
+		result[i].RelatedData = maps.Clone(result[i].RelatedData)
+		result[i].DimensionTags = maps.Clone(result[i].DimensionTags)
+	}
+	return result
 }

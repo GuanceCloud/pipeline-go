@@ -2,6 +2,7 @@ package trigger
 
 import (
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -47,4 +48,26 @@ func TestDimensionTagValueToStringFallsBackWhenJSONUnsupported(t *testing.T) {
 	if got == "" {
 		t.Fatal("expected fallback string for unsupported JSON value")
 	}
+}
+
+func TestConcurrentTriggerSnapshots(t *testing.T) {
+	tr := NewTr()
+	data := map[string]any{"id": 1}
+	tr.Trigger(0, "first", nil, data, "")
+	data["id"] = 2
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			tr.Trigger(1, "next", nil, nil, "")
+		}
+	})
+	for range 100 {
+		got := tr.Result()
+		if got[0].Status != "first" || got[0].RelatedData["id"] != 1 {
+			t.Fatal("trigger snapshot was mutated")
+		}
+		got[0].Status = "changed"
+		got[0].RelatedData["id"] = 3
+	}
+	wg.Wait()
 }

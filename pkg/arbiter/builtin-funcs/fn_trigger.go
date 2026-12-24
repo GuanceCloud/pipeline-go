@@ -68,7 +68,7 @@ func FnTrigger(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
-	result, err := runtimev2.GetParam(ctx, expr, FnDQLDesc.Params, 0)
+	result, err := runtimev2.GetParam(ctx, expr, FnTriggerDesc.Params, 0)
 	if err != nil {
 		return err
 	}

@@ -3,6 +3,7 @@ package funcs
 import (
 	"embed"
 	"fmt"
+	"reflect"
 
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
@@ -238,4 +239,15 @@ var Funcs = map[string]*runtimev2.Fn{
 func RunFnPTypErr(ctx *runtimev2.Task, p *runtimev2.Param, pos token.LnColPos) *errchain.PlError {
 	return runtimev2.NewRunError(ctx,
 		fmt.Sprintf("parameter `%s` expected to be of type `%s`", p.Name, p.TypStr()), pos)
+}
+
+func isNilContextValue(v any) bool {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	}
+	return false
 }

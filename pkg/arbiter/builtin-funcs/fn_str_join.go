@@ -41,11 +41,11 @@ func FnStrJoinCheck(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlErr
 }
 
 func FnStrJoin(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
-	val, err := runtimev2.GetParamList(ctx, funcExpr, FnDeleteDesc.Params, 0)
+	val, err := runtimev2.GetParamList(ctx, funcExpr, FnStrJoinDesc.Params, 0)
 	if err != nil {
 		return err
 	}
-	sep, err := runtimev2.GetParamString(ctx, funcExpr, FnDeleteDesc.Params, 1)
+	sep, err := runtimev2.GetParamString(ctx, funcExpr, FnStrJoinDesc.Params, 1)
 	if err != nil {
 		return err
 	}

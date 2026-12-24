@@ -55,10 +55,13 @@ func FnGJSON(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	res := gjson.Get(jsonStr, jpath)
+	if !res.Exists() || !gjson.Valid(jsonStr) {
+		ctx.Regs.ReturnAppend(runtimev2.V{T: ast.Nil}, runtimev2.V{V: false, T: ast.Bool})
+		return nil
+	}
 
-	rType := res.Type
 	var v runtimev2.V
-	switch rType {
+	switch res.Type {
 	case gjson.Number:
 		v.V = res.Float()
 		v.T = ast.Float
@@ -83,7 +86,7 @@ func FnGJSON(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		}
 	default:
 		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: map[string]any(nil), T: ast.Map},
+			runtimev2.V{T: ast.Nil},
 			runtimev2.V{V: false, T: ast.Bool},
 		)
 		return nil

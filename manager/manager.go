@@ -157,7 +157,7 @@ func SearchWorkspaceScripts(basePath string) map[point.Category](map[string]stri
 		if err != nil {
 			log.Warn(err)
 		}
-		if _, ok := files[category]; !ok {
+		if files[category] == nil {
 			files[category] = map[string]string{}
 		}
 		for k, v := range s {

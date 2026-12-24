@@ -75,36 +75,38 @@ func FnParseDate(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError 
 }
 
 func TimestampHandle(value, tz string) (int64, error) {
-	var t time.Time
-	var err error
 	timezone := time.Local
 
-	if tz != "" {
-		// parse timezone as +x or -x
+	switch tz {
+	case "":
+	case "UTC":
+		timezone = time.UTC
+	case "CST":
+		timezone = time.FixedZone("CST", 8*60*60)
+	default:
 		if tz[0] == '+' || tz[0] == '-' {
-			if _, has := timezoneList[tz]; !has {
+			minutes, ok := offsetMinutes[tz]
+			if !ok {
 				return 0, fmt.Errorf("fail to parse timezone %s", tz)
 			}
-			tz = timezoneList[tz]
-		}
-		if timezone, err = time.LoadLocation(tz); err != nil {
-			return 0, err
+			timezone = time.FixedZone(tz, minutes*60)
+		} else {
+			loc, err := time.LoadLocation(tz)
+			if err != nil {
+				return 0, err
+			}
+			timezone = loc
 		}
 	}
 
-	// pattern match first
-	unixTime, err := parseDatePattern(value, timezone)
-
-	if unixTime > 0 && err == nil {
+	if unixTime, err := parseDatePattern(value, timezone); err == nil {
 		return unixTime, nil
 	}
 
-	if t, err = dateparse.ParseIn(value, timezone); err != nil {
+	t, err := dateparse.ParseIn(value, timezone)
+	if err != nil {
 		return 0, err
 	}
-
-	// l.Debugf("parse `%s' -> %v(nano: %d)", value, t, t.UnixNano())
-
 	return t.UnixNano(), nil
 }
 
@@ -130,48 +132,44 @@ func parseDatePattern(value string, loc *time.Location) (int64, error) {
 	return 0, fmt.Errorf("no match")
 }
 
-var timezoneList = map[string]string{
-	"-11":    "Pacific/Midway",
-	"-10":    "Pacific/Honolulu",
-	"-9:30":  "Pacific/Marquesas",
-	"-9":     "America/Anchorage",
-	"-8":     "America/Los_Angeles",
-	"-7":     "America/Phoenix",
-	"-6":     "America/Chicago",
-	"-5":     "America/New_York",
-	"-4":     "America/Santiago",
-	"-3:30":  "America/St_Johns",
-	"-3":     "America/Sao_Paulo",
-	"-2":     "America/Noronha",
-	"-1":     "America/Scoresbysund",
-	"+0":     "Europe/London",
-	"+1":     "Europe/Vatican",
-	"+2":     "Europe/Kiev",
-	"+3":     "Europe/Moscow",
-	"+3:30":  "Asia/Tehran",
-	"+4":     "Asia/Dubai",
-	"+4:30":  "Asia/Kabul",
-	"+5":     "Asia/Samarkand",
-	"+5:30":  "Asia/Kolkata",
-	"+5:45":  "Asia/Kathmandu",
-	"+6":     "Asia/Almaty",
-	"+6:30":  "Asia/Yangon",
-	"+7":     "Asia/Jakarta",
-	"+8":     "Asia/Shanghai",
-	"+8:45":  "Australia/Eucla",
-	"+9":     "Asia/Tokyo",
-	"+9:30":  "Australia/Darwin",
-	"+10":    "Australia/Sydney",
-	"+10:30": "Australia/Lord_Howe",
-	"+11":    "Pacific/Guadalcanal",
-	"+12":    "Pacific/Auckland",
-	"+12:45": "Pacific/Chatham",
-	"+13":    "Pacific/Apia",
-	"+14":    "Pacific/Kiritimati",
-
-	"CST": "Asia/Shanghai",
-	"UTC": "Europe/London",
-	// TODO: add more...
+var offsetMinutes = map[string]int{
+	"-11":    -660,
+	"-10":    -600,
+	"-9:30":  -570,
+	"-9":     -540,
+	"-8":     -480,
+	"-7":     -420,
+	"-6":     -360,
+	"-5":     -300,
+	"-4":     -240,
+	"-3:30":  -210,
+	"-3":     -180,
+	"-2":     -120,
+	"-1":     -60,
+	"+0":     0,
+	"+1":     60,
+	"+2":     120,
+	"+3":     180,
+	"+3:30":  210,
+	"+4":     240,
+	"+4:30":  270,
+	"+5":     300,
+	"+5:30":  330,
+	"+5:45":  345,
+	"+6":     360,
+	"+6:30":  390,
+	"+7":     420,
+	"+8":     480,
+	"+8:45":  525,
+	"+9":     540,
+	"+9:30":  570,
+	"+10":    600,
+	"+10:30": 630,
+	"+11":    660,
+	"+12":    720,
+	"+12:45": 765,
+	"+13":    780,
+	"+14":    840,
 }
 
 var datePattern = func() []struct {

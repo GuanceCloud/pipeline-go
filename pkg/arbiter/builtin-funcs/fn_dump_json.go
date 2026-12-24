@@ -22,7 +22,7 @@ var FnDumpJSONDesc = runtimev2.FnDesc{
 		{
 			Name: "v",
 			Desc: "Object to encode.",
-			Typs: []ast.DType{ast.String},
+			Typs: ast.AllTyp(),
 		},
 		{
 			Name: "indent",

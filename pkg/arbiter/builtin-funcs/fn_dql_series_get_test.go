@@ -2,17 +2,17 @@ package funcs
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"testing"
 
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp/testserver"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 )
 
 func TestFuncDQLSeries(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(mockOpenAPIMetric))
-	defer server.Close()
+	server := testserver.Start(t, arbiterhttp.DQL, http.HandlerFunc(mockOpenAPIMetric))
 	cases := []ProgCase{}
 	cases = append(cases, cDQLSeriesGet.Progs...)
 	cases = append(cases, cDQLSeriesFirst.Progs...)
@@ -20,7 +20,7 @@ func TestFuncDQLSeries(t *testing.T) {
 		t.Run(tc.Name, func(t *testing.T) {
 			runCase(t, tc, map[runtimev2.TaskP]any{
 				PDQLCli: dql.NewDQLOpenAPI(
-					server.URL,
+					server,
 					dql.OpenAPIPath,
 					"abc", nil,
 				),

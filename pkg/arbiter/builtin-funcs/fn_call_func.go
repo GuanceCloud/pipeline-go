@@ -44,8 +44,8 @@ func FnCallFunc(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 		return runtimev2.NewRunError(ctx, fmt.Sprintf("missing context data named %s", PCallFunc), expr.NamePos)
 	}
 	callFnCli, ok := v.(dffunc.DFCall)
-	if !ok || callFnCli == nil {
-		return runtimev2.NewRunError(ctx, fmt.Sprintf("context data %s type is nexpected", PCallFunc), expr.NamePos)
+	if !ok || isNilContextValue(callFnCli) {
+		return runtimev2.NewRunError(ctx, fmt.Sprintf("context data %s type is unexpected", PCallFunc), expr.NamePos)
 	}
 
 	name, err := runtimev2.GetParamString(ctx, expr, FnCallFuncDesc.Params, 0)

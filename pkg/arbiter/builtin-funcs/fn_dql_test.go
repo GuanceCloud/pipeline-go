@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp/testserver"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
 	"github.com/GuanceCloud/platypus/pkg/engine"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
@@ -20,15 +21,14 @@ func mockOpenAPIMetric(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestFnDQL(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(mockOpenAPIMetric))
-	defer server.Close()
+	server := testserver.Start(t, arbiterhttp.DQL, http.HandlerFunc(mockOpenAPIMetric))
 	cases := []ProgCase{}
 	cases = append(cases, cDQL.Progs...)
 	for _, tc := range cases {
 		t.Run(tc.Name, func(t *testing.T) {
 			runCase(t, tc, map[runtimev2.TaskP]any{
 				PDQLCli: dql.NewDQLOpenAPI(
-					server.URL,
+					server,
 					dql.OpenAPIPath,
 					"abc", nil,
 				),
@@ -50,10 +50,10 @@ func mockKodo(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestFuncDQLLog(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(mockHandler))
-	defer server.Close()
-
-	svcKodo := httptest.NewServer(http.HandlerFunc(mockKodo))
+	mux := http.NewServeMux()
+	mux.HandleFunc(dql.OpenAPIPath, mockHandler)
+	mux.HandleFunc(dql.KodoPath, mockKodo)
+	server := testserver.Start(t, arbiterhttp.DQL, mux)
 
 	cases := []struct {
 		name    string
@@ -65,7 +65,7 @@ func TestFuncDQLLog(t *testing.T) {
 			script: "v = dql(\"M::cpu limit 3 slimit 3\", workspace_uuid=\"abc\"); ;printf(\"%v\\n\",v)",
 			private: map[runtimev2.TaskP]any{
 				PDQLCli: dql.NewDQLOpenAPI(
-					server.URL,
+					server,
 					dql.OpenAPIPath,
 					"abc", nil,
 				)},
@@ -75,7 +75,7 @@ func TestFuncDQLLog(t *testing.T) {
 			script: "v = dql(\"M::cpu limit 3 slimit 3\"); ;printf(\"%v\\n\",v)",
 			private: map[runtimev2.TaskP]any{
 				PDQLCli: dql.NewDQLOpenAPI(
-					svcKodo.URL,
+					server,
 					dql.KodoPath,
 					"abc", nil,
 				)},

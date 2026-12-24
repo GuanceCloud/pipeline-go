@@ -43,7 +43,7 @@ func (event *RecEvent) Write(change *ChangeEvent, tags map[string]string) {
 
 		for _, name := range event.labelNames {
 			switch name {
-			case "ns", "category", "name":
+			case "namespace", "category", "name":
 			default:
 				if v, ok := tags[name]; ok {
 					change.extraTags = append(change.extraTags, [2]string{name, v})
@@ -59,7 +59,11 @@ func (event *RecEvent) Write(change *ChangeEvent, tags map[string]string) {
 		case event.ch <- change:
 			return
 		default:
-			<-event.ch
+			// A reader may have drained the channel since the failed send.
+			select {
+			case <-event.ch:
+			default:
+			}
 		}
 	}
 }
@@ -77,7 +81,7 @@ func (event *RecEvent) Read(events []*ChangeEvent) []*ChangeEvent {
 		select {
 		case e := <-event.ch:
 			events = append(events, e)
-			if len(events) > cap(events) || len(events) >= event.size {
+			if len(events) >= cap(events) || len(events) >= event.size {
 				return events
 			}
 		default:
