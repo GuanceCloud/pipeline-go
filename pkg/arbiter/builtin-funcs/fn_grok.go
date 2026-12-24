@@ -6,6 +6,10 @@
 package funcs
 
 import (
+	"sort"
+	"strconv"
+	"strings"
+
 	"github.com/GuanceCloud/grok"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
@@ -76,76 +80,105 @@ func FnGrok(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	extra := map[string]string{}
-	for k, v := range extraPatterns {
-		if s, ok := v.(string); ok {
-			extra[k] = s
-		}
-	}
-
 	trim, err := runtimev2.GetParamBool(ctx, funcExpr, FnGrokDesc.Params, 3)
 	if err != nil {
 		return err
 	}
 
-	var norP PatternStorages
-
-	if nor, _ := grok.DenormalizePatternsFromMap(extra, defaultPatterns); len(nor) > 0 {
-		norP[0] = nor
-		norP[1] = defaultPatterns
-	} else {
-		norP[0] = defaultPatterns
+	var extra map[string]string
+	if len(extraPatterns) > 0 {
+		for k, v := range extraPatterns {
+			if s, ok := v.(string); ok {
+				if extra == nil {
+					extra = make(map[string]string, len(extraPatterns))
+				}
+				extra[k] = s
+			}
+		}
 	}
 
 	var grokRe *grok.GrokRegexp
 
-	if p, err := grok.DenormalizePattern(pattern, norP); err == nil {
-		denorm := p.Denormalized()
-		if v, ok := grokCache.Get(denorm); ok && v != nil {
+	if len(extra) == 0 {
+		// Fast path: key directly on raw pattern string (preserving :int/:float
+		// type annotations that p.Denormalized() strips) and skip extra-map
+		// denormalization & pattern denormalization on cache hits.
+		if v, ok := grokCache.Get(pattern); ok && v != nil {
 			grokRe = v
 		} else {
-			if r, err := grok.CompilePattern2(p, norP); err == nil {
-				grokRe = r
-				grokCache.Set(denorm, r)
-			} else {
+			norP := PatternStorages{defaultPatterns}
+			p, err := grok.DenormalizePattern(pattern, norP)
+			if err != nil {
 				return runtimev2.NewRunError(ctx, err.Error(), funcExpr.NamePos)
 			}
+			r, err := grok.CompilePattern2(p, norP)
+			if err != nil {
+				return runtimev2.NewRunError(ctx, err.Error(), funcExpr.NamePos)
+			}
+			grokRe = r
+			grokCache.Set(pattern, r)
 		}
 	} else {
-		return runtimev2.NewRunError(ctx, err.Error(), funcExpr.NamePos)
+		cacheKey := buildGrokExtraCacheKey(pattern, extra)
+		if v, ok := grokExtraCache.Get(cacheKey); ok && v != nil {
+			grokRe = v
+		} else {
+			var norP PatternStorages
+			if nor, _ := grok.DenormalizePatternsFromMap(extra, defaultPatterns); len(nor) > 0 {
+				norP[0] = nor
+				norP[1] = defaultPatterns
+			} else {
+				norP[0] = defaultPatterns
+			}
+			p, err := grok.DenormalizePattern(pattern, norP)
+			if err != nil {
+				return runtimev2.NewRunError(ctx, err.Error(), funcExpr.NamePos)
+			}
+			r, err := grok.CompilePattern2(p, norP)
+			if err != nil {
+				return runtimev2.NewRunError(ctx, err.Error(), funcExpr.NamePos)
+			}
+			grokRe = r
+			grokExtraCache.Set(cacheKey, r)
+		}
 	}
 
-	r := map[string]any{}
 	if grokRe == nil {
 		ctx.Regs.ReturnAppend(
 			runtimev2.V{V: map[string]any(nil), T: ast.Map},
 			runtimev2.V{V: false, T: ast.Bool},
 		)
+		return nil
+	}
+
+	var r map[string]any
+	if grokRe.WithTypeInfo() {
+		result, err := grokRe.RunWithTypeInfo(val, trim)
+		if err != nil {
+			ctx.Regs.ReturnAppend(
+				runtimev2.V{V: map[string]any(nil), T: ast.Map},
+				runtimev2.V{V: false, T: ast.Bool},
+			)
+			return nil
+		}
+		names := grokRe.MatchNames()
+		r = make(map[string]any, len(names))
+		for i, name := range names {
+			r[name] = result[i]
+		}
 	} else {
-		if grokRe.WithTypeInfo() {
-			result, err := grokRe.RunWithTypeInfo(val, trim)
-			if err != nil {
-				ctx.Regs.ReturnAppend(
-					runtimev2.V{V: map[string]any(nil), T: ast.Map},
-					runtimev2.V{V: false, T: ast.Bool},
-				)
-				return nil
-			}
-			for i, name := range grokRe.MatchNames() {
-				r[name] = result[i]
-			}
-		} else {
-			result, err := grokRe.Run(val, trim)
-			if err != nil {
-				ctx.Regs.ReturnAppend(
-					runtimev2.V{V: map[string]any(nil), T: ast.Map},
-					runtimev2.V{V: false, T: ast.Bool},
-				)
-				return nil
-			}
-			for i, name := range grokRe.MatchNames() {
-				r[name] = result[i]
-			}
+		result, err := grokRe.Run(val, trim)
+		if err != nil {
+			ctx.Regs.ReturnAppend(
+				runtimev2.V{V: map[string]any(nil), T: ast.Map},
+				runtimev2.V{V: false, T: ast.Bool},
+			)
+			return nil
+		}
+		names := grokRe.MatchNames()
+		r = make(map[string]any, len(names))
+		for i, name := range names {
+			r[name] = result[i]
 		}
 	}
 
@@ -156,7 +189,57 @@ func FnGrok(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	return nil
 }
 
-var grokCache = newShardedLRU[*grok.GrokRegexp](patternCacheCapacity)
+func buildGrokExtraCacheKey(pattern string, extra map[string]string) string {
+	var b strings.Builder
+	var numBuf [20]byte
+	if len(extra) == 1 {
+		for k, v := range extra {
+			b.Grow(len(pattern) + len(k) + len(v) + 32)
+			b.Write(strconv.AppendInt(numBuf[:0], int64(len(pattern)), 10))
+			b.WriteByte(':')
+			b.WriteString(pattern)
+			b.WriteByte(';')
+			b.Write(strconv.AppendInt(numBuf[:0], int64(len(k)), 10))
+			b.WriteByte(':')
+			b.WriteString(k)
+			b.WriteByte('=')
+			b.Write(strconv.AppendInt(numBuf[:0], int64(len(v)), 10))
+			b.WriteByte(':')
+			b.WriteString(v)
+			return b.String()
+		}
+	}
+
+	keys := make([]string, 0, len(extra))
+	totalLen := len(pattern) + 16
+	for k, v := range extra {
+		keys = append(keys, k)
+		totalLen += len(k) + len(v) + 16
+	}
+	sort.Strings(keys)
+
+	b.Grow(totalLen)
+	b.Write(strconv.AppendInt(numBuf[:0], int64(len(pattern)), 10))
+	b.WriteByte(':')
+	b.WriteString(pattern)
+	for _, k := range keys {
+		v := extra[k]
+		b.WriteByte(';')
+		b.Write(strconv.AppendInt(numBuf[:0], int64(len(k)), 10))
+		b.WriteByte(':')
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.Write(strconv.AppendInt(numBuf[:0], int64(len(v)), 10))
+		b.WriteByte(':')
+		b.WriteString(v)
+	}
+	return b.String()
+}
+
+var (
+	grokCache      = newShardedLRU[*grok.GrokRegexp](patternCacheCapacity)
+	grokExtraCache = newShardedLRU[*grok.GrokRegexp](patternCacheCapacity)
+)
 
 type PatternStorages [2]map[string]*grok.GrokPattern
 

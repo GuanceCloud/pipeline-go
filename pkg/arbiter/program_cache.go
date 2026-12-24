@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"reflect"
 	"sync"
+	"unsafe"
 
 	"github.com/GuanceCloud/platypus/pkg/engine"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
@@ -90,7 +91,7 @@ func fingerprintFuncs(fns map[string]*runtimev2.Fn) uint64 {
 func makeProgramCacheKey(name, script string, fns map[string]*runtimev2.Fn) programCacheKey {
 	return programCacheKey{
 		name:          name,
-		scriptHash:    sha256.Sum256([]byte(script)),
+		scriptHash:    sha256.Sum256(unsafe.Slice(unsafe.StringData(script), len(script))),
 		scriptLen:     len(script),
 		fnLen:         len(fns),
 		fnFingerprint: fingerprintFuncs(fns),

@@ -61,6 +61,37 @@ printf("val=%v", x)
 	require.NoError(t, Run("custom.p", `v = tag()`, WithFuncs(customB), WithProgramCache(cache)))
 	assert.Equal(t, 3, cache.Len())
 
+	// In-place mutation of an existing fn map must also produce a new fingerprint.
+	customMut := map[string]*runtimev2.Fn{
+		"tag": {
+			CallCheck: func(ctx *runtimev2.Task, fn *ast.CallExpr) *errchain.PlError { return nil },
+			Call: func(ctx *runtimev2.Task, fn *ast.CallExpr) *errchain.PlError {
+				ctx.Regs.ReturnAppend(runtimev2.V{V: "M1", T: ast.String})
+				return nil
+			},
+		},
+		"printf": funcs.Funcs["printf"],
+	}
+	buf.Reset()
+	require.NoError(t, Run("mut.p", `printf("%s", tag())`, WithFuncs(customMut), WithStdout(&buf), WithProgramCache(cache)))
+	assert.Equal(t, "M1", buf.String())
+
+	customMut["tag"] = &runtimev2.Fn{
+		CallCheck: func(ctx *runtimev2.Task, fn *ast.CallExpr) *errchain.PlError { return nil },
+		Call: func(ctx *runtimev2.Task, fn *ast.CallExpr) *errchain.PlError {
+			ctx.Regs.ReturnAppend(runtimev2.V{V: "M2", T: ast.String})
+			return nil
+		},
+	}
+	buf.Reset()
+	require.NoError(t, Run("mut.p", `printf("%s", tag())`, WithFuncs(customMut), WithStdout(&buf), WithProgramCache(cache)))
+	assert.Equal(t, "M2", buf.String())
+
+	// Empty script hashes cleanly via unsafe.StringData without panicking.
+	emptyKey := makeProgramCacheKey("empty.p", "", funcs.Funcs)
+	assert.Equal(t, 0, emptyKey.scriptLen)
+	assert.Error(t, Run("empty.p", "", WithFuncs(funcs.Funcs), WithProgramCache(cache)))
+
 	// Concurrent execution of Compile() + Run() under -race.
 	compiled, err := Compile("conc.p", src, WithFuncs(funcs.Funcs))
 	require.NoError(t, err)
@@ -142,4 +173,21 @@ for i = 0; i < 20; i += 1 {
 			b.Fatal(err)
 		}
 	}
+}
+
+func BenchmarkProgramCacheKey(b *testing.B) {
+	src := `
+total = 0
+for i = 0; i < 20; i += 1 {
+    if i % 2 == 0 {
+        total += i
+    }
+}
+`
+	b.ReportAllocs()
+	var sink programCacheKey
+	for i := 0; i < b.N; i++ {
+		sink = makeProgramCacheKey("bench.p", src, funcs.Funcs)
+	}
+	_ = sink
 }

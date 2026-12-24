@@ -7,12 +7,20 @@ package funcs
 
 import (
 	"fmt"
+	"strings"
+	"sync"
 
 	"github.com/DataDog/datadog-agent/pkg/obfuscate"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+var sqlObfuscatorPool = sync.Pool{
+	New: func() any {
+		return obfuscate.NewObfuscator(obfuscate.Config{})
+	},
+}
 
 var FnSQLCoverDesc = runtimev2.FnDesc{
 	Name: "sql_cover",
@@ -41,14 +49,12 @@ func FnSQLCoverCheck(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlEr
 }
 
 func FnSQLCover(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
-	o := obfuscate.NewObfuscator(obfuscate.Config{})
-
 	val, err := runtimev2.GetParamString(ctx, funcExpr, FnSQLCoverDesc.Params, 0)
 	if err != nil {
 		return err
 	}
 
-	if v, errObfuscate := obfuscatedResource(o, "sql", val); errObfuscate != nil {
+	if v, errObfuscate := obfuscatedResource("sql", val); errObfuscate != nil {
 		ctx.Regs.ReturnAppend(
 			runtimev2.V{V: "", T: ast.String},
 			runtimev2.V{V: false, T: ast.Bool},
@@ -63,9 +69,20 @@ func FnSQLCover(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	return nil
 }
 
-func obfuscatedResource(o *obfuscate.Obfuscator, typ, resource string) (string, error) {
+func obfuscatedResource(typ, resource string) (string, error) {
 	if typ != "sql" {
 		return resource, nil
+	}
+	// ObfuscateSQLString mutates unexported sqlLiteralEscapes on Obfuscator
+	// only when a retry succeeds after scanning a backslash escape. Keep
+	// pooled instances strictly pristine by using a fresh Obfuscator whenever
+	// the input contains a backslash.
+	var o *obfuscate.Obfuscator
+	if strings.IndexByte(resource, '\\') >= 0 {
+		o = obfuscate.NewObfuscator(obfuscate.Config{})
+	} else {
+		o = sqlObfuscatorPool.Get().(*obfuscate.Obfuscator)
+		defer sqlObfuscatorPool.Put(o)
 	}
 	oq, err := o.ObfuscateSQLString(resource)
 	if err != nil {
