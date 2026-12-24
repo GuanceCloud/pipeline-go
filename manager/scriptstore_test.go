@@ -9,14 +9,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/constants"
+	"github.com/GuanceCloud/pipeline-go/lang"
 	"github.com/GuanceCloud/pipeline-go/lang/platypus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func whichStore(c *Manager, cat point.Category) *ScriptStore {
@@ -300,4 +304,182 @@ func TestPlDirStruct(t *testing.T) {
 	act := SearchWorkspaceScripts(bPath)
 
 	assert.Equal(t, expt, act)
+}
+
+func TestScriptStoreUpdateScriptsAtomicSnapshot(t *testing.T) {
+	const batchSize = 40
+
+	setA := make(map[string]string, batchSize)
+	setB := make(map[string]string, batchSize)
+	for i := 0; i < batchSize; i++ {
+		setA[fmt.Sprintf("a_%02d.p", i)] = `set_tag(batch, "A")`
+		setB[fmt.Sprintf("b_%02d.p", i)] = `set_tag(batch, "B")`
+	}
+
+	store := NewScriptStore(point.Logging, ManagerCfg{})
+	require.Nil(t, store.UpdateScriptsWithNS(constants.NSDefault, setA, nil))
+
+	snapA := store.indexSnap.Load()
+	require.NotNil(t, snapA)
+	require.Len(t, snapA.scripts, batchSize)
+
+	// No-op update on an unrelated empty namespace must not republish snapshot.
+	require.Nil(t, store.UpdateScriptsWithNS(constants.NSGitRepo, nil, nil))
+	assert.Same(t, snapA, store.indexSnap.Load())
+
+	// Phase 1: flip disjoint script sets A <-> B while concurrent lock-free readers
+	// inspect store.indexSnap. Every observed snapshot must be strictly all-A or all-B,
+	// never a partial or mixed intermediate state.
+	var stop atomic.Bool
+	var partialReads atomic.Int64
+	var totalReads atomic.Int64
+	var wg sync.WaitGroup
+
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				snap := store.indexSnap.Load()
+				if snap == nil {
+					partialReads.Add(1)
+					continue
+				}
+				totalReads.Add(1)
+				aCount, bCount := 0, 0
+				for name := range snap.scripts {
+					if strings.HasPrefix(name, "a_") {
+						aCount++
+					} else if strings.HasPrefix(name, "b_") {
+						bCount++
+					}
+				}
+				if !((aCount == batchSize && bCount == 0) || (bCount == batchSize && aCount == 0)) {
+					partialReads.Add(1)
+				}
+				// Also exercise public lock-free IndexGet concurrently under -race.
+				_, _ = store.IndexGet("a_00.p")
+				_, _ = store.IndexGet("b_00.p")
+			}
+		}()
+	}
+
+	for iter := 0; iter < 30; iter++ {
+		if iter%2 == 0 {
+			require.Nil(t, store.UpdateScriptsWithNS(constants.NSDefault, setB, nil))
+		} else {
+			require.Nil(t, store.UpdateScriptsWithNS(constants.NSDefault, setA, nil))
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	assert.Greater(t, totalReads.Load(), int64(0))
+	assert.Equal(t, int64(0), partialReads.Load(), "readers must never observe half-updated snapshots")
+
+	// Phase 2: in-place multi-script updates (same names, v1 <-> v2) must also be atomic.
+	setV1 := make(map[string]string, batchSize)
+	setV2 := make(map[string]string, batchSize)
+	const contentV1 = `set_tag(ver, "v1")`
+	const contentV2 = `set_tag(ver, "v2")`
+	for i := 0; i < batchSize; i++ {
+		name := fmt.Sprintf("s_%02d.p", i)
+		setV1[name] = contentV1
+		setV2[name] = contentV2
+	}
+
+	require.Nil(t, store.UpdateScriptsWithNS(constants.NSDefault, setV1, nil))
+	stop.Store(false)
+	partialReads.Store(0)
+	totalReads.Store(0)
+
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				snap := store.indexSnap.Load()
+				if snap == nil || len(snap.scripts) != batchSize {
+					partialReads.Add(1)
+					continue
+				}
+				totalReads.Add(1)
+				v1Count, v2Count := 0, 0
+				for _, sc := range snap.scripts {
+					switch sc.Content() {
+					case contentV1:
+						v1Count++
+					case contentV2:
+						v2Count++
+					}
+				}
+				if !((v1Count == batchSize && v2Count == 0) || (v2Count == batchSize && v1Count == 0)) {
+					partialReads.Add(1)
+				}
+			}
+		}()
+	}
+
+	for iter := 0; iter < 30; iter++ {
+		if iter%2 == 0 {
+			require.Nil(t, store.UpdateScriptsWithNS(constants.NSDefault, setV2, nil))
+		} else {
+			require.Nil(t, store.UpdateScriptsWithNS(constants.NSDefault, setV1, nil))
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	assert.Greater(t, totalReads.Load(), int64(0))
+	assert.Equal(t, int64(0), partialReads.Load(), "readers must never observe mixed v1/v2 snapshots")
+
+	// Phase 3: verify direct callers of indexStore/indexDelete/indexUpdate/indexDeleteAndBack
+	// still publish immediately to indexSnap.
+	directStore := NewScriptStore(point.Logging, ManagerCfg{})
+	compiled, errs := platypus.NewScripts(
+		map[string]string{"direct.p": `set_tag(k, "1")`},
+		lang.WithNS(constants.NSDefault),
+		lang.WithCat(point.Logging),
+	)
+	require.Empty(t, errs)
+	sc := compiled["direct.p"]
+	defer sc.Cleanup()
+
+	directStore.indexStore(sc)
+	got, ok := directStore.IndexGet("direct.p")
+	require.True(t, ok)
+	assert.Same(t, sc, got)
+
+	directStore.indexDelete("direct.p")
+	_, ok = directStore.IndexGet("direct.p")
+	assert.False(t, ok)
+
+	directStore.indexUpdate(sc)
+	got, ok = directStore.IndexGet("direct.p")
+	require.True(t, ok)
+	assert.Same(t, sc, got)
+
+	directStore.indexDeleteAndBack("direct.p", constants.NSDefault, directStore.storage.scripts)
+	_, ok = directStore.IndexGet("direct.p")
+	assert.False(t, ok)
+}
+
+func BenchmarkUpdateScriptsWithNS100(b *testing.B) {
+	const n = 100
+	setA := make(map[string]string, n)
+	setB := make(map[string]string, n)
+	for i := 0; i < n; i++ {
+		setA[fmt.Sprintf("a_%03d.p", i)] = `set_tag(batch, "A")`
+		setB[fmt.Sprintf("b_%03d.p", i)] = `set_tag(batch, "B")`
+	}
+	store := NewScriptStore(point.Logging, ManagerCfg{})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i%2 == 0 {
+			store.UpdateScriptsWithNS(constants.NSDefault, setA, nil)
+		} else {
+			store.UpdateScriptsWithNS(constants.NSDefault, setB, nil)
+		}
+	}
 }
