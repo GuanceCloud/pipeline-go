@@ -82,11 +82,11 @@ func TestSnapshotManagerLockFreeLeasesAndExactOnceRetire(t *testing.T) {
 
 	// Gen 0 MUST NOT be retired while pinned lease is still held!
 	assert.False(t, gen0Retired.Load())
-	pinned.Release()
-	assert.True(t, gen0Retired.Load())
-
 	close(stopReaders)
 	wg.Wait()
+	assert.False(t, gen0Retired.Load())
+	pinned.Release()
+	assert.True(t, gen0Retired.Load())
 
 	// Closing the SnapshotManager retires the final active generation too.
 	sm.Close()
