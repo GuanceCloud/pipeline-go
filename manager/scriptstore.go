@@ -8,6 +8,7 @@ package manager
 import (
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/logger"
@@ -53,6 +54,11 @@ func NSFindPriority(ns string) int {
 	}
 }
 
+type scriptIndexSnapshot struct {
+	scripts       map[string]*platypus.PlScript
+	defaultScript string
+}
+
 type ScriptStore struct {
 	category point.Category
 
@@ -62,6 +68,7 @@ type ScriptStore struct {
 
 	index     map[string]*platypus.PlScript
 	indexLock sync.RWMutex
+	indexSnap atomic.Pointer[scriptIndexSnapshot]
 
 	cfg ManagerCfg
 }
@@ -72,7 +79,7 @@ type scriptStorage struct {
 }
 
 func NewScriptStore(category point.Category, cfg ManagerCfg) *ScriptStore {
-	return &ScriptStore{
+	s := &ScriptStore{
 		category: category,
 		storage: scriptStorage{
 			scripts: map[string]map[string]*platypus.PlScript{
@@ -85,21 +92,44 @@ func NewScriptStore(category point.Category, cfg ManagerCfg) *ScriptStore {
 		index: map[string]*platypus.PlScript{},
 		cfg:   cfg,
 	}
+	s.indexSnap.Store(&scriptIndexSnapshot{
+		scripts: map[string]*platypus.PlScript{},
+	})
+	return s
+}
+
+func (store *ScriptStore) publishIndexLocked() {
+	cloned := make(map[string]*platypus.PlScript, len(store.index))
+	for k, v := range store.index {
+		cloned[k] = v
+	}
+	store.indexSnap.Store(&scriptIndexSnapshot{
+		scripts:       cloned,
+		defaultScript: store.defultScript,
+	})
 }
 
 func (store *ScriptStore) SetDefaultScript(name string) {
 	store.indexLock.Lock()
 	defer store.indexLock.Unlock()
 	store.defultScript = name
+	store.publishIndexLocked()
 }
 
 func (store *ScriptStore) GetDefaultScript() string {
+	if snap := store.indexSnap.Load(); snap != nil {
+		return snap.defaultScript
+	}
 	store.indexLock.RLock()
 	defer store.indexLock.RUnlock()
 	return store.defultScript
 }
 
 func (store *ScriptStore) IndexGet(name string) (*platypus.PlScript, bool) {
+	if snap := store.indexSnap.Load(); snap != nil {
+		v, ok := snap.scripts[name]
+		return v, ok
+	}
 	store.indexLock.RLock()
 	defer store.indexLock.RUnlock()
 	if v, ok := store.index[name]; ok {
@@ -109,6 +139,10 @@ func (store *ScriptStore) IndexGet(name string) (*platypus.PlScript, bool) {
 }
 
 func (store *ScriptStore) IndexDefault() (*platypus.PlScript, bool) {
+	if snap := store.indexSnap.Load(); snap != nil {
+		v, ok := snap.scripts[snap.defaultScript]
+		return v, ok
+	}
 	store.indexLock.RLock()
 	defer store.indexLock.RUnlock()
 
@@ -145,6 +179,7 @@ func (store *ScriptStore) indexStore(script *platypus.PlScript) {
 		store.index = map[string]*platypus.PlScript{}
 	}
 	store.index[script.Name()] = script
+	store.publishIndexLocked()
 }
 
 func (store *ScriptStore) indexDelete(name string) {
@@ -152,6 +187,7 @@ func (store *ScriptStore) indexDelete(name string) {
 	defer store.indexLock.Unlock()
 
 	delete(store.index, name)
+	store.publishIndexLocked()
 }
 
 func (store *ScriptStore) indexUpdate(script *platypus.PlScript) {

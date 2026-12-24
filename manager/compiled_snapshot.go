@@ -42,5 +42,10 @@ func NewCompiledSnapshot(cfg ManagerCfg, scripts []*platypus.PlScript) (*Manager
 			store.index[name] = script
 		}
 	}
+	for _, store := range m.storeMap {
+		if store != nil {
+			store.publishIndexLocked()
+		}
+	}
 	return m, nil
 }
