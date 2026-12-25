@@ -62,8 +62,10 @@ func sendReq(req *http.Request, cli *http.Client) (resp *http.Response, err erro
 	return resp, nil
 }
 
+const maxDrainBodyBytes = 1 << 20
+
 func drainAndClose(body io.ReadCloser) {
-	_, _ = io.Copy(io.Discard, body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBodyBytes))
 	_ = body.Close()
 }
 
@@ -80,6 +82,18 @@ func NewDKRecver(addresses []string) (*DKRecver, error) {
 	receiver := &DKRecver{
 		httpCli: &http.Client{
 			Timeout: 30 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				if req == nil || req.URL == nil {
+					return fmt.Errorf("invalid redirect target")
+				}
+				if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+					return fmt.Errorf("unsupported redirect scheme: %s", req.URL.Scheme)
+				}
+				return nil
+			},
 			Transport: &http.Transport{
 				DialContext: (&net.Dialer{
 					Timeout:   time.Second * 30,

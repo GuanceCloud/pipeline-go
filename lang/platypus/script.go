@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -77,6 +78,10 @@ type PlScript struct {
 
 	shadowMismatches atomic.Uint64
 
+	activeRefs  atomic.Int64
+	retiredOnce sync.Once
+	cleanupOnce sync.Once
+
 	updateTS int64
 }
 
@@ -124,6 +129,13 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 	}
 
 	if opt.LanguageABI >= parser.LanguageABIWave1 {
+		if opt.Backend == lang.BackendLegacy {
+			errMap := make(map[string]error, len(scripts))
+			for name := range scripts {
+				errMap[name] = fmt.Errorf("BackendLegacy does not support LanguageABIWave1")
+			}
+			return map[string]*PlScript{}, errMap
+		}
 		vmProgs, vmErrs = vm.CompileBundle(scripts, compileOpts)
 		retErr = vmErrs
 	} else {
@@ -184,6 +196,7 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 		if opt.Cache != nil && (scriptUsesCache(ng) || (prog != nil && prog.Effects&vm.EffectCache != 0)) {
 			s.opt.Cache = opt.Cache()
 		}
+		s.activeRefs.Store(1)
 		return s
 	}
 
@@ -288,6 +301,10 @@ func (script *PlScript) RunWithRuntimeOpts(
 
 	if plpt == nil {
 		return fmt.Errorf("no data")
+	}
+
+	if script.enterRun() {
+		defer script.leaveRun()
 	}
 
 	plpt.SetAggBuckets(script.opt.Bucket)
@@ -417,19 +434,25 @@ func (script *PlScript) runVMSingle(
 	return nil
 }
 
+const shadowSideEffectMask = vm.EffectAggregate | vm.EffectCache | vm.EffectWindow | vm.EffectNetwork
+
 func (script *PlScript) runShadowOracle(
 	plpt ptinput.PlInputPt,
 	signal plruntime.Signal,
 	opt *lang.LogOption,
 	startTime time.Time,
 ) error {
+	// Never run the Legacy shadow pass against shared mutable production
+	// services (aggregation buckets, caches, point windows, HTTP endpoints),
+	// which would duplicate externally visible side effects.
+	if script.vmProg != nil && script.vmProg.Effects&shadowSideEffectMask != 0 {
+		return script.runVMSingle(plpt, signal, opt, startTime)
+	}
+
 	var shadow *ptinput.Pt
 	if ptWrap, ok := plpt.(*ptinput.Pt); ok && ptWrap.Point() != nil {
 		shadowPt := clonePointForShadow(ptWrap.Point(), ptWrap.Category())
 		shadow = ptinput.PtWrap(ptWrap.Category(), shadowPt)
-		shadow.SetAggBuckets(script.opt.Bucket)
-		shadow.SetCache(script.opt.Cache)
-		shadow.SetPtWinPool(script.opt.PtWindow)
 		shadow.SetIPDB(ptWrap.GetIPDB())
 		shadow.SetPlReferTables(ptWrap.GetPlReferTables())
 		shadow.SetStatusMapping(ptWrap.GetStatusMapping())
@@ -453,6 +476,9 @@ func (script *PlScript) runShadowOracle(
 				}
 			}
 			shadow.KeyTime2Time()
+			for _, sub := range shadow.GetSubPoint() {
+				sub.KeyTime2Time()
+			}
 		}
 		if (vmErr != nil) != (legErr != nil) || !shadowPointsEqual(plpt, shadow) {
 			script.shadowMismatches.Add(1)
@@ -518,7 +544,22 @@ func shadowPointsEqual(a, b ptinput.PlInputPt) bool {
 	if !reflect.DeepEqual(a.Tags(), b.Tags()) {
 		return false
 	}
-	return reflect.DeepEqual(a.Fields(), b.Fields())
+	if !reflect.DeepEqual(a.Fields(), b.Fields()) {
+		return false
+	}
+	subA, subB := a.GetSubPoint(), b.GetSubPoint()
+	if len(subA) != len(subB) {
+		return false
+	}
+	for i := range subA {
+		if subA[i].GetPtName() != subB[i].GetPtName() ||
+			subA[i].PtTime().UnixNano() != subB[i].PtTime().UnixNano() ||
+			!reflect.DeepEqual(subA[i].Tags(), subB[i].Tags()) ||
+			!reflect.DeepEqual(subA[i].Fields(), subB[i].Fields()) {
+			return false
+		}
+	}
+	return true
 }
 
 // RunBatch executes the script across a batch of points reusing a single
@@ -553,6 +594,10 @@ func (script *PlScript) RunBatchWithEnv(
 		res.Errors = len(pts)
 		res.Kept = append(res.Kept, pts...)
 		return res
+	}
+
+	if script.enterRun() {
+		defer script.leaveRun()
 	}
 
 	isLogging := script.opt.Cat == point.Logging
@@ -695,17 +740,65 @@ func (script *PlScript) Content() string {
 	return script.content
 }
 
-// Cleanup is used to clean up resources
+func (script *PlScript) enterRun() bool {
+	if script == nil {
+		return false
+	}
+	for {
+		cur := script.activeRefs.Load()
+		if cur <= 0 {
+			return false
+		}
+		if script.activeRefs.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (script *PlScript) leaveRun() {
+	if script.activeRefs.Add(-1) == 0 {
+		script.doCleanup()
+	}
+}
+
+// AcquireLease pins this script's backing resources (Cache, Bucket, PtWindow)
+// until the returned release callback is invoked. Returns (nil, false) if the
+// script has already been retired and drained.
+func (script *PlScript) AcquireLease() (func(), bool) {
+	if !script.enterRun() {
+		return nil, false
+	}
+	var once sync.Once
+	return func() {
+		once.Do(script.leaveRun)
+	}, true
+}
+
+// Cleanup retires this script and releases its resources once all in-flight
+// executions and active leases finish.
 func (script *PlScript) Cleanup() {
-	if script.opt.Bucket != nil && script.ownsBucket {
-		script.opt.Bucket.StopAllBukScanner()
+	if script == nil {
+		return
 	}
-	if script.opt.Cache != nil {
-		script.opt.Cache.Stop()
-	}
-	if script.opt.PtWindow != nil {
-		script.opt.PtWindow.Deprecated()
-	}
+	script.retiredOnce.Do(func() {
+		if script.activeRefs.Add(-1) <= 0 {
+			script.doCleanup()
+		}
+	})
+}
+
+func (script *PlScript) doCleanup() {
+	script.cleanupOnce.Do(func() {
+		if script.opt.Bucket != nil && script.ownsBucket {
+			script.opt.Bucket.StopAllBukScanner()
+		}
+		if script.opt.Cache != nil {
+			script.opt.Cache.Stop()
+		}
+		if script.opt.PtWindow != nil {
+			script.opt.PtWindow.Deprecated()
+		}
+	})
 }
 
 func (script *PlScript) writeMetric(pt, ptDrop, ptError float64, cost time.Duration) {

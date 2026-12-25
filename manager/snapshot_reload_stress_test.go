@@ -10,11 +10,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/constants"
 	"github.com/GuanceCloud/pipeline-go/lang"
 	"github.com/GuanceCloud/pipeline-go/lang/platypus"
+	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -132,4 +134,46 @@ func TestEval_S4_ConcurrentSnapshotLeaseUseRunBatchDuringHotReload(t *testing.T)
 
 	sm.Close()
 	assert.Equal(t, int64(25), retired.Load(), "every published snapshot must retire exactly once")
+}
+
+func TestSnapshotManagerRepublishSameManagerDoesNotRetireActive(t *testing.T) {
+	sm := NewSnapshotManager()
+	mgr := NewManager(NewManagerCfg(nil, nil))
+	var retired atomic.Int64
+	retireFn := func(*Manager) { retired.Add(1) }
+
+	sm.Publish(mgr, retireFn)
+	sm.Publish(mgr, retireFn)
+	assert.Equal(t, int64(0), retired.Load(), "republishing the same Manager must not retire the active instance")
+
+	sm.Close()
+	assert.Equal(t, int64(1), retired.Load(), "closing the SnapshotManager retires the manager exactly once")
+}
+
+func TestScriptStoreInPlaceUpdateDrainsActiveScriptLease(t *testing.T) {
+	mgr := NewManager(NewManagerCfg(nil, nil))
+	mgr.LoadScripts(constants.NSDefault, map[point.Category]map[string]string{
+		point.Logging: {
+			"cache_s.p": `cache_set("k", "v1", 60); got = cache_get("k"); add_key(got)`,
+		},
+	}, nil)
+
+	sc, release, ok := mgr.QueryScriptLease(point.Logging, "cache_s.p")
+	require.True(t, ok)
+	require.NotNil(t, sc)
+
+	// Replace script via in-place UpdateScriptsWithNS while lease is held.
+	mgr.LoadScripts(constants.NSDefault, map[point.Category]map[string]string{
+		point.Logging: {
+			"cache_s.p": `cache_set("k", "v2", 60); got = cache_get("k"); add_key(got)`,
+		},
+	}, nil)
+
+	// Leased v1 script's cache must remain open and functional until release()!
+	plpt := ptinput.NewPlPt(point.Logging, "svc", nil, map[string]any{"message": "hi"}, time.Now())
+	require.NoError(t, sc.Run(plpt, nil, nil))
+	assert.Equal(t, "v1", plpt.Fields()["got"])
+
+	// Releasing the lease now cleanly drains and stops v1's cache.
+	release()
 }

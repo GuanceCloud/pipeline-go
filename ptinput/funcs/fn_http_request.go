@@ -24,15 +24,99 @@ import (
 
 const defaultMaxHTTPRespBodySize int64 = 10 << 20 // 10 MiB
 
-var defaultTransport http.RoundTripper = &http.Transport{
-	DialContext: ((&net.Dialer{
+var (
+	baseDialer = &net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
-	}).DialContext),
-	MaxIdleConns:          100,
-	IdleConnTimeout:       90 * time.Second,
-	TLSHandshakeTimeout:   10 * time.Second,
-	ExpectContinueTimeout: 1 * time.Second,
+	}
+	defaultTransport http.RoundTripper = &http.Transport{
+		DialContext:           policyDialContext,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+)
+
+func isInternalIP(ip net.IP) bool {
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified()
+}
+
+// policyDialContext enforces gNetFilterPolicy on the exact IP dialed,
+// preventing DNS rebinding and dual-record SSRF bypasses.
+func policyDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	policy := gNetFilterPolicy.Load()
+	if policy == nil || (!policy.disableInternal && len(policy.cidrsWhitelist) == 0 && len(policy.hostWhitelist) == 0) {
+		return baseDialer.DialContext(ctx, network, addr)
+	}
+
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, allowed := range policy.hostWhitelist {
+		if host == allowed {
+			return baseDialer.DialContext(ctx, network, addr)
+		}
+	}
+
+	var ips []net.IP
+	if parsed := net.ParseIP(host); parsed != nil {
+		ips = []net.IP{parsed}
+	} else {
+		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(resolved) == 0 {
+			return nil, fmt.Errorf("dial target %q blocked: dns resolution failed", host)
+		}
+		ips = make([]net.IP, 0, len(resolved))
+		for _, ipAddr := range resolved {
+			ips = append(ips, ipAddr.IP)
+		}
+	}
+
+	var allowedIPs []net.IP
+	if len(policy.cidrsWhitelist) > 0 {
+		for _, ip := range ips {
+			for _, cidr := range policy.cidrsWhitelist {
+				if _, ipNet, err := net.ParseCIDR(cidr); err == nil && ipNet != nil && ipNet.Contains(ip) {
+					allowedIPs = append(allowedIPs, ip)
+					break
+				}
+			}
+		}
+		if len(allowedIPs) == 0 {
+			return nil, fmt.Errorf("dial target %q blocked by net filter policy", host)
+		}
+	} else if len(policy.hostWhitelist) > 0 {
+		return nil, fmt.Errorf("dial target %q blocked by net filter policy", host)
+	} else if policy.disableInternal {
+		for _, ip := range ips {
+			if isInternalIP(ip) {
+				return nil, fmt.Errorf("dial target %q blocked: internal ip %s", host, ip.String())
+			}
+		}
+		allowedIPs = ips
+	} else {
+		allowedIPs = ips
+	}
+
+	var lastErr error
+	for _, ip := range allowedIPs {
+		conn, err := baseDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("dial target %q blocked by net filter policy", host)
 }
 
 type netFilterPolicy struct {
@@ -115,11 +199,7 @@ func filterHost(host string, disableInternal bool, cidrsWhite, hostWhite []strin
 	// disable internal netwrok
 	if disableInternal {
 		for _, ip := range ips {
-			if ip.IsLoopback() ||
-				ip.IsPrivate() ||
-				ip.IsLinkLocalUnicast() ||
-				ip.IsLinkLocalMulticast() ||
-				ip.IsUnspecified() {
+			if isInternalIP(ip) {
 				return true
 			}
 		}

@@ -15,8 +15,8 @@ func isHashableQueryValue(v any) bool {
 	case nil, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, bool:
 		return true
 	default:
-		t := reflect.TypeOf(v)
-		return t != nil && t.Comparable()
+		rv := reflect.ValueOf(v)
+		return rv.IsValid() && rv.Comparable()
 	}
 }
 

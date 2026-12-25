@@ -153,6 +153,9 @@ type ptsGroup struct {
 }
 
 func (g *ptsGroup) addMetric(tagsValue []string, name, action string, value any) bool {
+	if !isValidAggAction(action) {
+		return false
+	}
 	if g.timeline == nil {
 		g.timeline = map[uint64][]*aggFields{}
 	}
@@ -306,7 +309,7 @@ func (buk *bucket) setExtraTag(extra map[string]string) {
 func (buk *bucket) AddMetric(fieldName, action string, tagsName,
 	tagsValue []string, aggField any,
 ) bool {
-	if len(tagsName) != len(tagsValue) {
+	if len(tagsName) != len(tagsValue) || !isValidAggAction(action) {
 		return false
 	}
 	tagNameHash := hashStringTuple(tagsName)
@@ -436,9 +439,19 @@ func endAgg(b *bucket) []*point.Point {
 
 	if !b.keepValue {
 		b.groups = map[uint64][]*tagNameGroup{}
+		b.curCount = 0
 	}
 
 	return pts
+}
+
+func isValidAggAction(action string) bool {
+	switch action {
+	case "avg", "sum", "min", "max", "set":
+		return true
+	default:
+		return false
+	}
 }
 
 type aggMetric interface {

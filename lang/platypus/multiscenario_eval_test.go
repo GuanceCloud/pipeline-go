@@ -17,6 +17,7 @@ import (
 	"github.com/GuanceCloud/pipeline-go/internal/oracle"
 	"github.com/GuanceCloud/pipeline-go/lang"
 	"github.com/GuanceCloud/pipeline-go/lang/platypus"
+	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
 	"github.com/GuanceCloud/platypus/pkg/parser"
 	"github.com/stretchr/testify/assert"
@@ -660,4 +661,44 @@ func BenchmarkEval_S3_StructuredTelemetry(b *testing.B) {
 			_ = vmCT["ct.p"].RunBatch(pts[:n], nil, nil)
 		}
 	})
+}
+
+func TestWave1WithExplicitLegacyBackendRejectedConsistently(t *testing.T) {
+	scripts, errs := platypus.NewScripts(
+		map[string]string{"w1.p": `fn f(x) { return x + 1 }; add_key(v, f(1))`},
+		lang.WithCat(point.Logging),
+		lang.WithBackend(lang.BackendLegacy),
+		lang.WithLanguageABI(parser.LanguageABIWave1),
+	)
+	assert.Empty(t, scripts)
+	require.Contains(t, errs, "w1.p")
+	assert.Contains(t, errs["w1.p"].Error(), "BackendLegacy does not support LanguageABIWave1")
+}
+
+func TestShadowOracleSkipsDuplicateSideEffects(t *testing.T) {
+	var uploaded []*point.Point
+	scripts, errs := platypus.NewScripts(
+		map[string]string{
+			"agg.p": `
+agg_create("req_agg", on_count=100, keep_value=false)
+agg_metric("req_agg", "cnt", "sum", ["svc"], "v")
+add_key(ok, true)
+`,
+		},
+		lang.WithCat(point.Logging),
+		lang.WithBackend(lang.BackendShadowOracle),
+		lang.WithAggBkt(func(_ point.Category, _ string, d any) error {
+			uploaded = append(uploaded, d.([]*point.Point)...)
+			return nil
+		}, nil),
+	)
+	require.Empty(t, errs)
+	sc := scripts["agg.p"]
+
+	plpt := ptinput.NewPlPt(point.Logging, "svc", map[string]string{"svc": "api"}, map[string]any{"message": "hi", "v": int64(1)}, time.Unix(1700000000, 0))
+	require.NoError(t, sc.Run(plpt, nil, nil))
+	sc.Cleanup()
+
+	require.Len(t, uploaded, 1)
+	assert.Equal(t, float64(1), uploaded[0].Get("cnt"), "ShadowOracle must not duplicate agg_metric writes")
 }

@@ -85,14 +85,25 @@ func decodeSeries(s gjson.Result) (*SeriesView, error) {
 	if !names.IsArray() || !values.IsArray() {
 		return nil, nil
 	}
+	const (
+		maxSeriesColumns = 65_536
+		maxSeriesCells   = 64_000_000
+	)
 	var cols []Column
 	var skip []bool
+	colExceeded := false
 	names.ForEach(func(_, name gjson.Result) bool {
+		if len(cols) >= maxSeriesColumns {
+			colExceeded = true
+			return false
+		}
 		cols = append(cols, Column{Name: strings.Clone(name.Str)})
 		skip = append(skip, name.Type != gjson.String)
 		return true
 	})
-	const maxSeriesCells = 64_000_000
+	if colExceeded {
+		return nil, fmt.Errorf("dql series exceeds max column count (%d)", maxSeriesColumns)
+	}
 	n := 0
 	numCols := len(cols)
 	values.ForEach(func(_, row gjson.Result) bool {

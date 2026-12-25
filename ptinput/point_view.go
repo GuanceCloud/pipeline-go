@@ -157,6 +157,7 @@ type PointView struct {
 
 	cells     []slotCell
 	dirtyList []FieldSlot
+	remapIdx  []uint32
 	dropped   bool
 	timeSet   bool
 	timeNano  int64
@@ -209,6 +210,11 @@ func (pv *PointView) Reset() {
 		clear(pv.cells)
 		pv.cells = pv.cells[:0]
 		pv.dirtyList = pv.dirtyList[:0]
+	}
+	if cap(pv.remapIdx) > maxPooledViewSlots {
+		pv.remapIdx = nil
+	} else {
+		pv.remapIdx = pv.remapIdx[:0]
 	}
 	pv.pt = nil
 	pv.owner = nil
@@ -492,6 +498,9 @@ func anyToScalarVMValue(val any, dtype ast.DType) vm.Value {
 // SetSlotValue writes a scalar vm.Value into a projected slot in O(1) time
 // with zero any-boxing, preserving existing tag status unless previously deleted.
 func (pv *PointView) SetSlotValue(slot FieldSlot, val vm.Value, asTag bool) {
+	if int(slot) >= len(pv.cells) {
+		return
+	}
 	c := &pv.cells[slot]
 	if c.state != slotDirty && c.state != slotDeleted {
 		pv.dirtyList = append(pv.dirtyList, slot)
@@ -522,11 +531,11 @@ func (pv *PointView) GetSlot(slot FieldSlot) (any, ast.DType, bool) {
 		return nil, ast.Nil, false
 	}
 	if !c.loaded {
-		if c.hasVMVal {
-			c.val, c.dtype = vmValueToAny(c.vmVal)
-			c.loaded = true
-		} else if c.kv != nil {
+		if c.kv != nil {
 			c.val, c.dtype = getVal(c.kv, false)
+			c.loaded = true
+		} else if c.hasVMVal {
+			c.val, c.dtype = vmValueToAny(c.vmVal)
 			c.loaded = true
 		}
 	}
@@ -541,6 +550,9 @@ func (pv *PointView) GetSlot(slot FieldSlot) (any, ast.DType, bool) {
 // SetSlot updates or inserts a projected field slot in O(1) time, preserving
 // existing tag status unless previously deleted.
 func (pv *PointView) SetSlot(slot FieldSlot, val any, dtype ast.DType, asTag bool) {
+	if int(slot) >= len(pv.cells) {
+		return
+	}
 	c := &pv.cells[slot]
 	if c.state != slotDirty && c.state != slotDeleted {
 		pv.dirtyList = append(pv.dirtyList, slot)
@@ -667,6 +679,13 @@ func (pv *PointView) DeleteKey(key string) {
 }
 
 func (pv *PointView) compactKVsAndRemap(kvs point.KVs) {
+	oldLen := len(kvs)
+	if cap(pv.remapIdx) < oldLen {
+		pv.remapIdx = make([]uint32, oldLen)
+	} else {
+		pv.remapIdx = pv.remapIdx[:oldLen]
+	}
+
 	w := 0
 	for oldIdx, kv := range kvs {
 		if kv != nil {
@@ -674,43 +693,22 @@ func (pv *PointView) compactKVsAndRemap(kvs point.KVs) {
 				kvs[w] = kv
 			}
 			w++
+			pv.remapIdx[oldIdx] = uint32(w)
+		} else {
+			pv.remapIdx[oldIdx] = 0
 		}
 	}
-	for i := w; i < len(kvs); i++ {
+	for i := w; i < oldLen; i++ {
 		kvs[i] = nil
 	}
 	kvs = kvs[:w]
 
 	for i := range pv.cells {
 		c := &pv.cells[i]
-		if c.kvIdx1 == 0 {
-			continue
-		}
-		if c.kv != nil {
-			idx := int(c.kvIdx1) - 1
-			if idx >= len(kvs) {
-				idx = len(kvs) - 1
-			}
-			for idx >= 0 && kvs[idx] != c.kv {
-				idx--
-			}
-			if idx >= 0 {
-				c.kvIdx1 = uint32(idx + 1)
-			} else {
-				c.kvIdx1 = 0
-			}
-		} else {
-			// Dirty/deleted cell whose kv pointer was cleared: locate by schema key.
-			key := pv.schema.names[i]
-			idx := int(c.kvIdx1) - 1
-			if idx >= len(kvs) {
-				idx = len(kvs) - 1
-			}
-			for idx >= 0 && kvs[idx].Key != key {
-				idx--
-			}
-			if idx >= 0 {
-				c.kvIdx1 = uint32(idx + 1)
+		if c.kvIdx1 > 0 {
+			oldIdx := int(c.kvIdx1) - 1
+			if oldIdx < oldLen {
+				c.kvIdx1 = pv.remapIdx[oldIdx]
 			} else {
 				c.kvIdx1 = 0
 			}
@@ -759,16 +757,16 @@ func (pv *PointView) GetRaw(key string) (any, ast.DType, error) {
 		if c.state == slotMissing || c.state == slotDeleted {
 			return nil, ast.Nil, ErrKeyNotExist
 		}
-		if c.state == slotBound && c.kv != nil {
+		if c.kv != nil {
 			v, dt := getVal(c.kv, true)
-			return v, dt, nil
-		}
-		if c.hasVMVal {
-			v, dt := vmValueToAny(c.vmVal)
 			return v, dt, nil
 		}
 		if c.loaded {
 			return c.val, c.dtype, nil
+		}
+		if c.hasVMVal {
+			v, dt := vmValueToAny(c.vmVal)
+			return v, dt, nil
 		}
 		return nil, ast.Nil, nil
 	}
@@ -900,47 +898,19 @@ func (pv *PointView) RenameKey(from, to string) error {
 		if tc.state != slotDirty && tc.state != slotDeleted {
 			pv.dirtyList = append(pv.dirtyList, toSlot)
 		}
-		if fc.state == slotBound && fc.kv != nil {
-			// Preserve original physical KV semantics for clean bound fields
-			// (e.g. composite Field_A) even if GetSlotValue cached a vmVal.
-			if _, isAny := fc.kv.Val.(*point.Field_A); isAny {
-				v, dt := getVal(fc.kv, true)
-				tc.val = v
-				tc.vmVal = vm.Value{}
-				tc.kv = nil
-				tc.dtype = dt
-				tc.isTag = fromIsTag
-				tc.loaded = true
-				tc.hasVMVal = false
-				tc.state = slotDirty
-			} else if fc.hasVMVal {
-				tc.vmVal = fc.vmVal
-				tc.val = nil
-				tc.kv = nil
-				tc.dtype = fc.vmVal.Kind.DType()
-				tc.isTag = fromIsTag
-				tc.loaded = false
-				tc.hasVMVal = true
-				tc.state = slotDirty
-			} else {
-				vmV := kvToVMValue(fc.kv)
-				tc.vmVal = vmV
-				tc.val = nil
-				tc.kv = nil
-				tc.dtype = vmV.Kind.DType()
-				tc.isTag = fromIsTag
-				tc.loaded = false
-				tc.hasVMVal = true
-				tc.state = slotDirty
-			}
-		} else if fc.hasVMVal {
-			tc.vmVal = fc.vmVal
+		if fc.kv != nil {
+			// Preserve the exact physical *point.Field (Field_A, Field_D, Field_U,
+			// metadata) regardless of whether GetSlotValue cached a scalar vmVal.
+			cp := *fc.kv
+			cp.Key = to
+			cp.IsTag = fromIsTag
+			tc.kv = &cp
 			tc.val = nil
-			tc.kv = nil
-			tc.dtype = fc.vmVal.Kind.DType()
+			tc.vmVal = vm.Value{}
+			tc.dtype = ast.Nil
 			tc.isTag = fromIsTag
 			tc.loaded = false
-			tc.hasVMVal = true
+			tc.hasVMVal = false
 			tc.state = slotDirty
 		} else if fc.loaded {
 			tc.val = fc.val
@@ -951,29 +921,15 @@ func (pv *PointView) RenameKey(from, to string) error {
 			tc.loaded = true
 			tc.hasVMVal = false
 			tc.state = slotDirty
-		} else if fc.kv != nil {
-			// Lazily bound from pt.KVs() — copy via vmVal for scalars or GetRaw for composites.
-			if _, isAny := fc.kv.Val.(*point.Field_A); isAny {
-				v, dt := getVal(fc.kv, true)
-				tc.val = v
-				tc.vmVal = vm.Value{}
-				tc.kv = nil
-				tc.dtype = dt
-				tc.isTag = fromIsTag
-				tc.loaded = true
-				tc.hasVMVal = false
-				tc.state = slotDirty
-			} else {
-				vmV := kvToVMValue(fc.kv)
-				tc.vmVal = vmV
-				tc.val = nil
-				tc.kv = nil
-				tc.dtype = vmV.Kind.DType()
-				tc.isTag = fromIsTag
-				tc.loaded = false
-				tc.hasVMVal = true
-				tc.state = slotDirty
-			}
+		} else if fc.hasVMVal {
+			tc.vmVal = fc.vmVal
+			tc.val = nil
+			tc.kv = nil
+			tc.dtype = fc.vmVal.Kind.DType()
+			tc.isTag = fromIsTag
+			tc.loaded = false
+			tc.hasVMVal = true
+			tc.state = slotDirty
 		}
 		pv.DeleteSlot(fromSlot)
 		return nil
@@ -1276,7 +1232,23 @@ func (pv *PointView) Commit() {
 		key := pv.schema.names[slot]
 		switch c.state {
 		case slotDirty:
-			if c.hasVMVal {
+			if c.kv != nil {
+				// Preserved physical *point.Field (e.g. from RenameKey): commit
+				// verbatim even if GetSlotValue cached a scalar vmVal representation.
+				kv := c.kv
+				kv.Key = key
+				kv.IsTag = c.isTag
+				if c.kvIdx1 > 0 && int(c.kvIdx1-1) < len(kvs) {
+					kvs[c.kvIdx1-1] = kv
+				} else {
+					c.kvIdx1 = uint32(len(kvs) + 1)
+					kvs = append(kvs, kv)
+				}
+				c.state = slotBound
+				continue
+			}
+
+			if c.hasVMVal && !c.loaded {
 				if c.kvIdx1 > 0 && int(c.kvIdx1-1) < len(kvs) {
 					idx := int(c.kvIdx1 - 1)
 					if updatePointFieldVM(kvs[idx], c.vmVal, c.isTag) {
@@ -1335,43 +1307,10 @@ func (pv *PointView) Commit() {
 	}
 
 	if hasDeletes {
-		// Compact kvs in place and remap surviving cell kvIdx1 values so
-		// subsequent SetSlot/DeleteSlot + Commit cycles target exact slots.
-		w := 0
-		for oldIdx, kv := range kvs {
-			if kv != nil {
-				if w != oldIdx {
-					kvs[w] = kv
-				}
-				w++
-			}
-		}
-		for i := w; i < len(kvs); i++ {
-			kvs[i] = nil
-		}
-		kvs = kvs[:w]
-
-		for i := range pv.cells {
-			c := &pv.cells[i]
-			if c.state == slotBound && c.kv != nil && c.kvIdx1 > 0 {
-				// Find compacted index of c.kv (at or before old c.kvIdx1-1).
-				idx := int(c.kvIdx1 - 1)
-				if idx >= len(kvs) {
-					idx = len(kvs) - 1
-				}
-				for idx >= 0 && kvs[idx] != c.kv {
-					idx--
-				}
-				if idx >= 0 {
-					c.kvIdx1 = uint32(idx + 1)
-				} else {
-					c.kvIdx1 = 0
-				}
-			}
-		}
+		pv.compactKVsAndRemap(kvs)
+	} else {
+		pv.pt.PBPoint().Fields = kvs
 	}
-
-	pv.pt.PBPoint().Fields = kvs
 	pv.dirtyList = pv.dirtyList[:0]
 }
 

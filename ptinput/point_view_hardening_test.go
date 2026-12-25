@@ -7,9 +7,12 @@ package ptinput
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/GuanceCloud/cliutils/point"
+	"github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -70,4 +73,107 @@ func TestFieldSchemaUint16CapGuard(t *testing.T) {
 	assert.True(t, ok)
 	_, ok = fs.Lookup("k65599")
 	assert.False(t, ok)
+}
+
+func TestPointViewCompositeRenameReadBeforeCommitAndChainedRename(t *testing.T) {
+	arr, err := point.NewAnyArray("x", "y")
+	require.NoError(t, err)
+
+	mkPoint := func() *point.Point {
+		kvs := point.KVs{
+			point.NewKV("a", arr),
+			point.NewKV("bin", []byte{0xff, 0x00, 0x7f}),
+			point.NewKV("u64", uint64(math.MaxUint64)),
+		}
+		return point.NewPoint("m", kvs, point.DefaultLoggingOptions()...)
+	}
+
+	// 1) Read destination via GetSlotValue after RenameKey before Commit must NOT corrupt Field_A.
+	pt1 := mkPoint()
+	schema := NewFieldSchema("a", "b", "c", "bin", "bin2", "u64", "u64_2")
+	pv := AcquirePointView()
+	defer ReleasePointView(pv)
+	pv.Bind(pt1, point.Logging, schema)
+
+	slotB, _ := schema.Lookup("b")
+	slotBin2, _ := schema.Lookup("bin2")
+	slotU64_2, _ := schema.Lookup("u64_2")
+
+	require.NoError(t, pv.RenameKey("a", "b"))
+	_, ok := pv.GetSlotValue(slotB)
+	require.True(t, ok)
+	require.NoError(t, pv.RenameKey("b", "c"))
+
+	require.NoError(t, pv.RenameKey("bin", "bin2"))
+	_, _ = pv.GetSlotValue(slotBin2)
+
+	require.NoError(t, pv.RenameKey("u64", "u64_2"))
+	_, _ = pv.GetSlotValue(slotU64_2)
+
+	// Out-of-range SetSlot / SetSlotValue must not panic.
+	pv.SetSlot(999, "ignored", ast.String, false)
+	pv.SetSlotValue(999, vm.StringValue("ignored"), false)
+
+	pv.Commit()
+
+	assert.Nil(t, pt1.KVs().Get("a"))
+	assert.Nil(t, pt1.KVs().Get("b"))
+	require.NotNil(t, pt1.KVs().Get("c"))
+	_, isAny := pt1.KVs().Get("c").Val.(*point.Field_A)
+	assert.True(t, isAny, "chained rename + GetSlotValue before Commit must preserve Field_A")
+
+	require.NotNil(t, pt1.KVs().Get("bin2"))
+	fd, isBytes := pt1.KVs().Get("bin2").Val.(*point.Field_D)
+	require.True(t, isBytes, "rename must preserve Field_D binary bytes")
+	assert.Equal(t, []byte{0xff, 0x00, 0x7f}, fd.D)
+
+	require.NotNil(t, pt1.KVs().Get("u64_2"))
+	fu, isUint := pt1.KVs().Get("u64_2").Val.(*point.Field_U)
+	require.True(t, isUint, "rename must preserve Field_U uint64")
+	assert.Equal(t, uint64(math.MaxUint64), fu.U)
+
+	// 2) SetSlot composite followed by GetSlotValue before Commit must also preserve Field_A.
+	pt2 := point.NewPoint("m", point.KVs{point.NewKV("x", "init")}, point.DefaultLoggingOptions()...)
+	s2 := NewFieldSchema("x")
+	pv.Bind(pt2, point.Logging, s2)
+	pv.SetSlot(0, map[string]any{"k": int64(1)}, ast.Map, false)
+	_, ok = pv.GetSlotValue(0)
+	require.True(t, ok)
+	pv.Commit()
+	_, isAny2 := pt2.KVs().Get("x").Val.(*point.Field_A)
+	assert.True(t, isAny2, "SetSlot composite + GetSlotValue before Commit must preserve Field_A")
+}
+
+func TestPointViewLinearDeletionRemap(t *testing.T) {
+	const total = 256
+	names := make([]string, total)
+	kvs := make(point.KVs, total)
+	for i := 0; i < total; i++ {
+		names[i] = fmt.Sprintf("f_%03d", i)
+		kvs[i] = point.NewKV(names[i], int64(i))
+	}
+	pt := point.NewPoint("m", kvs)
+	schema := NewFieldSchema(names...)
+	pv := AcquirePointView()
+	defer ReleasePointView(pv)
+	pv.Bind(pt, point.Logging, schema)
+
+	for i := 0; i < total/2; i++ {
+		pv.DeleteSlot(FieldSlot(i))
+	}
+	pv.Commit()
+
+	// Mutate surviving slots after compaction to verify kvIdx1 remapping accuracy.
+	for i := total / 2; i < total; i++ {
+		pv.SetSlotValue(FieldSlot(i), vm.IntValue(int64(i*10)), false)
+	}
+	pv.Commit()
+
+	assert.Len(t, pt.KVs(), total/2)
+	for i := 0; i < total/2; i++ {
+		assert.Nil(t, pt.KVs().Get(names[i]))
+	}
+	for i := total / 2; i < total; i++ {
+		assert.Equal(t, int64(i*10), pt.Get(names[i]))
+	}
 }

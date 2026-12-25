@@ -76,3 +76,25 @@ func TestIPlocConcurrentGeoSearchInitCloseRace(t *testing.T) {
 	wg.Wait()
 	require.NoError(t, loc.Close())
 }
+
+type panicMockDB struct{}
+
+func (panicMockDB) Get_all(string) (ip2location.IP2Locationrecord, error) {
+	panic("simulated ip2location panic")
+}
+
+func (panicMockDB) Close() error { return nil }
+
+func TestIPlocPanicInLookupReleasesReadLock(t *testing.T) {
+	loc := &IPloc{db: panicMockDB{}}
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _ = loc.Geo("1.2.3.4")
+	}()
+	require.Equal(t, "simulated ip2location panic", recovered)
+
+	// If GeoWithChecker leaked RLock on panic, Close() would deadlock forever.
+	require.NoError(t, loc.Close())
+}

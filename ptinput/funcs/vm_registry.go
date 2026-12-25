@@ -1496,7 +1496,10 @@ func specReplace() vm.FunctionSpec {
 			if !ok {
 				return 0, nil
 			}
-			newCont := cd.re.ReplaceAllString(cont, cd.replacement)
+			newCont, withinLimit := boundedReplaceAllString(cd.re, cont, cd.replacement)
+			if !withinLimit {
+				return 0, errchain.NewErr(v.Program().Name, site.Pos, fmt.Sprintf("replace output exceeds max size %d bytes", maxReplaceOutputBytes))
+			}
 			if newCont != cont {
 				vmSetSlotVal(v, cd.normKey, cd.boundSchema, cd.slot, vm.StringValue(newCont), false)
 			}

@@ -196,53 +196,35 @@ func FnGrok(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 }
 
 func lookupGrok(pattern string, extra map[string]string) (*grok.GrokRegexp, error) {
-	var grokRe *grok.GrokRegexp
-
 	if len(extra) == 0 {
 		// Fast path: key directly on raw pattern string (preserving :int/:float
-		// type annotations that p.Denormalized() strips) and skip extra-map
-		// denormalization & pattern denormalization on cache hits.
-		if v, ok := grokCache.Get(pattern); ok && v != nil {
-			grokRe = v
-		} else {
+		// type annotations that p.Denormalized() strips) and coalesce concurrent
+		// cold misses via per-shard singleflight.
+		return grokCache.GetOrLoad(pattern, func() (*grok.GrokRegexp, error) {
 			norP := PatternStorages{defaultPatterns}
 			p, err := grok.DenormalizePattern(pattern, norP)
 			if err != nil {
 				return nil, err
 			}
-			r, err := grok.CompilePattern2(p, norP)
-			if err != nil {
-				return nil, err
-			}
-			grokRe = r
-			grokCache.Set(pattern, r)
-		}
-	} else {
-		cacheKey := buildGrokExtraCacheKey(pattern, extra)
-		if v, ok := grokExtraCache.Get(cacheKey); ok && v != nil {
-			grokRe = v
-		} else {
-			var norP PatternStorages
-			if nor, _ := grok.DenormalizePatternsFromMap(extra, defaultPatterns); len(nor) > 0 {
-				norP[0] = nor
-				norP[1] = defaultPatterns
-			} else {
-				norP[0] = defaultPatterns
-			}
-			p, err := grok.DenormalizePattern(pattern, norP)
-			if err != nil {
-				return nil, err
-			}
-			r, err := grok.CompilePattern2(p, norP)
-			if err != nil {
-				return nil, err
-			}
-			grokRe = r
-			grokExtraCache.Set(cacheKey, r)
-		}
+			return grok.CompilePattern2(p, norP)
+		})
 	}
 
-	return grokRe, nil
+	cacheKey := buildGrokExtraCacheKey(pattern, extra)
+	return grokExtraCache.GetOrLoad(cacheKey, func() (*grok.GrokRegexp, error) {
+		var norP PatternStorages
+		if nor, _ := grok.DenormalizePatternsFromMap(extra, defaultPatterns); len(nor) > 0 {
+			norP[0] = nor
+			norP[1] = defaultPatterns
+		} else {
+			norP[0] = defaultPatterns
+		}
+		p, err := grok.DenormalizePattern(pattern, norP)
+		if err != nil {
+			return nil, err
+		}
+		return grok.CompilePattern2(p, norP)
+	})
 }
 
 func buildGrokExtraCacheKey(pattern string, extra map[string]string) string {

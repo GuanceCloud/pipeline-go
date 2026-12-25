@@ -39,6 +39,18 @@ func DoRequestWithRetry(
 ) (*http.Response, error) {
 	client := &http.Client{
 		Timeout: time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if req == nil || req.URL == nil {
+				return fmt.Errorf("invalid redirect target")
+			}
+			if _, err := checkURL(req.URL.String()); err != nil {
+				return fmt.Errorf("redirect target rejected: %w", err)
+			}
+			return nil
+		},
 	}
 	if transport != nil {
 		client.Transport = transport

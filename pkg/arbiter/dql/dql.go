@@ -70,8 +70,12 @@ func (cli *DQLCliKodo) Query(pos token.LnColPos, q, qTyp string, limit, offset, 
 
 	contentType := resp.Header.Get("Content-Type")
 	if strings.Contains(contentType, "application/json") {
+		body, err := arbiterhttp.ReadBody(resp.Body)
+		if err != nil {
+			return nil, err
+		}
 		qResp := &QueryResultKodo{}
-		if err := json.NewDecoder(resp.Body).Decode(qResp); err != nil {
+		if err := json.Unmarshal(body, qResp); err != nil {
 			return nil, err
 		}
 		if qResp.ErrorCode != nil {
@@ -89,7 +93,7 @@ func (cli *DQLCliKodo) Query(pos token.LnColPos, q, qTyp string, limit, offset, 
 			atomic.AddInt64(&total.Count, 1)
 		}
 	} else {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 		result["error_code"] = errcode.ArbiterFnErr
 		result["message"] = fmt.Sprintf(
 			"expected Content-Type of the request response was `%s`, but it was actually `%s`",

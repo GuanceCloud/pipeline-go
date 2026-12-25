@@ -52,3 +52,45 @@ func TestAggMapTagTupleBoundaryNoCollision(t *testing.T) {
 	assert.Equal(t, float64(100), seen["||v1|v2||"])
 	assert.Equal(t, float64(200), seen["||||v1|v2"])
 }
+
+func TestAggMapInvalidActionNoLeakAndIntervalResetsCount(t *testing.T) {
+	var uploads int
+	var uploaded []*point.Point
+	bkt := NewAggBkt(func(_ point.Category, _ string, d any) error {
+		uploads++
+		uploaded = append(uploaded, d.([]*point.Point)...)
+		return nil
+	}, nil)
+
+	// 1) Invalid action must not insert empty groups or produce fieldless points.
+	bkt.CreateBucket(point.Metric, "invalid_act", 0, 0, true, nil)
+	bInvalid, ok := bkt.GetBucket(point.Metric, "invalid_act")
+	require.True(t, ok)
+	for i := 0; i < 10; i++ {
+		assert.False(t, bInvalid.AddMetric("val", "unsupported_op", []string{"host"}, []string{"h" + string(rune('0'+i))}, int64(1)))
+	}
+	bInvalid.Lock()
+	assert.Empty(t, bInvalid.groups)
+	bInvalid.Unlock()
+
+	// 2) Interval flush (endAgg) with keepValue=false must reset curCount so next single metric does not trip countLimit.
+	bkt.CreateBucket(point.Metric, "count_reset", 0, 5, false, nil)
+	bReset, ok := bkt.GetBucket(point.Metric, "count_reset")
+	require.True(t, ok)
+	for i := 0; i < 4; i++ {
+		require.True(t, bReset.AddMetric("val", "sum", []string{"host"}, []string{"h1"}, int64(1)))
+	}
+	bReset.Lock()
+	pts := endAgg(bReset)
+	assert.Equal(t, 0, bReset.curCount, "endAgg with keepValue=false must reset curCount")
+	bReset.Unlock()
+	require.Len(t, pts, 1)
+
+	// Adding 1 more metric in the new window must NOT immediately trigger a count=5 flush.
+	uploadsBefore := uploads
+	require.True(t, bReset.AddMetric("val", "sum", []string{"host"}, []string{"h1"}, int64(7)))
+	assert.Equal(t, uploadsBefore, uploads)
+
+	bkt.StopAllBukScanner()
+	assert.NotEmpty(t, uploaded)
+}

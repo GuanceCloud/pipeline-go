@@ -95,6 +95,18 @@ func (m *Manager) QueryScript(category point.Category, name string,
 	return nil, false
 }
 
+// QueryScriptLease resolves a script like QueryScript and pins its backing
+// resources until the returned release callback runs, preventing premature
+// Cleanup() during concurrent in-place UpdateScriptsWithNS reloads.
+func (m *Manager) QueryScriptLease(category point.Category, name string,
+	DisableDefaultP ...struct{},
+) (*platypus.PlScript, func(), bool) {
+	if v, ok := m.whichStore(category); ok {
+		return v.IndexGetOrDefaultLease(name, len(DisableDefaultP) == 0)
+	}
+	return nil, nil, false
+}
+
 func (m *Manager) ScriptCount(category point.Category) int {
 	if v, ok := m.whichStore(category); ok {
 		return v.Count()

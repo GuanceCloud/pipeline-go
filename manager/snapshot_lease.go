@@ -97,6 +97,11 @@ func (sm *SnapshotManager) Publish(mgr *Manager, onRetire func(*Manager)) uint64
 	}
 
 	prev := sm.current.Swap(next)
+	if prev != nil && mgr != nil && prev.manager == mgr {
+		// Same Manager instance republished: do not invoke retirement on the
+		// still-active instance when the superseded generation drains.
+		prev.retireFn = nil
+	}
 	sm.publishMu.Unlock()
 
 	if prev != nil {

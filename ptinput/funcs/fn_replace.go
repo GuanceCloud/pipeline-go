@@ -9,12 +9,48 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"strings"
 
 	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+const maxReplaceOutputBytes = 16 << 20 // 16 MiB output budget
+
+// boundedReplaceAllString applies re.ReplaceAllString while rejecting outputs
+// that would exceed maxReplaceOutputBytes before allocating an unbounded buffer.
+func boundedReplaceAllString(re *regexp.Regexp, src, repl string) (string, bool) {
+	// Fast path: when even replacing every byte position cannot exceed the cap,
+	// delegate directly to stdlib ReplaceAllString.
+	if len(repl) <= 1 && len(src) <= maxReplaceOutputBytes {
+		return re.ReplaceAllString(src, repl), true
+	}
+	matches := re.FindAllStringSubmatchIndex(src, -1)
+	if len(matches) == 0 {
+		return src, true
+	}
+	var out strings.Builder
+	var expanded []byte
+	last := 0
+	for _, loc := range matches {
+		litLen := loc[0] - last
+		expanded = re.ExpandString(expanded[:0], repl, src, loc)
+		if litLen+len(expanded) > maxReplaceOutputBytes-out.Len() {
+			return "", false
+		}
+		out.WriteString(src[last:loc[0]])
+		out.Write(expanded)
+		last = loc[1]
+	}
+	tailLen := len(src) - last
+	if tailLen > maxReplaceOutputBytes-out.Len() {
+		return "", false
+	}
+	out.WriteString(src[last:])
+	return out.String(), true
+}
 
 func ReplaceChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if len(funcExpr.Param) != 3 {
@@ -86,7 +122,10 @@ func Replace(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil //nolint:nilerr
 	}
 
-	newCont := reg.ReplaceAllString(cont, dz)
+	newCont, ok := boundedReplaceAllString(reg, cont, dz)
+	if !ok {
+		return runtime.NewRunError(ctx, fmt.Sprintf("replace output exceeds max size %d bytes", maxReplaceOutputBytes), funcExpr.NamePos)
+	}
 	if newCont != cont {
 		_ = addKey2PtWithVal(ctx.InData(), key, newCont, ast.String, ptinput.KindPtDefault)
 	}

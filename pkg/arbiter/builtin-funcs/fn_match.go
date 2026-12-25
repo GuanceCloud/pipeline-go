@@ -56,15 +56,9 @@ type RegexpCache struct {
 
 func (rc *RegexpCache) Get(pattern string) (*regexp.Regexp, error) {
 	if rc != nil && rc.c != nil {
-		if re, ok := rc.c.Get(pattern); ok && re != nil {
-			return re, nil
-		}
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			return nil, err
-		}
-		rc.c.Set(pattern, re)
-		return re, nil
+		return rc.c.GetOrLoad(pattern, func() (*regexp.Regexp, error) {
+			return regexp.Compile(pattern)
+		})
 	}
 	return regexp.Compile(pattern)
 }

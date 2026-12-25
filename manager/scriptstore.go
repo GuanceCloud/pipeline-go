@@ -164,6 +164,22 @@ func (store *ScriptStore) IndexGetOrDefault(name string, allowDefault bool) (*pl
 	return nil, false
 }
 
+// IndexGetOrDefaultLease resolves name (or default) from an atomic snapshot and
+// pins the returned script's resources until release() is called, preventing
+// premature Cleanup() across concurrent UpdateScriptsWithNS reloads.
+func (store *ScriptStore) IndexGetOrDefaultLease(name string, allowDefault bool) (*platypus.PlScript, func(), bool) {
+	for attempt := 0; attempt < 8; attempt++ {
+		sc, ok := store.IndexGetOrDefault(name, allowDefault)
+		if !ok || sc == nil {
+			return nil, nil, false
+		}
+		if release, pinned := sc.AcquireLease(); pinned {
+			return sc, release, true
+		}
+	}
+	return nil, nil, false
+}
+
 func (store *ScriptStore) IndexDefault() (*platypus.PlScript, bool) {
 	if snap := store.indexSnap.Load(); snap != nil {
 		v, ok := snap.scripts[snap.defaultScript]
@@ -357,28 +373,32 @@ func (store *ScriptStore) indexDeleteAndBack(name, ns string,
 func (store *ScriptStore) UpdateScriptsWithNS(ns string,
 	namedScript, scriptTags map[string]string,
 ) map[string]error {
-	store.storage.Lock()
-	defer store.storage.Unlock()
-
-	if _, ok := store.storage.scripts[ns]; !ok {
-		store.storage.scripts[ns] = map[string]*platypus.PlScript{}
-	}
-
-	retScripts, retErr := platypus.NewScripts(
-		namedScript,
-
-		lang.WithMeta(scriptTags),
-		lang.WithNS(ns),
-		lang.WithCat(store.category),
-
-		lang.WithAggBkt(store.cfg.upFn, store.cfg.gTags),
-		lang.WithCache(),
-		lang.WithPtWindow(),
+	var (
+		toCleanup []*platypus.PlScript
+		retErr    map[string]error
 	)
 
-	var toCleanup []*platypus.PlScript
-
 	func() {
+		store.storage.Lock()
+		defer store.storage.Unlock()
+
+		if _, ok := store.storage.scripts[ns]; !ok {
+			store.storage.scripts[ns] = map[string]*platypus.PlScript{}
+		}
+
+		var retScripts map[string]*platypus.PlScript
+		retScripts, retErr = platypus.NewScripts(
+			namedScript,
+
+			lang.WithMeta(scriptTags),
+			lang.WithNS(ns),
+			lang.WithCat(store.category),
+
+			lang.WithAggBkt(store.cfg.upFn, store.cfg.gTags),
+			lang.WithCache(),
+			lang.WithPtWindow(),
+		)
+
 		store.indexLock.Lock()
 		defer store.indexLock.Unlock()
 
@@ -440,7 +460,7 @@ func (store *ScriptStore) UpdateScriptsWithNS(ns string,
 				delete(store.storage.scripts[ns], name)
 			}
 
-			// 延后至新快照原子发布后再清理旧脚本资源
+			// 延后至新快照原子发布且释放 storage 锁后再退休旧脚本资源
 			toCleanup = append(toCleanup, sc)
 		}
 

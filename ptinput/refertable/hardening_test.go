@@ -6,6 +6,9 @@
 package refertable
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -31,11 +34,16 @@ func TestReferTableUnhashableQueryValuesDoNotPanic(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "admin", row["role"])
 
-	// Unhashable slice/map query values must return (nil, false) instead of panicking.
+	// Unhashable slice/map/nested-interface query values must return (nil, false) instead of panicking.
+	type wrappedAny struct {
+		Value any
+	}
 	for _, badVal := range []any{
 		[]any{"u1"},
 		map[string]any{"k": "v"},
 		[]string{"u1"},
+		wrappedAny{Value: []string{"u1"}},
+		[1]any{map[string]int{"k": 1}},
 	} {
 		row, ok := mem.Query("users", []string{"id"}, []any{badVal}, nil)
 		assert.False(t, ok)
@@ -46,4 +54,19 @@ func TestReferTableUnhashableQueryValuesDoNotPanic(t *testing.T) {
 		assert.False(t, ok)
 		assert.Nil(t, row)
 	}
+}
+
+func TestReferTableRedirectBlocksUnsupportedScheme(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "file:///etc/passwd", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	retry := RetryConfig{MaxRetry: 0}
+	resp, err := DoRequestWithRetry(context.Background(), http.MethodGet, srv.URL, nil, nil, &retry, nil)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unsupported scheme")
 }
