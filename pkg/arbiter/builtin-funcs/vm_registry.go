@@ -1,9 +1,11 @@
 package funcs
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/netip"
 	"strconv"
@@ -11,6 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/logging"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/vm"
@@ -52,11 +57,10 @@ func buildRegistry(fns map[string]*runtimev2.Fn) *vm.FunctionRegistry {
 		spec := vm.NewLegacyV2FnSpec(name, &wrapped, effects)
 		if standardFuncs[name] == fn {
 			switch name {
-			case "dql":
-				spec.RawInvoke = dqlBridge(spec.RawInvoke)
 			case "len", "cast", "lowercase", "uppercase", "str_join", "valid_json", "gjson", "load_json", "dump_json",
 				"grok", "match", "replace", "cidr", "parse_date", "parse_duration", "parse_int", "format_int",
-				"b64enc", "b64dec", "hash", "dql_series_get", "dql_series_first", "value_type", "exit":
+				"b64enc", "b64dec", "hash", "dql_series_get", "dql_series_first", "value_type", "exit",
+				"dql", "trigger", "push_log", "printf":
 				// Keep the bridge's legacy dispatch entry for expressions nested
 				// inside raw calls. Direct calls use contiguous argument registers.
 				spec.RawInvoke = nil
@@ -69,11 +73,19 @@ func buildRegistry(fns map[string]*runtimev2.Fn) *vm.FunctionRegistry {
 					}
 					// CheckPassParam validated the call. Put named expressions into
 					// parameter order before bytecode emission, skipping default holes.
-					n := 0
-					for _, arg := range e.ParamNormalized {
-						if arg != nil {
-							e.Param[n] = arg
-							n++
+					// For variadic builtins (printf), keep all positional arguments intact.
+					if e.Name != "printf" {
+						n := 0
+						for _, arg := range e.ParamNormalized {
+							if arg != nil {
+								e.Param[n] = arg
+								n++
+							}
+						}
+					} else if len(e.ParamNormalized) > 0 && e.ParamNormalized[0] != nil {
+						// Normalize named format param if used (e.g. printf(format="hi")).
+						if len(e.Param) == 1 {
+							e.Param[0] = e.ParamNormalized[0]
 						}
 					}
 					return data, nil
@@ -103,9 +115,10 @@ func pair(dst []vm.Value, v vm.Value, ok bool) (int, error) {
 }
 
 func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) {
-	// Only grok can omit an interior argument. Defaults are scalar
-	// constants or a read-only empty pattern map (ref 0).
-	var a [4]vm.Value
+	if site.Name == "printf" {
+		return fastPrintf(v, args)
+	}
+	var a [9]vm.Value
 	params := standardFuncs[site.Name].Desc.Params
 	input := 0
 	for i, p := range params {
@@ -118,6 +131,27 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 					a[i] = vm.MapRefValue(0)
 				} else {
 					a[i] = vm.BoolValue(true)
+				}
+			case "dql":
+				switch i {
+				case 1:
+					a[i] = vm.StringValue("dql")
+				case 2:
+					a[i] = vm.IntValue(10000)
+				case 3, 4:
+					a[i] = vm.IntValue(0)
+				case 5:
+					a[i] = vm.NilValue()
+				case 6:
+					a[i] = vm.StringValue("")
+				case 7, 8:
+					a[i] = vm.BoolValue(true)
+				}
+			case "trigger":
+				if i == 2 || i == 3 {
+					a[i] = vm.NilValue()
+				} else {
+					a[i] = vm.StringValue("")
 				}
 			default:
 				a[i] = vm.StringValue("")
@@ -304,8 +338,205 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		return pair(dst, typedNil(v, vm.MapRefValue(ref)), false)
 	case "dql_series_get", "dql_series_first":
 		return one(dst, vmSeries(v, x, y.Str, site.Name == "dql_series_first"))
+	case "trigger":
+		return fastTrigger(v, a[:5])
+	case "push_log":
+		return fastPushLog(v, a[0], a[1], dst)
+	case "dql":
+		return fastDQL(v, site, a[:9], dst)
 	}
 	return 0, fmt.Errorf("unsupported func: %s", site.Name)
+}
+
+func matchParamDType(typs []ast.DType, dt ast.DType) bool {
+	if len(typs) == 0 {
+		return true
+	}
+	for _, t := range typs {
+		if t == dt {
+			return true
+		}
+	}
+	return false
+}
+
+func fastPrintf(v *vm.VM, args []vm.Value) (int, error) {
+	pv, _ := v.PrivateV2(PStdout)
+	stdout, ok := pv.(io.Writer)
+	if !ok || isNilContextValue(stdout) {
+		return 0, nil
+	}
+	if len(args) == 0 || args[0].Kind != vm.KindString {
+		return 0, errors.New("param format with unsupported value type")
+	}
+	format := args[0].Str
+	if len(args) == 1 && !strings.Contains(format, "%") {
+		_, _ = io.WriteString(stdout, format)
+		return 0, nil
+	}
+	s := shapes(v, false)
+	var stackBuf [8]any
+	var fmtArgs []any
+	if len(args)-1 <= len(stackBuf) {
+		fmtArgs = stackBuf[:len(args)-1]
+	} else {
+		fmtArgs = make([]any, len(args)-1)
+	}
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		val, _ := v.Objects.ToAny(arg)
+		if s != nil && (arg.Kind == vm.KindMap || arg.Kind == vm.KindList) {
+			val, _ = s.restore(v, arg, val)
+		}
+		switch mv := val.(type) {
+		case map[string]any, []any:
+			if b, err := json.Marshal(mv); err == nil {
+				val = string(b)
+			}
+		}
+		fmtArgs[i-1] = val
+	}
+	_, _ = fmt.Fprintf(stdout, format, fmtArgs...)
+	return 0, nil
+}
+
+func fastTrigger(v *vm.VM, a []vm.Value) (int, error) {
+	pv, ok := v.PrivateV2(PTrigger)
+	if !ok {
+		return 0, nil
+	}
+	tr, ok := pv.(*trigger.Trigger)
+	if !ok || tr == nil {
+		return 0, nil
+	}
+	if !matchParamDType(FnTriggerDesc.Params[0].Typs, a[0].Kind.DType()) {
+		return 0, errors.New("param result with unsupported value type")
+	}
+	resVal, _ := v.Objects.ToAny(a[0])
+	s := shapes(v, false)
+	var dimTags map[string]any
+	if a[2].Kind == vm.KindMap {
+		raw, _ := v.Objects.ToAny(a[2])
+		if s != nil {
+			raw, _ = s.restore(v, a[2], raw)
+		}
+		dimTags, _ = raw.(map[string]any)
+	} else {
+		dimTags = map[string]any{}
+	}
+	var relatedData map[string]any
+	if a[3].Kind == vm.KindMap {
+		raw, _ := v.Objects.ToAny(a[3])
+		if s != nil {
+			raw, _ = s.restore(v, a[3], raw)
+		}
+		relatedData, _ = raw.(map[string]any)
+	} else {
+		relatedData = map[string]any{}
+	}
+	tr.Trigger(resVal, a[1].Str, dimTags, relatedData, a[4].Str)
+	return 0, nil
+}
+
+func fastPushLog(v *vm.VM, dataVal, idxVal vm.Value, dst []vm.Value) (int, error) {
+	pv, ok := v.PrivateV2(PLogWriter)
+	if !ok {
+		return 0, fmt.Errorf("missing context data named %s", PLogWriter)
+	}
+	writer, ok := pv.(logging.Writer)
+	if !ok || isNilContextValue(writer) {
+		return 0, fmt.Errorf("context data %s type is unexpected", PLogWriter)
+	}
+	if !matchParamDType(FnPushLogDesc.Params[0].Typs, dataVal.Kind.DType()) {
+		return 0, errors.New("param data with unsupported value type")
+	}
+	data, _ := v.Objects.ToAny(dataVal)
+	if s := shapes(v, false); s != nil && (dataVal.Kind == vm.KindMap || dataVal.Kind == vm.KindList) {
+		data, _ = s.restore(v, dataVal, data)
+	}
+	result, pushErr := writer.Push(idxVal.Str, data)
+	if pushErr != nil {
+		result = map[string]any{
+			"ok":       false,
+			"accepted": int64(0),
+			"error":    pushErr.Error(),
+		}
+	}
+	return one(dst, v.Objects.FromAny(result, ast.Map))
+}
+
+func fastDQL(v *vm.VM, site *vm.CallSite, a []vm.Value, dst []vm.Value) (int, error) {
+	pv, ok := v.PrivateV2(PDQLCli)
+	if !ok {
+		return 0, fmt.Errorf("missing context data named %s", PDQLCli)
+	}
+	dqlCli, ok := pv.(dql.DQL)
+	if !ok || isNilContextValue(dqlCli) {
+		return 0, fmt.Errorf("context data %s type is unexpected", PDQLCli)
+	}
+	query := a[0].Str
+	qtype := a[1].Str
+	limit := a[2].Int()
+	offset := a[3].Int()
+	slimit := a[4].Int()
+	var timeRange []any
+	if a[5].Kind == vm.KindList {
+		raw, _ := v.Objects.ToAny(a[5])
+		timeRange, _ = raw.([]any)
+	} else {
+		timeRange = []any{}
+	}
+	var uuids []string
+	if a[6].Str != "" {
+		uuids = []string{a[6].Str}
+	}
+	alignTime := a[7].Bool()
+	disableSampling := a[8].Bool()
+
+	_, only := site.RawExpr.PrivateData.(viewOnly)
+	if provider, ok := dqlCli.(dql.DQLViewProvider); ok && only {
+		view, queryErr := provider.QueryView(context.Background(), dql.QueryRequest{
+			Pos: site.RawExpr.NamePos, Query: query, QueryType: qtype, Limit: limit, Offset: offset, SLimit: slimit,
+			TimeRange: timeRange, AlignTime: alignTime, DisableSampling: disableSampling, WorkspaceUUIDs: uuids,
+		})
+		if queryErr != nil {
+			return 0, queryErr
+		}
+		if view == nil {
+			return 0, errors.New("empty DQL view")
+		}
+		ref, m := v.Objects.AllocMap(2)
+		m[viewHandle] = vm.IntValue(int64(v.Objects.AllocExternal(view)))
+		m["status_code"] = vm.IntValue(int64(view.StatusCode))
+		return one(dst, vm.MapRefValue(ref))
+	}
+
+	r, qErr := dqlCli.Query(site.RawExpr.NamePos, query, qtype, limit, offset, slimit, timeRange, alignTime, disableSampling, uuids...)
+	if qErr != nil {
+		return 0, qErr
+	}
+	if view, ok := r["series"].(*dql.QueryView); ok && view != nil {
+		if !only {
+			rows := make([]any, len(view.Series))
+			for i, sv := range view.Series {
+				group := make([]any, sv.NumRows)
+				for j, row := range sv.MaterializeLegacyRows() {
+					group[j] = row
+				}
+				rows[i] = group
+			}
+			r = maps.Clone(r)
+			r["series"] = rows
+		} else {
+			ref, m := v.Objects.AllocMap(2)
+			m[viewHandle] = vm.IntValue(int64(v.Objects.AllocExternal(view)))
+			if sc, ok := r["status_code"]; ok {
+				m["status_code"] = v.Objects.FromAny(ast.DectDataType(sc))
+			}
+			return one(dst, vm.MapRefValue(ref))
+		}
+	}
+	return one(dst, toDQLVMValue(v, r))
 }
 
 // Mirror doCast without converting values to interface{} or traversing

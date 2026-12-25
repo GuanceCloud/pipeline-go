@@ -187,6 +187,10 @@ func dqlBridge(raw vm.RawBuiltinFunc) vm.RawBuiltinFunc {
 }
 
 func (out dqlOutput) write(host *vm.VM, result map[string]any) {
+	host.SetCallResult(out.site, 0, toDQLVMValue(host, result))
+}
+
+func toDQLVMValue(host *vm.VM, result map[string]any) vm.Value {
 	value := host.Objects.FromAny(result, ast.Map)
 	if _, ok := result["status_code"].(int); ok {
 		s := shapes(host, true)
@@ -219,5 +223,5 @@ func (out dqlOutput) write(host *vm.VM, result map[string]any) {
 			}
 		}
 	}
-	host.SetCallResult(out.site, 0, value)
+	return value
 }
