@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -28,6 +29,7 @@ import (
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/request"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
+	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
@@ -281,10 +283,32 @@ func TestArbiterEval_S1_Wave1DetectionRuleParity(t *testing.T) {
 	assert.Equal(t, legacyRes.Triggers, tr.Result())
 }
 
+type evalErrGeoDB struct{}
+
+func (evalErrGeoDB) Init(string, map[string]string) {}
+func (evalErrGeoDB) Geo(string) (*ipdb.IPdbRecord, error) {
+	return nil, errors.New("geo lookup failed")
+}
+func (evalErrGeoDB) GeoWithChecker(string, ipdb.CheckData) (*ipdb.IPdbRecord, error) {
+	return nil, errors.New("geo lookup failed")
+}
+func (evalErrGeoDB) SearchIsp(string) string { return "" }
+
+type evalNilRecordGeoDB struct{}
+
+func (evalNilRecordGeoDB) Init(string, map[string]string)       {}
+func (evalNilRecordGeoDB) Geo(string) (*ipdb.IPdbRecord, error) { return nil, nil }
+func (evalNilRecordGeoDB) GeoWithChecker(string, ipdb.CheckData) (*ipdb.IPdbRecord, error) {
+	return nil, nil
+}
+func (evalNilRecordGeoDB) SearchIsp(string) string { return "" }
+
 func TestArbiterEval_S1_Tier1FastPathEdgeCaseParity(t *testing.T) {
 	for i, src := range []string{
 		`a = [1, 2]; b = a; c = append(a, 3, nil, "x"); printf("%v|%v|%v", a, b, c)`,
 		`a = [1]; b = append(a); printf("%v", b)`,
+		`m, _ = match("abc", "zzz"); b = append(m); j, _ = dump_json(b); printf("%s|%d|%s", j, len(b), value_type(b))`,
+		`m, _ = match("abc", "zzz"); b = append(m, 1); j, _ = dump_json(b); printf("%s|%d|%s", j, len(b), value_type(b))`,
 		`g1 = geoip(ip="114.114.114.114"); g2 = geoip("127.0.0.1"); printf("%s|%s", g1["country"], g2["isp"])`,
 		`v, ok = xml_query(xpath="/root/item", input="<root><item>val</item></root>"); printf("%s:%v", v, ok)`,
 		`v, ok = xml_query("<broken", "/root"); printf("[%s]:%v", v, ok)`,
@@ -296,9 +320,31 @@ func TestArbiterEval_S1_Tier1FastPathEdgeCaseParity(t *testing.T) {
 		})
 	}
 
-	// Missing GeoIP DB parity.
+	// Missing, typed-nil, erroring, and nil-record GeoIP DB parity.
 	got := compareEngines(t, `g = geoip("1.2.3.4"); printf("%v", g)`, func(c *Config) {
 		delete(c.Private, funcs.PGeoIPDB)
+	})
+	require.Empty(t, got.CompileErr)
+	require.Empty(t, got.RunErr)
+	assert.Equal(t, "{}", got.Stdout)
+
+	got = compareEngines(t, `g = geoip("1.2.3.4"); j, _ = dump_json(g); printf("%s|%d|%s|%v", j, len(g), value_type(g), g["city"])`, func(c *Config) {
+		c.Private[funcs.PGeoIPDB] = evalErrGeoDB{}
+	})
+	require.Empty(t, got.CompileErr)
+	require.Empty(t, got.RunErr)
+	assert.Equal(t, "null\n|0|map|<nil>", got.Stdout)
+
+	got = compareEngines(t, `g = geoip("1.2.3.4"); j, _ = dump_json(g); printf("%s", j)`, func(c *Config) {
+		c.Private[funcs.PGeoIPDB] = evalNilRecordGeoDB{}
+	})
+	require.Empty(t, got.CompileErr)
+	require.Empty(t, got.RunErr)
+	assert.Contains(t, got.Stdout, `"isp":"unknown"`)
+
+	got = compareEngines(t, `g = geoip("1.2.3.4"); printf("%v", g)`, func(c *Config) {
+		var typedNilDB *evalErrGeoDB
+		c.Private[funcs.PGeoIPDB] = typedNilDB
 	})
 	require.Empty(t, got.CompileErr)
 	require.Empty(t, got.RunErr)
@@ -369,23 +415,31 @@ printf("%d:%v", len(out), ok)`
 	})
 
 	t.Run("replace_backref_bomb_rejected_both_engines", func(t *testing.T) {
-		// 1 MiB matched by ".*" expanded 1000x via "$0" -> 1 GiB > 16 MiB,
-		// rejected incrementally before allocating 1 GiB.
-		src := buildLargeStringExpr("src", 1024, 10) +
-			`repl = "` + strings.Repeat("$0", 1000) + `"
+		// 1 MiB matched by ".*" expanded 1000x via "$0" and brace-wrapped "${x$0$0...}"
+		// -> 1 GiB > 16 MiB, rejected incrementally before allocating 1 GiB.
+		for _, tc := range []struct {
+			name string
+			repl string
+		}{
+			{"direct_dollar_zero", strings.Repeat("$0", 1000)},
+			{"brace_wrapped_bypass", "${x" + strings.Repeat("$0", 1000) + "}"},
+		} {
+			src := buildLargeStringExpr("src", 1024, 10) +
+				`repl = "` + tc.repl + `"
 out, ok = replace(src, ".*", repl)
 printf("%d:%v", len(out), ok)`
-		for _, opt := range []struct {
-			name string
-			opt  Opt
-		}{{"Legacy", WithEngineLegacy()}, {"VM", WithEngineVM()}} {
-			t.Run(opt.name, func(t *testing.T) {
-				start := time.Now()
-				res := observe(src, opt.opt)
-				assert.Less(t, time.Since(start), 3*time.Second)
-				require.Empty(t, res.CompileErr)
-				require.Contains(t, res.RunErr, "replace output exceeds max size")
-			})
+			for _, opt := range []struct {
+				name string
+				opt  Opt
+			}{{"Legacy", WithEngineLegacy()}, {"VM", WithEngineVM()}} {
+				t.Run(tc.name+"_"+opt.name, func(t *testing.T) {
+					start := time.Now()
+					res := observe(src, opt.opt)
+					assert.Less(t, time.Since(start), 3*time.Second)
+					require.Empty(t, res.CompileErr)
+					require.Contains(t, res.RunErr, "replace output exceeds max size")
+				})
+			}
 		}
 	})
 
@@ -733,6 +787,120 @@ func TestArbiterEval_S4_ConcurrentProgramCacheAndPatternStorm(t *testing.T) {
 		}
 		assert.Equal(t, int64(1), compiles.Load(), "cold-compile thundering herd must coalesce to 1 compilation")
 		assert.Equal(t, 1, cache.Len())
+	})
+
+	t.Run("program_cache_singleflight_panic_and_clear_mid_compile", func(t *testing.T) {
+		// 1. Panic in CallCheck while 15 waiters are queued on the same key:
+		// leader panics cleanly, waiters receive an error without hanging, and a
+		// subsequent healthy compilation succeeds.
+		cache := NewProgramCache(8)
+		var shouldPanic atomic.Bool
+		shouldPanic.Store(true)
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+
+		panicFuncs := maps.Clone(funcs.Funcs)
+		panicFuncs["boom"] = &runtimev2.Fn{
+			CallCheck: func(_ *runtimev2.Task, _ *ast.CallExpr) *errchain.PlError {
+				if shouldPanic.Load() {
+					select {
+					case entered <- struct{}{}:
+					default:
+					}
+					<-release
+					panic("synthetic compile panic")
+				}
+				return nil
+			},
+			Call: func(ctx *runtimev2.Task, _ *ast.CallExpr) *errchain.PlError {
+				ctx.Regs.ReturnAppend(runtimev2.V{V: "recovered", T: ast.String})
+				return nil
+			},
+		}
+
+		const workers = 16
+		var (
+			wg        sync.WaitGroup
+			panicked  atomic.Int64
+			errored   atomic.Int64
+			succeeded atomic.Int64
+		)
+		const panicSrc = `v = boom(); printf("%s", v)`
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() {
+					if r := recover(); r != nil {
+						panicked.Add(1)
+					}
+				}()
+				err := Run("panic.p", panicSrc,
+					WithEngineVM(),
+					WithFuncs(panicFuncs),
+					WithProgramCache(cache),
+					WithStdout(io.Discard),
+				)
+				if err != nil {
+					errored.Add(1)
+				} else {
+					succeeded.Add(1)
+				}
+			}()
+		}
+		<-entered
+		time.Sleep(15 * time.Millisecond) // allow waiters to queue on inflight
+		close(release)
+		wg.Wait()
+
+		assert.GreaterOrEqual(t, panicked.Load(), int64(1))
+		assert.Equal(t, int64(workers), panicked.Load()+errored.Load())
+		assert.Zero(t, succeeded.Load())
+		assert.Zero(t, cache.Len())
+
+		// Subsequent compile after panic must succeed and populate cache.
+		shouldPanic.Store(false)
+		var out bytes.Buffer
+		require.NoError(t, Run("panic.p", panicSrc,
+			WithEngineVM(),
+			WithFuncs(panicFuncs),
+			WithProgramCache(cache),
+			WithStdout(&out),
+		))
+		assert.Equal(t, "recovered", out.String())
+		assert.Equal(t, 1, cache.Len())
+
+		// 2. Clear() called mid-compile must keep the cleared cache empty even
+		// after the in-flight compilation completes.
+		cache2 := NewProgramCache(8)
+		inCompile := make(chan struct{})
+		finishCompile := make(chan struct{})
+		clearFuncs := maps.Clone(funcs.Funcs)
+		clearFuncs["slow_check"] = &runtimev2.Fn{
+			CallCheck: func(_ *runtimev2.Task, _ *ast.CallExpr) *errchain.PlError {
+				close(inCompile)
+				<-finishCompile
+				return nil
+			},
+			Call: func(ctx *runtimev2.Task, _ *ast.CallExpr) *errchain.PlError {
+				ctx.Regs.ReturnAppend(runtimev2.V{V: "ok", T: ast.String})
+				return nil
+			},
+		}
+		doneRun := make(chan error, 1)
+		go func() {
+			doneRun <- Run("clear.p", `v = slow_check(); printf("%s", v)`,
+				WithEngineVM(),
+				WithFuncs(clearFuncs),
+				WithProgramCache(cache2),
+				WithStdout(io.Discard),
+			)
+		}()
+		<-inCompile
+		cache2.Clear()
+		close(finishCompile)
+		require.NoError(t, <-doneRun)
+		assert.Equal(t, 0, cache2.Len(), "compilation started before Clear() must not repopulate cleared cache")
 	})
 
 	t.Run("program_cache_and_sharded_lru_concurrent_churn_race", func(t *testing.T) {

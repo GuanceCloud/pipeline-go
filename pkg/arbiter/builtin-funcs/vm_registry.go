@@ -372,6 +372,11 @@ func fastAppend(v *vm.VM, args, dst []vm.Value) (int, error) {
 		return 0, errors.New("param li with unsupported value type")
 	}
 	src, _ := v.Objects.ListSlice(args[0])
+	if len(args) == 1 && len(src) == 0 {
+		if s := shapes(v, false); s != nil && s.nilContainers[args[0]] {
+			return one(dst, typedNil(v, vm.ListRefValue(v.Objects.PutList(nil))))
+		}
+	}
 	out := make([]vm.Value, len(src)+len(args)-1)
 	copy(out, src)
 	copy(out[len(src):], args[1:])

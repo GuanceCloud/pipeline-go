@@ -63,7 +63,7 @@ func validateRequestURL(u *url.URL) error {
 	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("unsupported URL scheme %q: only http and https are allowed", u.Scheme)
 	}
-	if u.Host == "" {
+	if u.Hostname() == "" {
 		return errors.New("request URL missing host")
 	}
 	return nil
@@ -124,6 +124,7 @@ func (c *HTTPClient) Request(method, rawURL string, headers map[string]any, body
 			if err := validateRequestURL(req.URL); err != nil {
 				return fmt.Errorf("redirect target rejected: %w", err)
 			}
+			arbiterhttp.StripSensitiveHeadersOnCrossOriginRedirect(req, via)
 			return nil
 		},
 	}

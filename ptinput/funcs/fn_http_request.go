@@ -17,6 +17,7 @@ import (
 
 	"github.com/goccy/go-json"
 
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
@@ -221,6 +222,9 @@ func filterURLWithLookup(urlStr string, disable bool, cidrs, hosts []string, loo
 	if urlP.Scheme != "http" && urlP.Scheme != "https" {
 		return true
 	}
+	if urlP.Hostname() == "" {
+		return true
+	}
 
 	return filterHost(urlP.Hostname(), disable, cidrs, hosts, lookup)
 }
@@ -319,6 +323,7 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			if req == nil || req.URL == nil || requestURLBlocked(req.URL.String()) {
 				return fmt.Errorf("redirect target blocked by net filter policy")
 			}
+			arbiterhttp.StripSensitiveHeadersOnCrossOriginRedirect(req, via)
 			return nil
 		},
 	}
@@ -338,6 +343,9 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	resp, errR := client.Do(req)
 	if errR != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		ctx.Regs.ReturnAppend(nil, ast.Nil)
 		return nil
 	}

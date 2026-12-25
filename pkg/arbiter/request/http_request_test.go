@@ -8,12 +8,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
 	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp/testserver"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -85,6 +87,9 @@ func TestRequestSchemeValidationRejectsNonHTTPBeforeDial(t *testing.T) {
 		"javascript:alert(1)",
 		"http:///missing-host",
 		"https:///missing-host",
+		"http://:8080/empty-hostname",
+		"http://user@:8080/empty-hostname",
+		"https://:443/empty-hostname",
 		"://invalid",
 		"",
 	} {
@@ -257,5 +262,149 @@ func TestRequestRedirectToInternalIPBlockedByFilteringDialer(t *testing.T) {
 	defer mu.Unlock()
 	for _, addr := range dialedAddrs {
 		assert.Equal(t, "192.0.2.10:80", addr, "dialer must never connect to blocked internal IP")
+	}
+}
+
+func TestRequestRedirectStripsSensitiveHeadersAcrossOrigins(t *testing.T) {
+	defer SetTransport(nil)
+
+	var (
+		mu          sync.Mutex
+		seenHeaders http.Header
+	)
+	ln := &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+	srv := &httptest.Server{
+		Listener: ln,
+		Config: &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/same-origin":
+					http.Redirect(w, r, "http://trusted.test:80/final", http.StatusFound)
+				case "/to-subdomain":
+					http.Redirect(w, r, "http://sub.trusted.test/final", http.StatusFound)
+				case "/to-cross-host":
+					http.Redirect(w, r, "http://evil.test/final", http.StatusFound)
+				case "/to-cross-port":
+					http.Redirect(w, r, "http://trusted.test:8080/final", http.StatusFound)
+				case "/bounce-start":
+					http.Redirect(w, r, "http://evil.test/bounce-back", http.StatusFound)
+				case "/bounce-back":
+					http.Redirect(w, r, "http://trusted.test/final", http.StatusFound)
+				case "/final":
+					mu.Lock()
+					seenHeaders = r.Header.Clone()
+					mu.Unlock()
+					_, _ = io.WriteString(w, "ok")
+				}
+			}),
+		},
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	hf := NewHostFilter(PrivateCIDRs(), nil, nil, nil, 0, 0)
+	hf.SetLookupIP(func(_ context.Context, _, _ string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("192.0.2.10")}, nil
+	})
+	d := NewFilteringDialer(hf)
+	d.dial = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		if addr == "192.0.2.10:80" || addr == "192.0.2.10:8080" {
+			return ln.dial(ctx)
+		}
+		return nil, fmt.Errorf("unexpected dial %s", addr)
+	}
+	SetTransport(d)
+
+	cli := NewHTTPClient(2 * time.Second)
+	hdrs := map[string]any{
+		"Authorization":       "Bearer super-secret",
+		"Proxy-Authorization": "Basic c2VjcmV0",
+		"Cookie":              "sid=secret-cookie",
+		"Cookie2":             "old=secret",
+		"X-Trace-Id":          "trace-123",
+	}
+
+	// Same-origin redirect (canonical port 80) preserves credentials.
+	_, err := cli.Request("GET", "http://trusted.test/same-origin", hdrs, nil)
+	require.NoError(t, err)
+	mu.Lock()
+	assert.Equal(t, "Bearer super-secret", seenHeaders.Get("Authorization"))
+	assert.Equal(t, "sid=secret-cookie", seenHeaders.Get("Cookie"))
+	assert.Equal(t, "trace-123", seenHeaders.Get("X-Trace-Id"))
+	mu.Unlock()
+
+	// Subdomain, cross-host, cross-port, and bounce-back redirects must strip all credentials.
+	for _, path := range []string{"/to-subdomain", "/to-cross-host", "/to-cross-port", "/bounce-start"} {
+		t.Run(path, func(t *testing.T) {
+			mu.Lock()
+			seenHeaders = nil
+			mu.Unlock()
+			_, err := cli.Request("GET", "http://trusted.test"+path, hdrs, nil)
+			require.NoError(t, err)
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Empty(t, seenHeaders.Get("Authorization"))
+			assert.Empty(t, seenHeaders.Get("Proxy-Authorization"))
+			assert.Empty(t, seenHeaders.Get("Cookie"))
+			assert.Empty(t, seenHeaders.Get("Cookie2"))
+			assert.Equal(t, "trace-123", seenHeaders.Get("X-Trace-Id"))
+		})
+	}
+
+	// Verify https -> http scheme downgrade strips credentials directly.
+	httpsOrigin, _ := url.Parse("https://trusted.test/start")
+	httpTarget, _ := url.Parse("http://trusted.test/final")
+	downgraded := &http.Request{
+		URL: httpTarget,
+		Header: http.Header{
+			"Authorization":       {"Bearer secret"},
+			"Proxy-Authorization": {"Basic secret"},
+			"Cookie":              {"sid=1"},
+			"Cookie2":             {"sid2=1"},
+			"X-Trace-Id":          {"keep-me"},
+		},
+	}
+	arbiterhttp.StripSensitiveHeadersOnCrossOriginRedirect(downgraded, []*http.Request{{URL: httpsOrigin}})
+	assert.Empty(t, downgraded.Header.Get("Authorization"))
+	assert.Empty(t, downgraded.Header.Get("Proxy-Authorization"))
+	assert.Empty(t, downgraded.Header.Get("Cookie"))
+	assert.Empty(t, downgraded.Header.Get("Cookie2"))
+	assert.Equal(t, "keep-me", downgraded.Header.Get("X-Trace-Id"))
+}
+
+func TestRequestSlowLorisTimeout(t *testing.T) {
+	SetTransport(nil)
+	defer SetTransport(nil)
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	baseURL := testserver.Serve(t, defaultTransport.Load(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/hang-headers":
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		case "/hang-body":
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}
+	}))
+
+	cli := NewHTTPClient(150 * time.Millisecond)
+	for _, path := range []string{"/hang-headers", "/hang-body"} {
+		t.Run(path, func(t *testing.T) {
+			start := time.Now()
+			_, err := cli.Request("GET", baseURL+path, nil, nil)
+			require.Error(t, err)
+			assert.Less(t, time.Since(start), 2*time.Second)
+		})
 	}
 }

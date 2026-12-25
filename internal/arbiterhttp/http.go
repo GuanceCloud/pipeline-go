@@ -6,6 +6,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -38,4 +40,42 @@ func ReadBody(r io.Reader) ([]byte, error) {
 		return nil, errors.New("response body exceeds 10 MiB")
 	}
 	return body, err
+}
+
+func canonicalPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+// SameOrigin reports whether two URLs share scheme, hostname, and effective port.
+func SameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		canonicalPort(a) == canonicalPort(b)
+}
+
+// StripSensitiveHeadersOnCrossOriginRedirect removes credential headers when any
+// redirect hop in via has a different origin (including subdomains, port changes,
+// scheme downgrades, or cross-origin bounce-backs).
+func StripSensitiveHeadersOnCrossOriginRedirect(req *http.Request, via []*http.Request) {
+	if req == nil {
+		return
+	}
+	for _, prev := range via {
+		if prev == nil || !SameOrigin(prev.URL, req.URL) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+			req.Header.Del("Cookie")
+			req.Header.Del("Cookie2")
+			return
+		}
+	}
 }

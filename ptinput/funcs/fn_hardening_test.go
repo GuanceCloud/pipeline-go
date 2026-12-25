@@ -80,6 +80,12 @@ func TestHTTPRequestDialContextEnforcesNetFilterAtDialTime(t *testing.T) {
 		require.Error(t, err, "expected dial to internal address %s to be blocked", addr)
 		assert.Contains(t, err.Error(), "blocked")
 	}
+
+	// Empty hostname URLs (including port-only ":8080") must be blocked even when
+	// no internal/whitelist filter policy is enabled.
+	for _, badURL := range []string{"http://:8080/secret", "http://user@:8080/secret", "http:///missing-host", "https://:443/x"} {
+		assert.True(t, filterURLWithLookup(badURL, false, nil, nil, nil), "expected %q to be blocked", badURL)
+	}
 }
 
 func TestReplaceAndBase64OutputSizeBounds(t *testing.T) {
@@ -100,6 +106,18 @@ func TestReplaceAndBase64OutputSizeBounds(t *testing.T) {
 		require.NoError(t, err)
 		pt := ptinput.NewPlPt(point.Logging, "svc", nil, map[string]any{
 			"message": strings.Repeat("a", 9<<20), // would expand to 18 MiB + 1 > 16 MiB
+		}, time.Now())
+		err = runner.Run(pt, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds max size")
+	})
+
+	t.Run("replace_brace_wrapped_backref_bomb_bounded", func(t *testing.T) {
+		repl := "${x" + strings.Repeat("$0", 1000) + "}"
+		runner, err := NewTestingRunner(`replace(message, ".*", "` + repl + `")`)
+		require.NoError(t, err)
+		pt := ptinput.NewPlPt(point.Logging, "svc", nil, map[string]any{
+			"message": strings.Repeat("a", 1<<20), // would expand to ~1 GiB
 		}, time.Now())
 		err = runner.Run(pt, nil)
 		require.Error(t, err)
