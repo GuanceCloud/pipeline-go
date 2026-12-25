@@ -6,12 +6,29 @@
 package funcs
 
 import (
+	"fmt"
+
 	"github.com/goccy/go-json"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+func loadJSONBounded(val string) (any, ast.DType, bool, error) {
+	if len(val) > maxJSONInputBytes {
+		return nil, ast.Nil, false, fmt.Errorf("load_json input exceeds max size %d bytes", maxJSONInputBytes)
+	}
+	if jsonExceedsDepth(val, maxJSONNestingDepth) {
+		return nil, ast.Nil, false, nil
+	}
+	var m any
+	if err := json.Unmarshal([]byte(val), &m); err != nil {
+		return nil, ast.Nil, false, nil
+	}
+	v, dtype := ast.DectDataType(m)
+	return v, dtype, true, nil
+}
 
 var FnLoadJSONDesc = runtimev2.FnDesc{
 	Name: "load_json",
@@ -45,19 +62,13 @@ func FnLoadJSON(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	var m any
-	if err := json.Unmarshal([]byte(val), &m); err != nil {
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: nil, T: ast.Nil},
-			runtimev2.V{V: false, T: ast.Bool},
-		)
-		return nil
-	} else {
-		m, dtype := ast.DectDataType(m)
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: m, T: dtype},
-			runtimev2.V{V: true, T: ast.Bool},
-		)
+	m, dtype, ok, capErr := loadJSONBounded(val)
+	if capErr != nil {
+		return runtimev2.NewRunError(ctx, capErr.Error(), funcExpr.NamePos)
 	}
+	ctx.Regs.ReturnAppend(
+		runtimev2.V{V: m, T: dtype},
+		runtimev2.V{V: ok, T: ast.Bool},
+	)
 	return nil
 }

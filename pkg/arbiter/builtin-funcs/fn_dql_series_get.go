@@ -1,6 +1,8 @@
 package funcs
 
 import (
+	"math"
+
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
@@ -246,6 +248,9 @@ func attachedView(ctx *runtimev2.Task, result map[string]any) *dql.QueryView {
 }
 
 func vmView(host *vm.VM, ref int64) *dql.QueryView {
+	if ref <= 0 || ref > math.MaxUint32 {
+		return nil
+	}
 	obj, _ := host.Objects.GetExternal(uint32(ref))
 	view, _ := obj.(*dql.QueryView)
 	return view
@@ -273,7 +278,11 @@ func vmSeries(v *vm.VM, input vm.Value, name string, first bool) vm.Value {
 	m, _ := v.Objects.GetMap(input.Ref)
 	var groups []vm.Value
 	var empty []int
-	if view := vmView(v, m[viewHandle].Int()); view != nil {
+	var view *dql.QueryView
+	if hv, exists := m[viewHandle]; exists && hv.Kind == vm.KindInt {
+		view = vmView(v, hv.Int())
+	}
+	if view != nil {
 		for _, series := range view.Series {
 			col, tag := series.Field(name)
 			value := v.Objects.FromAny(ast.DectDataType(tag))

@@ -77,6 +77,13 @@ func FnParseInt(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
+	if base < 0 || base > 36 {
+		ctx.Regs.ReturnAppend(
+			runtimev2.V{V: int64(0), T: ast.Int},
+			runtimev2.V{V: false, T: ast.Bool},
+		)
+		return nil
+	}
 	if v, err := strconv.ParseInt(val, int(base), 64); err != nil {
 		ctx.Regs.ReturnAppend(
 			runtimev2.V{V: int64(0), T: ast.Int},

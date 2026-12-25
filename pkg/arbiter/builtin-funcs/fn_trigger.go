@@ -72,6 +72,11 @@ func FnTrigger(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	if err != nil {
 		return err
 	}
+	switch result.(type) {
+	case int, int64, float64, bool, string:
+	default:
+		return runtimev2.NewRunError(ctx, "param result with unsupported value type", expr.NamePos)
+	}
 
 	status, err := runtimev2.GetParamString(ctx, expr, FnTriggerDesc.Params, 1)
 	if err != nil {
@@ -80,6 +85,9 @@ func FnTrigger(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	dimTags, err := runtimev2.GetParamMap(ctx, expr, FnTriggerDesc.Params, 2)
 	if err != nil {
 		return err
+	}
+	if containerHasCycle(dimTags) {
+		return runtimev2.NewRunError(ctx, "trigger dimension_tags contains cyclic container", expr.NamePos)
 	}
 	relatedData, err := runtimev2.GetParamMap(ctx, expr, FnTriggerDesc.Params, 3)
 	if err != nil {

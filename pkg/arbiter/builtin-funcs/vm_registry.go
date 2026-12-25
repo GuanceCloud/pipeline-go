@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +20,6 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/vm"
-	"github.com/goccy/go-json"
 	"github.com/tidwall/gjson"
 )
 
@@ -57,10 +57,12 @@ func buildRegistry(fns map[string]*runtimev2.Fn) *vm.FunctionRegistry {
 		spec := vm.NewLegacyV2FnSpec(name, &wrapped, effects)
 		if standardFuncs[name] == fn {
 			switch name {
-			case "len", "cast", "lowercase", "uppercase", "str_join", "valid_json", "gjson", "load_json", "dump_json",
+			case "len", "cast", "lowercase", "uppercase", "str_join", "str_split", "trim", "strfmt",
+				"valid_json", "gjson", "load_json", "dump_json",
 				"grok", "match", "replace", "cidr", "parse_date", "parse_duration", "parse_int", "format_int",
 				"b64enc", "b64dec", "hash", "dql_series_get", "dql_series_first", "value_type", "exit",
-				"dql", "trigger", "push_log", "printf", "append", "geoip", "xml_query":
+				"dql", "trigger", "push_log", "printf", "append", "delete", "geoip", "xml_query",
+				"url_parse", "url_decode", "user_agent", "time_now", "sql_cover":
 				// Keep the bridge's legacy dispatch entry for expressions nested
 				// inside raw calls. Direct calls use contiguous argument registers.
 				spec.RawInvoke = nil
@@ -73,8 +75,8 @@ func buildRegistry(fns map[string]*runtimev2.Fn) *vm.FunctionRegistry {
 					}
 					// CheckPassParam validated the call. Put named expressions into
 					// parameter order before bytecode emission, skipping default holes.
-					// For variadic builtins (printf, append), keep all positional arguments intact.
-					if e.Name != "printf" && e.Name != "append" {
+					// For variadic builtins (printf, strfmt, append), keep all positional arguments intact.
+					if e.Name != "printf" && e.Name != "strfmt" && e.Name != "append" {
 						n := 0
 						for _, arg := range e.ParamNormalized {
 							if arg != nil {
@@ -118,6 +120,8 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 	switch site.Name {
 	case "printf":
 		return fastPrintf(v, args)
+	case "strfmt":
+		return fastStrFmt(v, args, dst)
 	case "append":
 		return fastAppend(v, args, dst)
 	}
@@ -129,6 +133,14 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 			switch site.Name {
 			case "match":
 				a[i] = vm.IntValue(1)
+			case "trim":
+				if i == 2 {
+					a[i] = vm.IntValue(0)
+				} else {
+					a[i] = vm.StringValue("")
+				}
+			case "time_now":
+				a[i] = vm.StringValue("ns")
 			case "grok":
 				if i == 2 {
 					a[i] = vm.MapRefValue(0)
@@ -193,6 +205,8 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		return one(dst, vm.StringValue(strings.ToLower(x.Str)))
 	case "uppercase":
 		return one(dst, vm.StringValue(strings.ToUpper(x.Str)))
+	case "trim":
+		return one(dst, vm.StringValue(trimString(x.Str, y.Str, a[2].Int())))
 	case "str_join":
 		list, _ := v.Objects.ListSlice(x)
 		r, err := joinVMStringsBounded(list, y.Str)
@@ -200,6 +214,35 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 			return 0, err
 		}
 		return one(dst, vm.StringValue(r))
+	case "str_split":
+		parts, err := splitStringVMBounded(x.Str, y.Str)
+		if err != nil {
+			return 0, err
+		}
+		return one(dst, vm.ListRefValue(v.Objects.PutList(parts)))
+	case "delete":
+		if m, ok := v.Objects.GetMap(x.Ref); ok {
+			delete(m, y.Str)
+		}
+		return 0, nil
+	case "time_now":
+		return one(dst, vm.IntValue(currentTimestamp(x.Str)))
+	case "url_decode":
+		if decoded, err := url.QueryUnescape(x.Str); err != nil {
+			return pair(dst, vm.StringValue(""), false)
+		} else {
+			return pair(dst, vm.StringValue(decoded), true)
+		}
+	case "url_parse":
+		return fastURLParse(v, x.Str, dst)
+	case "user_agent":
+		return fastUserAgent(v, x.Str, dst)
+	case "sql_cover":
+		res, ok, err := sqlCoverBounded(x.Str)
+		if err != nil {
+			return 0, err
+		}
+		return pair(dst, vm.StringValue(res), ok)
 	case "cast":
 		return one(dst, castVM(x, y.Str))
 	case "b64enc":
@@ -219,8 +262,11 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 	case "valid_json":
 		return one(dst, vm.BoolValue(gjson.Valid(x.Str)))
 	case "gjson":
-		r := gjson.Get(x.Str, y.Str)
-		if !r.Exists() || !gjson.Valid(x.Str) {
+		r, ok, err := gjsonGetBounded(x.Str, y.Str)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
 			return pair(dst, vm.NilValue(), false)
 		}
 		var val vm.Value
@@ -234,23 +280,37 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		case gjson.Null:
 			val = vm.NilValue()
 		case gjson.JSON:
-			val = v.Objects.FromAny(ast.DectDataType(r.Value()))
+			rawVal := r.Value()
+			if r.IsObject() {
+				if _, ok := rawVal.(map[string]any); !ok {
+					return pair(dst, vm.NilValue(), false)
+				}
+			} else if _, ok := rawVal.([]any); !ok {
+				return pair(dst, vm.NilValue(), false)
+			}
+			val = v.Objects.FromAny(ast.DectDataType(rawVal))
 		default:
 			return pair(dst, vm.NilValue(), false)
 		}
 		return pair(dst, val, true)
 	case "load_json":
-		var obj any
-		if json.Unmarshal([]byte(x.Str), &obj) != nil {
+		obj, dtype, ok, err := loadJSONBounded(x.Str)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
 			return pair(dst, vm.NilValue(), false)
 		}
-		return pair(dst, v.Objects.FromAny(ast.DectDataType(obj)), true)
+		return pair(dst, v.Objects.FromAny(obj, dtype), true)
 	case "dump_json":
 		obj, _ := v.Objects.ToAny(x)
 		if s := shapes(v, false); s != nil {
 			obj, _ = s.restore(v, x, obj)
 		}
-		data, ok := dumpJSON(obj, y.Str)
+		data, ok, err := dumpJSONBounded(obj, y.Str)
+		if err != nil {
+			return 0, err
+		}
 		return pair(dst, vm.StringValue(data), ok)
 	case "parse_date":
 		n, err := TimestampHandle(x.Str, y.Str)
@@ -259,7 +319,11 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		d, err := time.ParseDuration(x.Str)
 		return pair(dst, vm.IntValue(d.Nanoseconds()), err == nil)
 	case "parse_int":
-		n, err := strconv.ParseInt(x.Str, int(y.Int()), 64)
+		base := y.Int()
+		if base < 0 || base > 36 {
+			return pair(dst, vm.IntValue(0), false)
+		}
+		n, err := strconv.ParseInt(x.Str, int(base), 64)
 		if err != nil {
 			n = 0
 		}
@@ -291,7 +355,10 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		if err != nil {
 			return 0, err
 		}
-		matches := re.FindAllStringSubmatch(x.Str, int(a[2].Int()))
+		matches, err := boundedMatchSubmatch(re, x.Str, a[2].Int())
+		if err != nil {
+			return 0, err
+		}
 		out := make([]vm.Value, len(matches))
 		for i, row := range matches {
 			elems := make([]vm.Value, len(row))
@@ -426,6 +493,103 @@ func matchParamDType(typs []ast.DType, dt ast.DType) bool {
 	return false
 }
 
+func fastURLParse(v *vm.VM, urlStr string, dst []vm.Value) (int, error) {
+	uu, ok, err := parseURLBounded(urlStr)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		ref, _ := v.Objects.AllocMap(0)
+		return pair(dst, typedNil(v, vm.MapRefValue(ref)), false)
+	}
+	paramsVal := parseURLQueryVM(v, uu.RawQuery)
+	ref, res := v.Objects.AllocMap(5)
+	res["scheme"] = vm.StringValue(uu.Scheme)
+	res["host"] = vm.StringValue(uu.Host)
+	res["port"] = vm.StringValue(uu.Port())
+	res["path"] = vm.StringValue(uu.Path)
+	res["params"] = paramsVal
+	return pair(dst, vm.MapRefValue(ref), true)
+}
+
+func fastUserAgent(v *vm.VM, header string, dst []vm.Value) (int, error) {
+	if len(header) > maxUserAgentInputBytes {
+		return 0, fmt.Errorf("user_agent input exceeds max size %d bytes", maxUserAgentInputBytes)
+	}
+	parsed := parseUserAgentCached(header)
+	ref, res := v.Objects.AllocMap(8)
+	res["isMobile"] = vm.BoolValue(parsed.isMobile)
+	res["isBot"] = vm.BoolValue(parsed.isBot)
+	res["os"] = vm.StringValue(parsed.os)
+	res["browser"] = vm.StringValue(parsed.browser)
+	res["browserVer"] = vm.StringValue(parsed.browserVer)
+	res["engine"] = vm.StringValue(parsed.engine)
+	res["engineVer"] = vm.StringValue(parsed.engineVer)
+	res["ua"] = vm.StringValue(parsed.ua)
+	return one(dst, vm.MapRefValue(ref))
+}
+
+func vmFmtArgsToAny(v *vm.VM, args []vm.Value, stackBuf *[8]any) []any {
+	n := len(args)
+	if n == 0 {
+		return nil
+	}
+	var fmtArgs []any
+	if n <= len(stackBuf) {
+		fmtArgs = stackBuf[:n]
+	} else {
+		fmtArgs = make([]any, n)
+	}
+	var s *hostShapes
+	var checkedShapes bool
+	for i := 0; i < n; i++ {
+		arg := args[i]
+		switch arg.Kind {
+		case vm.KindString:
+			fmtArgs[i] = arg.Str
+		case vm.KindInt:
+			fmtArgs[i] = arg.Int()
+		case vm.KindFloat:
+			fmtArgs[i] = arg.Float()
+		case vm.KindBool:
+			fmtArgs[i] = arg.Bool()
+		case vm.KindNil, vm.KindUnbound, vm.KindVoid:
+			fmtArgs[i] = nil
+		default:
+			val, _ := v.Objects.ToAny(arg)
+			if !checkedShapes {
+				s = shapes(v, false)
+				checkedShapes = true
+			}
+			if s != nil && (arg.Kind == vm.KindMap || arg.Kind == vm.KindList) {
+				val, _ = s.restore(v, arg, val)
+			}
+			fmtArgs[i] = val
+		}
+	}
+	return fmtArgs
+}
+
+func fastStrFmt(v *vm.VM, args, dst []vm.Value) (int, error) {
+	if len(args) == 0 || args[0].Kind != vm.KindString {
+		return 0, errors.New("param format with unsupported value type")
+	}
+	format := args[0].Str
+	if len(args) == 1 && !strings.Contains(format, "%") {
+		if len(format) > maxFmtOutputBytes {
+			return 0, fmt.Errorf("strfmt output exceeds max size %d bytes", maxFmtOutputBytes)
+		}
+		return one(dst, args[0])
+	}
+	var stackBuf [8]any
+	fmtArgs := vmFmtArgsToAny(v, args[1:], &stackBuf)
+	out, err := boundedFormat("strfmt", format, fmtArgs)
+	if err != nil {
+		return 0, err
+	}
+	return one(dst, vm.StringValue(out))
+}
+
 func fastPrintf(v *vm.VM, args []vm.Value) (int, error) {
 	pv, _ := v.PrivateV2(PStdout)
 	stdout, ok := pv.(io.Writer)
@@ -437,32 +601,19 @@ func fastPrintf(v *vm.VM, args []vm.Value) (int, error) {
 	}
 	format := args[0].Str
 	if len(args) == 1 && !strings.Contains(format, "%") {
+		if len(format) > maxFmtOutputBytes {
+			return 0, fmt.Errorf("printf output exceeds max size %d bytes", maxFmtOutputBytes)
+		}
 		_, _ = io.WriteString(stdout, format)
 		return 0, nil
 	}
-	s := shapes(v, false)
 	var stackBuf [8]any
-	var fmtArgs []any
-	if len(args)-1 <= len(stackBuf) {
-		fmtArgs = stackBuf[:len(args)-1]
-	} else {
-		fmtArgs = make([]any, len(args)-1)
+	fmtArgs := vmFmtArgsToAny(v, args[1:], &stackBuf)
+	out, err := boundedFormat("printf", format, fmtArgs)
+	if err != nil {
+		return 0, err
 	}
-	for i := 1; i < len(args); i++ {
-		arg := args[i]
-		val, _ := v.Objects.ToAny(arg)
-		if s != nil && (arg.Kind == vm.KindMap || arg.Kind == vm.KindList) {
-			val, _ = s.restore(v, arg, val)
-		}
-		switch mv := val.(type) {
-		case map[string]any, []any:
-			if b, err := json.Marshal(mv); err == nil {
-				val = string(b)
-			}
-		}
-		fmtArgs[i-1] = val
-	}
-	_, _ = fmt.Fprintf(stdout, format, fmtArgs...)
+	_, _ = io.WriteString(stdout, out)
 	return 0, nil
 }
 
@@ -487,6 +638,9 @@ func fastTrigger(v *vm.VM, a []vm.Value) (int, error) {
 			raw, _ = s.restore(v, a[2], raw)
 		}
 		dimTags, _ = raw.(map[string]any)
+		if containerHasCycle(dimTags) {
+			return 0, errors.New("trigger dimension_tags contains cyclic container")
+		}
 	} else {
 		dimTags = map[string]any{}
 	}
@@ -528,7 +682,11 @@ func fastPushLog(v *vm.VM, dataVal, idxVal vm.Value, dst []vm.Value) (int, error
 			"error":    pushErr.Error(),
 		}
 	}
-	return one(dst, v.Objects.FromAny(result, ast.Map))
+	val := v.Objects.FromAny(result, ast.Map)
+	if result == nil {
+		val = typedNil(v, val)
+	}
+	return one(dst, val)
 }
 
 func fastDQL(v *vm.VM, site *vm.CallSite, a []vm.Value, dst []vm.Value) (int, error) {

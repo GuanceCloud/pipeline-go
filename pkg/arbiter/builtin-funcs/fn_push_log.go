@@ -45,7 +45,7 @@ func FnPushLog(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	}
 
 	writer, ok := private.(logging.Writer)
-	if !ok || writer == nil {
+	if !ok || isNilContextValue(writer) {
 		return runtimev2.NewRunError(ctx,
 			fmt.Sprintf("context data %s type is unexpected", PLogWriter), expr.NamePos)
 	}
@@ -53,6 +53,11 @@ func FnPushLog(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	data, err := runtimev2.GetParam(ctx, expr, FnPushLogDesc.Params, 0)
 	if err != nil {
 		return err
+	}
+	switch data.(type) {
+	case map[string]any, []any:
+	default:
+		return runtimev2.NewRunError(ctx, "param data with unsupported value type", expr.NamePos)
 	}
 	index, err := runtimev2.GetParamString(ctx, expr, FnPushLogDesc.Params, 1)
 	if err != nil {

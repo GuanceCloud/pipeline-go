@@ -210,8 +210,7 @@ func lookupGrok(pattern string, extra map[string]string) (*grok.GrokRegexp, erro
 		})
 	}
 
-	cacheKey := buildGrokExtraCacheKey(pattern, extra)
-	return grokExtraCache.GetOrLoad(cacheKey, func() (*grok.GrokRegexp, error) {
+	compileExtra := func() (*grok.GrokRegexp, error) {
 		var norP PatternStorages
 		if nor, _ := grok.DenormalizePatternsFromMap(extra, defaultPatterns); len(nor) > 0 {
 			norP[0] = nor
@@ -224,7 +223,19 @@ func lookupGrok(pattern string, extra map[string]string) (*grok.GrokRegexp, erro
 			return nil, err
 		}
 		return grok.CompilePattern2(p, norP)
-	})
+	}
+
+	// Bypass cache key construction before allocating if key would exceed maxCachedPatternKeyBytes.
+	estKeyLen := len(pattern)
+	for k, v := range extra {
+		if len(k) > maxCachedPatternKeyBytes-estKeyLen || len(v) > maxCachedPatternKeyBytes-estKeyLen-len(k) {
+			return compileExtra()
+		}
+		estKeyLen += len(k) + len(v)
+	}
+
+	cacheKey := buildGrokExtraCacheKey(pattern, extra)
+	return grokExtraCache.GetOrLoad(cacheKey, compileExtra)
 }
 
 func buildGrokExtraCacheKey(pattern string, extra map[string]string) string {

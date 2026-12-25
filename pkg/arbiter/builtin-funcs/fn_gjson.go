@@ -6,11 +6,32 @@
 package funcs
 
 import (
+	"fmt"
+
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/tidwall/gjson"
 )
+
+func gjsonGetBounded(jsonStr, jpath string) (gjson.Result, bool, error) {
+	if len(jsonStr) > maxJSONInputBytes {
+		return gjson.Result{}, false, fmt.Errorf("gjson input exceeds max size %d bytes", maxJSONInputBytes)
+	}
+	res := gjson.Get(jsonStr, jpath)
+	if !res.Exists() || !gjson.Valid(jsonStr) {
+		return gjson.Result{}, false, nil
+	}
+	if res.Type == gjson.JSON {
+		if len(res.Raw) > maxJSONInputBytes {
+			return gjson.Result{}, false, fmt.Errorf("gjson result exceeds max size %d bytes", maxJSONInputBytes)
+		}
+		if jsonExceedsDepth(res.Raw, maxJSONNestingDepth) {
+			return gjson.Result{}, false, nil
+		}
+	}
+	return res, true, nil
+}
 
 var FnGJSONDesc = runtimev2.FnDesc{
 	Name: "gjson",
@@ -54,8 +75,11 @@ func FnGJSON(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	res := gjson.Get(jsonStr, jpath)
-	if !res.Exists() || !gjson.Valid(jsonStr) {
+	res, ok, capErr := gjsonGetBounded(jsonStr, jpath)
+	if capErr != nil {
+		return runtimev2.NewRunError(ctx, capErr.Error(), funcExpr.NamePos)
+	}
+	if !ok {
 		ctx.Regs.ReturnAppend(runtimev2.V{T: ast.Nil}, runtimev2.V{V: false, T: ast.Bool})
 		return nil
 	}
@@ -76,13 +100,21 @@ func FnGJSON(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		v.T = ast.String
 	case gjson.JSON:
 		if res.IsObject() {
-			val := res.Value()
-			v.V = val.(map[string]any)
-			v.T = ast.Map
+			if m, ok := res.Value().(map[string]any); ok {
+				v.V = m
+				v.T = ast.Map
+			} else {
+				ctx.Regs.ReturnAppend(runtimev2.V{T: ast.Nil}, runtimev2.V{V: false, T: ast.Bool})
+				return nil
+			}
 		} else {
-			val := res.Value()
-			v.V = val.([]any)
-			v.T = ast.List
+			if l, ok := res.Value().([]any); ok {
+				v.V = l
+				v.T = ast.List
+			} else {
+				ctx.Regs.ReturnAppend(runtimev2.V{T: ast.Nil}, runtimev2.V{V: false, T: ast.Bool})
+				return nil
+			}
 		}
 	default:
 		ctx.Regs.ReturnAppend(

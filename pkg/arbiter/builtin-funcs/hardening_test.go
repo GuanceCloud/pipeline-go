@@ -7,8 +7,10 @@ package funcs
 
 import (
 	"encoding/base64"
+	"math"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -184,4 +186,247 @@ func TestArbiterXMLInputAndOutputCaps(t *testing.T) {
 		assert.Equal(t, "ok", vals[0].V)
 		assert.Equal(t, true, vals[1].V)
 	})
+}
+
+func TestArbiterMatchBounded(t *testing.T) {
+	multiMiB := strings.Repeat("a", 4<<20)
+
+	// Zero-width regexes with n=-1 and huge positive n are bounded immediately.
+	for _, pat := range []string{"", ".*", "(?:)", `\b`} {
+		src := multiMiB
+		if pat == `\b` {
+			src = strings.Repeat("a ", 1<<20)
+		} else if pat == ".*" {
+			src = strings.Repeat("a\n", 1<<20)
+		}
+		re := regexp.MustCompile(pat)
+		_, err := boundedMatchSubmatch(re, src, -1)
+		require.Error(t, err, "pattern=%q n=-1", pat)
+		assert.Contains(t, err.Error(), "match count exceeds max limit")
+
+		_, err = boundedMatchSubmatch(re, src, 1_000_000)
+		require.Error(t, err, "pattern=%q n=1000000", pat)
+		assert.Contains(t, err.Error(), "match count exceeds max limit")
+	}
+
+	// Exact boundary: 10000 matches succeeds, 10001 fails.
+	reA := regexp.MustCompile("a")
+	matches, err := boundedMatchSubmatch(reA, strings.Repeat("a", maxMatchCount), -1)
+	require.NoError(t, err)
+	assert.Len(t, matches, maxMatchCount)
+
+	_, err = boundedMatchSubmatch(reA, strings.Repeat("a", maxMatchCount+1), -1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "match count exceeds max limit")
+
+	// n=0 returns nil without error even on huge input.
+	matches, err = boundedMatchSubmatch(regexp.MustCompile(""), multiMiB, 0)
+	require.NoError(t, err)
+	assert.Empty(t, matches)
+
+	// Capture-group cell amplification: 25 groups -> max 100000/26 = 3846 matches.
+	reManyGroups := regexp.MustCompile(strings.Repeat("(a)", 25))
+	_, err = boundedMatchSubmatch(reManyGroups, strings.Repeat("a", 25*4000), -1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "match total submatch count exceeds max limit")
+
+	// Total matched bytes cap (> 16 MiB) rejected even with n=1.
+	reAll := regexp.MustCompile(".*")
+	_, err = boundedMatchSubmatch(reAll, strings.Repeat("x", maxMatchOutputBytes+1), 1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "match output exceeds max size")
+
+	// Exact 16 MiB match succeeds.
+	matches, err = boundedMatchSubmatch(reAll, strings.Repeat("x", maxMatchOutputBytes), 1)
+	require.NoError(t, err)
+	require.Len(t, matches, 1)
+	assert.Len(t, matches[0][0], maxMatchOutputBytes)
+}
+
+func TestArbiterFormatBounded(t *testing.T) {
+	// Giant literal & dynamic width/precision bombs rejected in O(1).
+	bombCases := []struct {
+		name   string
+		format string
+		args   []any
+		substr string
+	}{
+		{"giant_s", "%999999999s", []any{"x"}, "format width exceeds max limit"},
+		{"giant_zero_d", "%0999999999d", []any{int64(1)}, "format width exceeds max limit"},
+		{"giant_10m_s", "%10000000s", []any{"x"}, "format width exceeds max limit"},
+		{"giant_prec_f", "%.999999999f", []any{1.5}, "format precision exceeds max limit"},
+		{"giant_both", "%999999999.999999999f", []any{1.5}, "format width exceeds max limit"},
+		{"star_pos", "%*s", []any{int64(999999999), "x"}, "format width exceeds max limit"},
+		{"star_neg", "%*s", []any{int64(-999999999), "x"}, "format width exceeds max limit"},
+		{"star_minint64", "%*s", []any{int64(math.MinInt64), "x"}, "format width exceeds max limit"},
+		{"indexed_star", "%[1]*s", []any{int64(999999999), "x"}, "format width exceeds max limit"},
+		{"indexed_star_swap", "%[2]*[1]s", []any{"x", int64(999999999)}, "format width exceeds max limit"},
+		{"star_prec", "%.*f", []any{int64(999999999), 1.5}, "format precision exceeds max limit"},
+		{"indexed_star_prec", "%.[1]*f", []any{int64(999999999), 1.5}, "format precision exceeds max limit"},
+		{"escaped_then_bomb", "%%%999999999s", []any{"x"}, "format width exceeds max limit"},
+		{"multi_medium_widths", strings.Repeat("%100000s", 200), repeatAny("x", 200), "output exceeds max size"},
+		{"multi_medium_precs", strings.Repeat("%.100000f", 200), repeatAny(1.0, 200), "output exceeds max size"},
+		{"reuse_arg_bomb", strings.Repeat("%[1]s", 20), []any{strings.Repeat("A", 1<<20)}, "output exceeds max size"},
+		{"extra_args_bomb", "hi", repeatAny(strings.Repeat("B", 1<<20), 20), "output exceeds max size"},
+		{"missing_args_bomb", strings.Repeat("%d", 2_000_000), nil, "output exceeds max size"},
+		{"quote_nul_bomb", "%q", []any{strings.Repeat("\x00", 5<<20)}, "output exceeds max size"},
+		{"plus_quote_utf8_bomb", "%+q", []any{strings.Repeat("中", 3<<20)}, "output exceeds max size"},
+		{"hex_bomb", "%x", []any{strings.Repeat("a", 9<<20)}, "output exceeds max size"},
+		{"plain_over_16m", strings.Repeat("a", maxFmtOutputBytes+1), nil, "output exceeds max size"},
+		{"nan_map_reuse_bomb", strings.Repeat("%[1]v", 20), []any{map[string]any{"x": math.NaN(), "s": strings.Repeat("A", 1<<20)}}, "output exceeds max size"},
+	}
+
+	for _, tc := range bombCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := boundedFormat("strfmt", tc.format, tc.args)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.substr)
+		})
+	}
+
+	// Escaped %% followed by digits is literal text and MUST succeed.
+	got, err := boundedFormat("strfmt", "%%999999999s", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "%999999999s", got)
+
+	// %.5s on a >16 MiB string truncates to 5 bytes and succeeds cleanly.
+	got, err = boundedFormat("strfmt", "%.5s", []any{strings.Repeat("Z", maxFmtOutputBytes+100)})
+	require.NoError(t, err)
+	assert.Equal(t, "ZZZZZ", got)
+
+	// Cyclic container rejected cleanly without stack overflow.
+	cyc := map[string]any{}
+	cyc["self"] = cyc
+	_, err = boundedFormat("printf", "%v", []any{cyc})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cyclic")
+}
+
+func repeatAny(v any, n int) []any {
+	out := make([]any, n)
+	for i := range out {
+		out[i] = v
+	}
+	return out
+}
+
+func TestArbiterStrSplitBounded(t *testing.T) {
+	// Empty separator over multi-MiB string rejected before allocation.
+	huge := strings.Repeat("a", 8<<20)
+	_, err := splitStringBounded(huge, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "str_split result exceeds max elements")
+
+	_, err = splitStringVMBounded(huge, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "str_split result exceeds max elements")
+
+	// Exact boundary: 100,000 parts succeeds, 100,001 fails for both sep="" and sep=",".
+	exactEmpty := strings.Repeat("x", maxStrSplitParts)
+	gotAny, err := splitStringBounded(exactEmpty, "")
+	require.NoError(t, err)
+	assert.Len(t, gotAny, maxStrSplitParts)
+
+	gotVM, err := splitStringVMBounded(exactEmpty, "")
+	require.NoError(t, err)
+	assert.Len(t, gotVM, maxStrSplitParts)
+
+	_, err = splitStringBounded(exactEmpty+"x", "")
+	require.Error(t, err)
+	_, err = splitStringVMBounded(exactEmpty+"x", "")
+	require.Error(t, err)
+
+	exactComma := strings.Repeat(",", maxStrSplitParts-1)
+	gotAny, err = splitStringBounded(exactComma, ",")
+	require.NoError(t, err)
+	assert.Len(t, gotAny, maxStrSplitParts)
+
+	gotVM, err = splitStringVMBounded(exactComma, ",")
+	require.NoError(t, err)
+	assert.Len(t, gotVM, maxStrSplitParts)
+
+	_, err = splitStringBounded(exactComma+",", ",")
+	require.Error(t, err)
+	_, err = splitStringVMBounded(exactComma+",", ",")
+	require.Error(t, err)
+
+	// Invalid UTF-8 parity with strings.Split(s, "").
+	badUTF8 := "a\xff\xfe中b"
+	want := strings.Split(badUTF8, "")
+	gotAny, err = splitStringBounded(badUTF8, "")
+	require.NoError(t, err)
+	gotVM, err = splitStringVMBounded(badUTF8, "")
+	require.NoError(t, err)
+	require.Len(t, gotAny, len(want))
+	require.Len(t, gotVM, len(want))
+	for i, w := range want {
+		assert.Equal(t, w, gotAny[i])
+		assert.Equal(t, w, gotVM[i].Str)
+	}
+}
+
+func TestArbiterJSONURLUASQLDateBounds(t *testing.T) {
+	// load_json oversized input and deep nesting.
+	_, _, _, err := loadJSONBounded(strings.Repeat(" ", maxJSONInputBytes+1))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "load_json input exceeds max size")
+
+	_, _, ok, err := loadJSONBounded(strings.Repeat("[", maxJSONNestingDepth+1) + "1" + strings.Repeat("]", maxJSONNestingDepth+1))
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	// gjson oversized input and multipath amplification.
+	_, _, err = gjsonGetBounded(strings.Repeat(" ", maxJSONInputBytes+1), "a")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "gjson input exceeds max size")
+
+	doc100K := `{"a":"` + strings.Repeat("x", 100<<10) + `"}`
+	mp := "[" + strings.Repeat("a,", 200) + "a]"
+	_, _, err = gjsonGetBounded(doc100K, mp)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "gjson result exceeds max size")
+
+	// dump_json oversized indent and cyclic container.
+	_, _, err = dumpJSONBounded(map[string]any{"a": 1}, strings.Repeat(" ", maxDumpJSONIndentBytes+1))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "dump_json indent exceeds max size")
+
+	// url_parse oversized URL and query params.
+	_, _, err = parseURLBounded("http://example.com/" + strings.Repeat("a", maxURLParseInputBytes))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "url_parse input exceeds max size")
+
+	_, _, err = parseURLBounded("http://example.com/?" + strings.Repeat("k=1&", maxURLQueryParams))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "url_parse query parameters exceed max limit")
+
+	// sql_cover oversized input.
+	_, _, err = sqlCoverBounded("SELECT " + strings.Repeat("1+", maxSQLCoverInputBytes/2))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "sql_cover input exceeds max size")
+
+	// parse_date oversized input returns errDateNoMatch quickly.
+	_, err = TimestampHandle(strings.Repeat("1", maxParseDateInputBytes+100), "UTC")
+	require.Error(t, err)
+
+	// user_agent concurrent cache hammer under -race + mutation isolation.
+	uas := []string{
+		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+		"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+		strings.Repeat("CustomUA/1.0 ", 400), // > maxCachedUserAgentBytes -> bypasses cache
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				m := UserAgentHandle(uas[(id+i)%len(uas)])
+				m["browser"] = "mutated"
+			}
+		}(g)
+	}
+	wg.Wait()
+	fresh := UserAgentHandle(uas[0])
+	assert.Equal(t, "Chrome", fresh["browser"])
 }
