@@ -1,12 +1,15 @@
 package funcs
 
 import (
+	"context"
 	"fmt"
+	"maps"
 
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 )
 
 // triger
@@ -159,12 +162,50 @@ func FnDQL(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	}
 
 	var r map[string]any
-	var qErr error
-	r, qErr = dqlCli.Query(expr.NamePos, query, qtype, limit,
-		offset, slimit, timeRange, alignTime, disableSampling, uuids...)
+	_, only := expr.PrivateData.(viewOnly)
+	if provider, ok := dqlCli.(dql.DQLViewProvider); ok && only {
+		view, queryErr := provider.QueryView(context.Background(), dql.QueryRequest{
+			Pos: expr.NamePos, Query: query, QueryType: qtype, Limit: limit, Offset: offset, SLimit: slimit,
+			TimeRange: timeRange, AlignTime: alignTime, DisableSampling: disableSampling, WorkspaceUUIDs: uuids,
+		})
+		if queryErr != nil {
+			return runtimev2.NewRunError(ctx, queryErr.Error(), expr.NamePos)
+		}
+		if view == nil {
+			return runtimev2.NewRunError(ctx, "empty DQL view", expr.NamePos)
+		}
+		r = map[string]any{"series": view, "status_code": view.StatusCode}
+	} else {
+		var qErr error
+		r, qErr = dqlCli.Query(expr.NamePos, query, qtype, limit,
+			offset, slimit, timeRange, alignTime, disableSampling, uuids...)
+		if qErr != nil {
+			return runtimev2.NewRunError(ctx, qErr.Error(), expr.NamePos)
+		}
+	}
+	// A host-provided view can also be attached directly in the series slot.
+	// Only scalar handles travel through the legacy map bridge. The actual
+	// view lives in the current VM's object store, never in a global table.
+	if view, ok := r["series"].(*dql.QueryView); ok && view != nil {
+		if !only {
+			rows := make([]any, len(view.Series))
+			for i, sv := range view.Series {
+				group := make([]any, sv.NumRows)
+				for j, row := range sv.MaterializeLegacyRows() {
+					group[j] = row
+				}
+				rows[i] = group
+			}
+			r = maps.Clone(r)
+			r["series"] = rows
+		} else if host, ok := ctx.Host().(*vm.VM); ok {
+			r = map[string]any{viewHandle: int64(host.Objects.AllocExternal(view)), "status_code": r["status_code"]}
+		}
+	}
 
-	if qErr != nil {
-		return runtimev2.NewRunError(ctx, qErr.Error(), expr.NamePos)
+	if out, ok := expr.PrivateData.(dqlOutput); ok {
+		out.write(ctx.Host().(*vm.VM), r)
+		return nil
 	}
 	ctx.Regs.ReturnAppend(
 		runtimev2.V{V: r, T: ast.Map})

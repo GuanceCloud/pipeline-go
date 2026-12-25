@@ -8,9 +8,10 @@ import (
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/logging"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/opt"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/request"
+	sc "github.com/GuanceCloud/pipeline-go/pkg/arbiter/script"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
-	"github.com/GuanceCloud/platypus/pkg/engine"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
+	"github.com/GuanceCloud/platypus/pkg/parser"
 )
 
 type Config struct {
@@ -18,7 +19,7 @@ type Config struct {
 	Private      map[runtimev2.TaskP]any
 	Signal       runtimev2.Signal
 	ProgramCache *ProgramCache
-	cacheSet     bool
+	engine       sc.Options
 }
 
 type Opt func(*Config)
@@ -26,11 +27,15 @@ type Opt func(*Config)
 func WithProgramCache(cache *ProgramCache) Opt {
 	return func(c *Config) {
 		c.ProgramCache = cache
-		c.cacheSet = true
 	}
 }
 
+// WithFuncs replaces the builtin allowlist. Explicit nil or empty maps
+// disable all registered functions.
 func WithFuncs(fn map[string]*runtimev2.Fn) Opt {
+	if fn == nil {
+		fn = map[string]*runtimev2.Fn{}
+	}
 	return func(c *Config) {
 		c.Fn = fn
 	}
@@ -87,32 +92,36 @@ func WithLogWriter(writer logging.Writer) Opt {
 	}
 }
 
-// CompiledScript is an immutable, pre-parsed and pre-checked Arbiter program
-// safe for repeated and concurrent execution.
-type CompiledScript struct {
-	script *runtimev2.Script
+// WithEngineLegacy selects the runtimev2 interpreter at compile time.
+func WithEngineLegacy() Opt { return func(c *Config) { c.engine.Legacy = true } }
+
+// WithEngineVM selects the default register VM at compile time.
+func WithEngineVM() Opt { return func(c *Config) { c.engine.Legacy = false } }
+
+// WithLanguageABI opts into a parser ABI, e.g. parser.LanguageABIWave1.
+func WithLanguageABI(abi parser.LanguageABI) Opt {
+	return func(c *Config) { c.engine.LanguageABI = abi }
 }
 
-// Compile parses and checks an Arbiter script once for repeated execution.
-func Compile(name, script string, opt ...Opt) (*CompiledScript, error) {
-	cfg := &Config{
-		Private: map[runtimev2.TaskP]any{},
-	}
-	for _, o := range opt {
+func WithWave1() Opt { return WithLanguageABI(parser.LanguageABIWave1) }
+
+func configure(cache *ProgramCache, opts []Opt) *Config {
+	cfg := &Config{Private: map[runtimev2.TaskP]any{}, ProgramCache: cache, Fn: funcs.Funcs}
+	for _, o := range opts {
 		if o != nil {
 			o(cfg)
 		}
 	}
+	return cfg
+}
 
-	var (
-		s   *runtimev2.Script
-		err error
-	)
-	if cfg.cacheSet {
-		s, err = cfg.ProgramCache.GetOrCompile(name, script, cfg.Fn)
-	} else {
-		s, err = engine.ParseV2(name, script, cfg.Fn)
-	}
+// CompiledScript is safe for repeated and concurrent execution.
+type CompiledScript struct{ script *sc.Script }
+
+// Compile parses and checks an Arbiter script once for repeated execution.
+func Compile(name, script string, opt ...Opt) (*CompiledScript, error) {
+	cfg := configure(nil, opt)
+	s, err := cfg.ProgramCache.getOrCompile(name, script, cfg.Fn, cfg.engine)
 	if err != nil {
 		return nil, err
 	}
@@ -124,48 +133,15 @@ func (cs *CompiledScript) Run(opt ...Opt) error {
 	if cs == nil || cs.script == nil {
 		return nil
 	}
-	cfg := &Config{
-		Private: map[runtimev2.TaskP]any{},
-	}
-	for _, o := range opt {
-		if o != nil {
-			o(cfg)
-		}
-	}
-	if err := cs.script.Run(
-		cfg.Signal,
-		runtimev2.WithPrivate(cfg.Private),
-	); err != nil {
-		return err
-	}
-	return nil
+	cfg := configure(nil, opt)
+	return cs.script.Run(cfg.Signal, cfg.Private)
 }
 
 func Run(name, script string, opt ...Opt) error {
-	cfg := &Config{
-		Private: map[runtimev2.TaskP]any{},
-	}
-	for _, o := range opt {
-		if o != nil {
-			o(cfg)
-		}
-	}
-
-	cache := DefaultProgramCache
-	if cfg.cacheSet {
-		cache = cfg.ProgramCache
-	}
-
-	s, err := cache.GetOrCompile(name, script, cfg.Fn)
+	cfg := configure(DefaultProgramCache, opt)
+	s, err := cfg.ProgramCache.getOrCompile(name, script, cfg.Fn, cfg.engine)
 	if err != nil {
 		return err
 	}
-
-	if err := s.Run(
-		cfg.Signal,
-		runtimev2.WithPrivate(cfg.Private),
-	); err != nil {
-		return err
-	}
-	return nil
+	return s.Run(cfg.Signal, cfg.Private)
 }

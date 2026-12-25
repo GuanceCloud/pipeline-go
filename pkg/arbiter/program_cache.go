@@ -12,13 +12,14 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/GuanceCloud/platypus/pkg/engine"
+	sc "github.com/GuanceCloud/pipeline-go/pkg/arbiter/script"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 )
 
 const defaultProgramCacheCap = 1024
 
 type programCacheKey struct {
+	options       sc.Options
 	name          string
 	scriptHash    [32]byte
 	scriptLen     int
@@ -28,7 +29,7 @@ type programCacheKey struct {
 
 type programCacheEntry struct {
 	key    programCacheKey
-	script *runtimev2.Script
+	script *sc.Script
 }
 
 // ProgramCache is a bounded, thread-safe LRU cache for compiled Arbiter scripts.
@@ -68,6 +69,7 @@ func fingerprintFuncs(fns map[string]*runtimev2.Fn) uint64 {
 			h *= 1099511628211
 		}
 		if fn != nil {
+			h ^= uint64(reflect.ValueOf(fn).Pointer()) * 0x94d049bb133111eb
 			if fn.Call != nil {
 				h ^= uint64(reflect.ValueOf(fn.Call).Pointer()) * 0x9e3779b97f4a7c15
 			}
@@ -100,11 +102,20 @@ func makeProgramCacheKey(name, script string, fns map[string]*runtimev2.Fn) prog
 
 // GetOrCompile returns a cached compiled script or compiles and inserts it.
 func (c *ProgramCache) GetOrCompile(name, script string, fns map[string]*runtimev2.Fn) (*runtimev2.Script, error) {
+	s, err := c.getOrCompile(name, script, fns, sc.Options{Legacy: true})
+	if err != nil {
+		return nil, err
+	}
+	return s.Legacy, nil
+}
+
+func (c *ProgramCache) getOrCompile(name, script string, fns map[string]*runtimev2.Fn, options sc.Options) (*sc.Script, error) {
 	if c == nil || c.capacity <= 0 {
-		return engine.ParseV2(name, script, fns)
+		return sc.Compile(name, script, fns, options)
 	}
 
 	key := makeProgramCacheKey(name, script, fns)
+	key.options = options
 
 	c.mu.Lock()
 	if elem, ok := c.items[key]; ok {
@@ -116,17 +127,7 @@ func (c *ProgramCache) GetOrCompile(name, script string, fns map[string]*runtime
 	c.mu.Unlock()
 
 	// Compile outside the lock so concurrent compilations do not block readers.
-	// Clone the fn map header if non-empty so caller mutations after compile cannot
-	// race with concurrent execution of the cached script.
-	fnCopy := fns
-	if len(fns) > 0 {
-		fnCopy = make(map[string]*runtimev2.Fn, len(fns))
-		for k, v := range fns {
-			fnCopy[k] = v
-		}
-	}
-
-	sc, err := engine.ParseV2(name, script, fnCopy)
+	sc, err := sc.Compile(name, script, fns, options)
 	if err != nil {
 		return nil, err
 	}

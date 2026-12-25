@@ -2,6 +2,7 @@ package dql
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -42,54 +43,10 @@ func NewDQLOpenAPI(endpoint, path, key string, timeRange []int64) *DQLCliOpenAPI
 }
 
 func (cli *DQLCliOpenAPI) Query(pos token.LnColPos, q, qTyp string, limit, offset, slimit int64, timeRange []any, alignTime, disableSampling bool, uuids ...string) (map[string]any, error) {
-	url := cli.URL
-	if url == "" {
-		return nil, fmt.Errorf("dql query url is empty")
-	}
-
-	query := map[string]any{
-		"q":                    q,
-		"disable_sampling":     disableSampling,
-		"limit":                limit,
-		"offset":               offset,
-		"alignTime":            alignTime,
-		"disableMultipleField": false,
-	}
-
-	if slimit > 0 {
-		query["slimit"] = slimit
-	}
-
-	if len(timeRange) == 2 {
-		query["timeRange"] = timeRange
-	} else if len(cli.Timerange) == 2 {
-		query["timeRange"] = cli.Timerange
-	}
-
-	if len(uuids) > 0 {
-		query["workspace_uuids"] = uuids
-	}
-
-	b, err := json.Marshal(map[string]any{
-		"queries": []map[string]any{
-			{
-				"qtype": qTyp,
-				"query": query,
-			},
-		},
+	resp, err := cli.request(context.Background(), QueryRequest{
+		Pos: pos, Query: q, QueryType: qTyp, Limit: limit, Offset: offset, SLimit: slimit,
+		TimeRange: timeRange, AlignTime: alignTime, DisableSampling: disableSampling, WorkspaceUUIDs: uuids,
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(b))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("DF-API-KEY", cli.APIKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -234,4 +191,67 @@ func getSeries(series []any) []any {
 	}
 
 	return seriesPts
+}
+
+func (cli *DQLCliOpenAPI) request(ctx context.Context, queryReq QueryRequest) (*http.Response, error) {
+	url := cli.URL
+	if url == "" {
+		return nil, fmt.Errorf("dql query url is empty")
+	}
+
+	query := map[string]any{
+		"q":                    queryReq.Query,
+		"disable_sampling":     queryReq.DisableSampling,
+		"limit":                queryReq.Limit,
+		"offset":               queryReq.Offset,
+		"alignTime":            queryReq.AlignTime,
+		"disableMultipleField": false,
+	}
+
+	if queryReq.SLimit > 0 {
+		query["slimit"] = queryReq.SLimit
+	}
+
+	if len(queryReq.TimeRange) == 2 {
+		query["timeRange"] = queryReq.TimeRange
+	} else if len(cli.Timerange) == 2 {
+		query["timeRange"] = cli.Timerange
+	}
+
+	if len(queryReq.WorkspaceUUIDs) > 0 {
+		query["workspace_uuids"] = queryReq.WorkspaceUUIDs
+	}
+
+	b, err := json.Marshal(map[string]any{
+		"queries": []map[string]any{
+			{
+				"qtype": queryReq.QueryType,
+				"query": query,
+			},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("DF-API-KEY", cli.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	return client.Do(req)
+}
+
+func (cli *DQLCliOpenAPI) QueryView(ctx context.Context, req QueryRequest) (*QueryView, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	resp, err := cli.request(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return decodeView(resp, false, nil)
 }

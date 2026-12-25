@@ -97,52 +97,10 @@ func FnGrok(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		}
 	}
 
-	var grokRe *grok.GrokRegexp
-
-	if len(extra) == 0 {
-		// Fast path: key directly on raw pattern string (preserving :int/:float
-		// type annotations that p.Denormalized() strips) and skip extra-map
-		// denormalization & pattern denormalization on cache hits.
-		if v, ok := grokCache.Get(pattern); ok && v != nil {
-			grokRe = v
-		} else {
-			norP := PatternStorages{defaultPatterns}
-			p, err := grok.DenormalizePattern(pattern, norP)
-			if err != nil {
-				return runtimev2.NewRunError(ctx, err.Error(), funcExpr.NamePos)
-			}
-			r, err := grok.CompilePattern2(p, norP)
-			if err != nil {
-				return runtimev2.NewRunError(ctx, err.Error(), funcExpr.NamePos)
-			}
-			grokRe = r
-			grokCache.Set(pattern, r)
-		}
-	} else {
-		cacheKey := buildGrokExtraCacheKey(pattern, extra)
-		if v, ok := grokExtraCache.Get(cacheKey); ok && v != nil {
-			grokRe = v
-		} else {
-			var norP PatternStorages
-			if nor, _ := grok.DenormalizePatternsFromMap(extra, defaultPatterns); len(nor) > 0 {
-				norP[0] = nor
-				norP[1] = defaultPatterns
-			} else {
-				norP[0] = defaultPatterns
-			}
-			p, err := grok.DenormalizePattern(pattern, norP)
-			if err != nil {
-				return runtimev2.NewRunError(ctx, err.Error(), funcExpr.NamePos)
-			}
-			r, err := grok.CompilePattern2(p, norP)
-			if err != nil {
-				return runtimev2.NewRunError(ctx, err.Error(), funcExpr.NamePos)
-			}
-			grokRe = r
-			grokExtraCache.Set(cacheKey, r)
-		}
+	grokRe, runErr := lookupGrok(pattern, extra)
+	if runErr != nil {
+		return runtimev2.NewRunError(ctx, runErr.Error(), funcExpr.NamePos)
 	}
-
 	if grokRe == nil {
 		ctx.Regs.ReturnAppend(
 			runtimev2.V{V: map[string]any(nil), T: ast.Map},
@@ -187,6 +145,56 @@ func FnGrok(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		runtimev2.V{V: true, T: ast.Bool},
 	)
 	return nil
+}
+
+func lookupGrok(pattern string, extra map[string]string) (*grok.GrokRegexp, error) {
+	var grokRe *grok.GrokRegexp
+
+	if len(extra) == 0 {
+		// Fast path: key directly on raw pattern string (preserving :int/:float
+		// type annotations that p.Denormalized() strips) and skip extra-map
+		// denormalization & pattern denormalization on cache hits.
+		if v, ok := grokCache.Get(pattern); ok && v != nil {
+			grokRe = v
+		} else {
+			norP := PatternStorages{defaultPatterns}
+			p, err := grok.DenormalizePattern(pattern, norP)
+			if err != nil {
+				return nil, err
+			}
+			r, err := grok.CompilePattern2(p, norP)
+			if err != nil {
+				return nil, err
+			}
+			grokRe = r
+			grokCache.Set(pattern, r)
+		}
+	} else {
+		cacheKey := buildGrokExtraCacheKey(pattern, extra)
+		if v, ok := grokExtraCache.Get(cacheKey); ok && v != nil {
+			grokRe = v
+		} else {
+			var norP PatternStorages
+			if nor, _ := grok.DenormalizePatternsFromMap(extra, defaultPatterns); len(nor) > 0 {
+				norP[0] = nor
+				norP[1] = defaultPatterns
+			} else {
+				norP[0] = defaultPatterns
+			}
+			p, err := grok.DenormalizePattern(pattern, norP)
+			if err != nil {
+				return nil, err
+			}
+			r, err := grok.CompilePattern2(p, norP)
+			if err != nil {
+				return nil, err
+			}
+			grokRe = r
+			grokExtraCache.Set(cacheKey, r)
+		}
+	}
+
+	return grokRe, nil
 }
 
 func buildGrokExtraCacheKey(pattern string, extra map[string]string) string {
