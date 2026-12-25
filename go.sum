@@ -10,8 +10,8 @@ github.com/GuanceCloud/grok v1.1.5-0.20260617045039-38219b0a7154 h1:GeSCRevWP3wG
 github.com/GuanceCloud/grok v1.1.5-0.20260617045039-38219b0a7154/go.mod h1:AeiXV1KQ6E62Xy5aC63TF+QhMcye8HvxCl/G/WFP6EM=
 github.com/GuanceCloud/influxdb1-client v0.1.8 h1:7XNICWcW+NxAHFkzQ8mkOCKA/8U2WNH5m+Hm9g0vz4k=
 github.com/GuanceCloud/influxdb1-client v0.1.8/go.mod h1:4HC4b/O653/ezBiHMPBnHYnHCCfsNT2LvCr7wNLngw4=
-github.com/GuanceCloud/platypus v0.3.5-0.20261225024938-c134fb4d6cd2 h1:qK8f7gqGtYShLHYf4JEgM1KWiwiZPfZFRaH8xk/o0iQ=
-github.com/GuanceCloud/platypus v0.3.5-0.20261225024938-c134fb4d6cd2/go.mod h1:H9Sol/SI+A9ppJUohdn9m/UA0aiNvh+G0/GnY6IVDnI=
+github.com/GuanceCloud/platypus v0.3.5-0.20261225025350-cc928730f321 h1:55yLMXxdOfS+rVFcGixg2v9znbrWbrqsvlJyEKVR/Zk=
+github.com/GuanceCloud/platypus v0.3.5-0.20261225025350-cc928730f321/go.mod h1:H9Sol/SI+A9ppJUohdn9m/UA0aiNvh+G0/GnY6IVDnI=
 github.com/Microsoft/go-winio v0.5.0/go.mod h1:JPGBdM1cNvN/6ISo+n8V5iA4v8pBzdOpzfwIujj1a84=
 github.com/Microsoft/go-winio v0.5.1/go.mod h1:JPGBdM1cNvN/6ISo+n8V5iA4v8pBzdOpzfwIujj1a84=
 github.com/Microsoft/go-winio v0.6.1 h1:9/kr64B9VUZrLm5YYwbGtUJnMgqWVOdUAXu6Migciow=
