@@ -20,6 +20,7 @@ const (
 	ColInt64
 	ColString
 	ColBool
+	ColMixed // heterogeneous or nested JSON values
 )
 
 // QueryRequest encapsulates parameters for DQLViewProvider.QueryView.
@@ -62,6 +63,7 @@ type Column struct {
 	Ints   []int64
 	Strs   []string
 	Bools  []bool
+	Mixed  []any
 	Valid  []uint64 // bit i == 1 means row i is non-nil
 }
 
@@ -79,11 +81,13 @@ func (c *Column) IsValid(row int) bool {
 
 // SeriesView holds columnar data for a single DQL result series.
 type SeriesView struct {
-	Name    string
-	Tags    map[string]string
-	Columns []Column
-	NumRows int
-	colIdx  map[string]int
+	Name      string
+	Tags      map[string]string
+	Columns   []Column
+	NumRows   int
+	colIdx    map[string]int
+	otherTags map[string]any
+	hasName   bool
 }
 
 // NewSeriesView constructs a columnar SeriesView from pre-built columns.
@@ -181,36 +185,26 @@ func (sv *SeriesView) MinMaxFloat64(colIdx int) (minVal, maxVal float64, ok bool
 // with "name" + per-row tag map copy, "columns": map[string]any).
 func (sv *SeriesView) MaterializeLegacyRows() []map[string]any {
 	rows := make([]map[string]any, sv.NumRows)
-	tagCap := len(sv.Tags)
-	if sv.Name != "" {
+	tagCap := len(sv.Tags) + len(sv.otherTags)
+	if sv.Name != "" || sv.hasName {
 		tagCap++
 	}
 	for r := 0; r < sv.NumRows; r++ {
 		colsMap := make(map[string]any, len(sv.Columns))
 		for c := range sv.Columns {
 			col := &sv.Columns[c]
-			if !col.IsValid(r) {
-				colsMap[col.Name] = nil
-				continue
-			}
-			switch col.Kind {
-			case ColFloat64:
-				colsMap[col.Name] = col.Floats[r]
-			case ColInt64:
-				colsMap[col.Name] = col.Ints[r]
-			case ColString:
-				colsMap[col.Name] = col.Strs[r]
-			case ColBool:
-				colsMap[col.Name] = col.Bools[r]
-			}
+			colsMap[col.Name] = col.Value(r)
 		}
 		var tagsMap map[string]any
-		if tagCap > 0 {
+		if tagCap > 0 || sv.Tags != nil {
 			tagsMap = make(map[string]any, tagCap)
+			for k, v := range sv.otherTags {
+				tagsMap[k] = v
+			}
 			for k, v := range sv.Tags {
 				tagsMap[k] = v
 			}
-			if sv.Name != "" {
+			if sv.Name != "" || sv.hasName {
 				tagsMap["name"] = sv.Name
 			}
 		}
@@ -250,4 +244,38 @@ func NewStringColumn(name string, n int) Column {
 		Strs:  make([]string, n),
 		Valid: newValidityBitmap(n),
 	}
+}
+
+// Value boxes only the requested cell for a legacy consumer.
+func (c *Column) Value(row int) any {
+	if !c.IsValid(row) {
+		return nil
+	}
+	switch c.Kind {
+	case ColFloat64:
+		return c.Floats[row]
+	case ColInt64:
+		return c.Ints[row]
+	case ColBool:
+		return c.Bools[row]
+	case ColString:
+		return c.Strs[row]
+	case ColMixed:
+		return c.Mixed[row]
+	}
+	return nil
+}
+
+// Field selects a column before falling back to a series-wide tag.
+func (sv *SeriesView) Field(name string) (*Column, any) {
+	if idx, ok := sv.ColumnIndex(name); ok {
+		return &sv.Columns[idx], nil
+	}
+	if name == "name" && (sv.hasName || sv.Name != "") {
+		return nil, sv.Name
+	}
+	if tag, ok := sv.Tags[name]; ok {
+		return nil, tag
+	}
+	return nil, sv.otherTags[name]
 }

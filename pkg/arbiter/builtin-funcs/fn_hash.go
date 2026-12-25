@@ -54,6 +54,11 @@ func FnHash(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
+	ctx.Regs.ReturnAppend(runtimev2.V{V: hashText(text, method), T: ast.String})
+	return nil
+}
+
+func hashText(text, method string) string {
 	var sum string
 	switch method {
 	case "md5":
@@ -68,16 +73,6 @@ func FnHash(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	case "sha512":
 		b := sha512.Sum512([]byte(text))
 		sum = hex.EncodeToString(b[:])
-	default:
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: "", T: ast.String},
-		)
-		return nil
 	}
-
-	ctx.Regs.ReturnAppend(
-		runtimev2.V{V: sum, T: ast.String},
-	)
-	return nil
-
+	return sum
 }

@@ -2,6 +2,7 @@ package dql
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -55,61 +56,14 @@ func (cli *DQLCliKodo) TimeRange() []int64 {
 }
 
 func (cli *DQLCliKodo) Query(pos token.LnColPos, q, qTyp string, limit, offset, slimit int64, timeRange []any, alignTime, disableSampling bool, uuids ...string) (map[string]any, error) {
-	url := cli.URL
-	if url == "" {
-		return nil, fmt.Errorf("dql query url is empty")
-	}
-	var curMetric ProgressMetric
-
-	query := map[string]any{
-		"query":                         q,
-		"qtype":                         qTyp,
-		"limit":                         limit,
-		"offset":                        offset,
-		"align_time":                    alignTime,
-		"disable_sampling":              disableSampling,
-		"disable_multiple_field":        false,
-		"disable_streaming_aggregation": false,
-		"disable_slimit":                true,
-		"mask_visible":                  true,
-	}
-
-	if slimit > 0 {
-		query["slimit"] = slimit
-	}
-
-	if len(timeRange) == 2 {
-		query["time_range"] = timeRange
-	} else if len(cli.Timerange) == 2 {
-		query["time_range"] = cli.Timerange
-	}
-
-	if len(uuids) > 0 {
-		query["workspace_uuids"] = uuids
-	}
-
-	b, err := json.Marshal(map[string]any{
-		"workspace_uuid": cli.WSUUID,
-		// "query_source":   "arbiter",
-		"queries": []map[string]any{
-			query,
-		},
+	resp, err := cli.request(context.Background(), QueryRequest{
+		Pos: pos, Query: q, QueryType: qTyp, Limit: limit, Offset: offset, SLimit: slimit,
+		TimeRange: timeRange, AlignTime: alignTime, DisableSampling: disableSampling, WorkspaceUUIDs: uuids,
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(b))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Referer", "arbiter")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
+	var curMetric ProgressMetric
 	defer resp.Body.Close()
 
 	result := map[string]any{}
@@ -195,4 +149,70 @@ type Series struct {
 type QueryProgress struct {
 	ScannedCompressedBytes int64 `json:"scanned_compressed_bytes"`
 	ScannedRows            int64 `json:"scanned_rows"`
+}
+
+func (cli *DQLCliKodo) request(ctx context.Context, queryReq QueryRequest) (*http.Response, error) {
+	url := cli.URL
+	if url == "" {
+		return nil, fmt.Errorf("dql query url is empty")
+	}
+
+	query := map[string]any{
+		"query":                         queryReq.Query,
+		"qtype":                         queryReq.QueryType,
+		"limit":                         queryReq.Limit,
+		"offset":                        queryReq.Offset,
+		"align_time":                    queryReq.AlignTime,
+		"disable_sampling":              queryReq.DisableSampling,
+		"disable_multiple_field":        false,
+		"disable_streaming_aggregation": false,
+		"disable_slimit":                true,
+		"mask_visible":                  true,
+	}
+
+	if queryReq.SLimit > 0 {
+		query["slimit"] = queryReq.SLimit
+	}
+
+	if len(queryReq.TimeRange) == 2 {
+		query["time_range"] = queryReq.TimeRange
+	} else if len(cli.Timerange) == 2 {
+		query["time_range"] = cli.Timerange
+	}
+
+	if len(queryReq.WorkspaceUUIDs) > 0 {
+		query["workspace_uuids"] = queryReq.WorkspaceUUIDs
+	}
+
+	b, err := json.Marshal(map[string]any{
+		"workspace_uuid": cli.WSUUID,
+		// "query_source":   "arbiter",
+		"queries": []map[string]any{
+			query,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Referer", "arbiter")
+
+	return client.Do(req)
+}
+
+func (cli *DQLCliKodo) QueryView(ctx context.Context, req QueryRequest) (*QueryView, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	resp, err := cli.request(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return decodeView(resp, true, cli.MetricTotal)
 }
