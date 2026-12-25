@@ -24,9 +24,11 @@ import (
 	"github.com/GuanceCloud/pipeline-go/lang"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/GuanceCloud/pipeline-go/ptinput/funcs"
+	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
 	"github.com/GuanceCloud/pipeline-go/ptinput/plcache"
 	"github.com/GuanceCloud/pipeline-go/ptinput/plmap"
 	"github.com/GuanceCloud/pipeline-go/ptinput/ptwindow"
+	"github.com/GuanceCloud/pipeline-go/ptinput/refertable"
 	"github.com/GuanceCloud/pipeline-go/stats"
 )
 
@@ -38,6 +40,13 @@ type Opt struct {
 	Bucket   *plmap.AggBuckets
 	PtWindow *ptwindow.WindowPool
 	Cache    *plcache.Cache
+}
+
+// BatchEnv carries optional enrichment dependencies (GeoIP and reference
+// tables) shared across a PlScript.RunBatchWithEnv execution.
+type BatchEnv struct {
+	IPDB     ipdb.IPdb
+	RefTable refertable.PlReferTables
 }
 
 // BatchRunResult summarizes a PlScript.RunBatch execution.
@@ -520,6 +529,17 @@ func (script *PlScript) RunBatch(
 	signal plruntime.Signal,
 	opt *lang.LogOption,
 ) BatchRunResult {
+	return script.RunBatchWithEnv(pts, signal, opt, BatchEnv{})
+}
+
+// RunBatchWithEnv executes the script across a batch of points with optional
+// enrichment dependencies (IPDB and reference tables) attached to every point.
+func (script *PlScript) RunBatchWithEnv(
+	pts []*point.Point,
+	signal plruntime.Signal,
+	opt *lang.LogOption,
+	env BatchEnv,
+) BatchRunResult {
 	res := BatchRunResult{
 		Kept: make([]*point.Point, 0, len(pts)),
 	}
@@ -543,7 +563,7 @@ func (script *PlScript) RunBatch(
 		ignoreStatus = opt.IgnoreStatus
 	}
 
-	if script.backend == lang.BackendLegacy || script.vmProg == nil {
+	if (script.backend == lang.BackendLegacy && script.proc != nil) || script.vmProg == nil {
 		for _, pt := range pts {
 			if pt == nil {
 				continue
@@ -553,9 +573,22 @@ func (script *PlScript) RunBatch(
 			plpt.SetAggBuckets(script.opt.Bucket)
 			plpt.SetCache(script.opt.Cache)
 			plpt.SetPtWinPool(script.opt.PtWindow)
+			if env.IPDB != nil {
+				plpt.SetIPDB(env.IPDB)
+			}
+			if env.RefTable != nil {
+				plpt.SetPlReferTables(env.RefTable)
+			}
 			if err := script.proc.Run(plpt, signal); err != nil {
 				res.Errors++
 				res.Kept = append(res.Kept, pt)
+				for _, sub := range plpt.GetSubPoint() {
+					sub.KeyTime2Time()
+					res.SubPlPts = append(res.SubPlPts, sub)
+					if sp := sub.Point(); sp != nil {
+						res.SubPoints = append(res.SubPoints, sp)
+					}
+				}
 				continue
 			}
 			if isLogging && plpt.GetStatusMapping() {
@@ -599,6 +632,12 @@ func (script *PlScript) RunBatch(
 		}
 		res.Processed++
 		pv.BindBatch(pt, script.opt.Cat, script.schema, script.opt.Bucket, script.opt.Cache, script.opt.PtWindow)
+		if env.IPDB != nil {
+			pv.SetIPDB(env.IPDB)
+		}
+		if env.RefTable != nil {
+			pv.SetPlReferTables(env.RefTable)
+		}
 		if err := v.Execute(script.vmProg, execOpts); err != nil {
 			pv.Commit() // CommitPrefixError invariant
 			res.Errors++

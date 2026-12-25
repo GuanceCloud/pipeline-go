@@ -138,6 +138,32 @@ func (store *ScriptStore) IndexGet(name string) (*platypus.PlScript, bool) {
 	return nil, false
 }
 
+// IndexGetOrDefault resolves name (and optionally the default script) from a
+// single atomic snapshot load so exact and fallback lookups stay consistent
+// across concurrent hot reloads.
+func (store *ScriptStore) IndexGetOrDefault(name string, allowDefault bool) (*platypus.PlScript, bool) {
+	if snap := store.indexSnap.Load(); snap != nil {
+		if v, ok := snap.scripts[name]; ok {
+			return v, true
+		}
+		if allowDefault {
+			v, ok := snap.scripts[snap.defaultScript]
+			return v, ok
+		}
+		return nil, false
+	}
+	store.indexLock.RLock()
+	defer store.indexLock.RUnlock()
+	if v, ok := store.index[name]; ok {
+		return v, true
+	}
+	if allowDefault {
+		v, ok := store.index[store.defultScript]
+		return v, ok
+	}
+	return nil, false
+}
+
 func (store *ScriptStore) IndexDefault() (*platypus.PlScript, bool) {
 	if snap := store.indexSnap.Load(); snap != nil {
 		v, ok := snap.scripts[snap.defaultScript]

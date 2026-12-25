@@ -72,10 +72,16 @@ func newValidityBitmap(n int) []uint64 {
 }
 
 func (c *Column) SetValid(row int) {
+	if row < 0 || row>>6 >= len(c.Valid) {
+		return
+	}
 	c.Valid[row>>6] |= uint64(1) << uint(row&63)
 }
 
 func (c *Column) IsValid(row int) bool {
+	if row < 0 || row>>6 >= len(c.Valid) {
+		return false
+	}
 	return (c.Valid[row>>6] & (uint64(1) << uint(row&63))) != 0
 }
 
@@ -92,6 +98,9 @@ type SeriesView struct {
 
 // NewSeriesView constructs a columnar SeriesView from pre-built columns.
 func NewSeriesView(name string, tags map[string]string, numRows int, cols []Column) *SeriesView {
+	if numRows < 0 {
+		numRows = 0
+	}
 	idx := make(map[string]int, len(cols))
 	for i := range cols {
 		idx[cols[i].Name] = i
@@ -116,12 +125,19 @@ func (sv *SeriesView) ColumnIndex(name string) (int, bool) {
 
 // SumFloat64 computes the sum of valid rows in a numeric column with 0 heap allocations.
 func (sv *SeriesView) SumFloat64(colIdx int) (sum float64, count int) {
+	if sv == nil || colIdx < 0 || colIdx >= len(sv.Columns) || sv.NumRows <= 0 {
+		return 0, 0
+	}
 	col := &sv.Columns[colIdx]
 	switch col.Kind {
 	case ColFloat64:
 		vals := col.Floats
 		valid := col.Valid
-		for i := 0; i < sv.NumRows; i++ {
+		limit := min(sv.NumRows, len(vals))
+		if maxValid := len(valid) << 6; limit > maxValid {
+			limit = maxValid
+		}
+		for i := 0; i < limit; i++ {
 			if (valid[i>>6] & (uint64(1) << uint(i&63))) != 0 {
 				sum += vals[i]
 				count++
@@ -130,7 +146,11 @@ func (sv *SeriesView) SumFloat64(colIdx int) (sum float64, count int) {
 	case ColInt64:
 		vals := col.Ints
 		valid := col.Valid
-		for i := 0; i < sv.NumRows; i++ {
+		limit := min(sv.NumRows, len(vals))
+		if maxValid := len(valid) << 6; limit > maxValid {
+			limit = maxValid
+		}
+		for i := 0; i < limit; i++ {
 			if (valid[i>>6] & (uint64(1) << uint(i&63))) != 0 {
 				sum += float64(vals[i])
 				count++
@@ -142,14 +162,21 @@ func (sv *SeriesView) SumFloat64(colIdx int) (sum float64, count int) {
 
 // MinMaxFloat64 computes min/max over valid rows with 0 heap allocations.
 func (sv *SeriesView) MinMaxFloat64(colIdx int) (minVal, maxVal float64, ok bool) {
-	col := &sv.Columns[colIdx]
 	minVal = math.Inf(1)
 	maxVal = math.Inf(-1)
+	if sv == nil || colIdx < 0 || colIdx >= len(sv.Columns) || sv.NumRows <= 0 {
+		return minVal, maxVal, false
+	}
+	col := &sv.Columns[colIdx]
 	switch col.Kind {
 	case ColFloat64:
 		vals := col.Floats
 		valid := col.Valid
-		for i := 0; i < sv.NumRows; i++ {
+		limit := min(sv.NumRows, len(vals))
+		if maxValid := len(valid) << 6; limit > maxValid {
+			limit = maxValid
+		}
+		for i := 0; i < limit; i++ {
 			if (valid[i>>6] & (uint64(1) << uint(i&63))) != 0 {
 				v := vals[i]
 				if v < minVal {
@@ -164,7 +191,11 @@ func (sv *SeriesView) MinMaxFloat64(colIdx int) (minVal, maxVal float64, ok bool
 	case ColInt64:
 		vals := col.Ints
 		valid := col.Valid
-		for i := 0; i < sv.NumRows; i++ {
+		limit := min(sv.NumRows, len(vals))
+		if maxValid := len(valid) << 6; limit > maxValid {
+			limit = maxValid
+		}
+		for i := 0; i < limit; i++ {
 			if (valid[i>>6] & (uint64(1) << uint(i&63))) != 0 {
 				v := float64(vals[i])
 				if v < minVal {
@@ -253,14 +284,29 @@ func (c *Column) Value(row int) any {
 	}
 	switch c.Kind {
 	case ColFloat64:
+		if row >= len(c.Floats) {
+			return nil
+		}
 		return c.Floats[row]
 	case ColInt64:
+		if row >= len(c.Ints) {
+			return nil
+		}
 		return c.Ints[row]
 	case ColBool:
+		if row >= len(c.Bools) {
+			return nil
+		}
 		return c.Bools[row]
 	case ColString:
+		if row >= len(c.Strs) {
+			return nil
+		}
 		return c.Strs[row]
 	case ColMixed:
+		if row >= len(c.Mixed) {
+			return nil
+		}
 		return c.Mixed[row]
 	}
 	return nil

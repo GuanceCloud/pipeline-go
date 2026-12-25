@@ -8,15 +8,39 @@ package plmap
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/logger"
-	"github.com/GuanceCloud/cliutils/pkg/hash"
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/ptinput/utils"
 	"github.com/spf13/cast"
 )
+
+// hashStringTuple computes an allocation-free length-delimited FNV-1a 64-bit
+// hash so tuples like ["ab", "c"] and ["a", "bc"] never share a hash encoding.
+func hashStringTuple(elems []string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, s := range elems {
+		n := uint64(len(s))
+		for shift := 0; shift < 64; shift += 8 {
+			h ^= (n >> shift) & 0xff
+			h *= prime64
+		}
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= prime64
+		}
+		h ^= 0xff
+		h *= prime64
+	}
+	return h
+}
 
 var l = logger.DefaultSLogger("pl-map")
 
@@ -123,27 +147,33 @@ type aggFields struct {
 }
 
 type ptsGroup struct {
-	timeline map[uint64]*aggFields
+	timeline map[uint64][]*aggFields
 
 	countLimit int
 }
 
 func (g *ptsGroup) addMetric(tagsValue []string, name, action string, value any) bool {
 	if g.timeline == nil {
-		g.timeline = map[uint64]*aggFields{}
+		g.timeline = map[uint64][]*aggFields{}
 	}
 
-	tagsHash := hash.Fnv1aHash(tagsValue)
+	tagsHash := hashStringTuple(tagsValue)
 
-	agg, ok := g.timeline[tagsHash]
-	if !ok {
+	var agg *aggFields
+	for _, cand := range g.timeline[tagsHash] {
+		if slices.Equal(cand.tags, tagsValue) {
+			agg = cand
+			break
+		}
+	}
+	if agg == nil {
 		clonedTags := make([]string, len(tagsValue))
 		copy(clonedTags, tagsValue)
 		agg = &aggFields{
 			tags:   clonedTags,
 			fields: map[string]aggMetric{},
 		}
-		g.timeline[tagsHash] = agg
+		g.timeline[tagsHash] = append(g.timeline[tagsHash], agg)
 	}
 
 	m, ok := agg.fields[name]
@@ -159,6 +189,11 @@ func (g *ptsGroup) addMetric(tagsValue []string, name, action string, value any)
 	return true
 }
 
+type tagNameGroup struct {
+	tagsName []string
+	group    *ptsGroup
+}
+
 type bucket struct {
 	bukName string
 
@@ -169,10 +204,8 @@ type bucket struct {
 	countLimit int
 	curCount   int
 
-	// tagsNameHash: tagsName
-	by map[uint64][]string
-	// tagsNameHash: pts
-	group map[uint64]*ptsGroup
+	// tagsNameHash -> collision-safe entries (tagsName + ptsGroup)
+	groups map[uint64][]*tagNameGroup
 
 	extraTags  map[string]string
 	globalTags [][2]string
@@ -276,7 +309,7 @@ func (buk *bucket) AddMetric(fieldName, action string, tagsName,
 	if len(tagsName) != len(tagsValue) {
 		return false
 	}
-	tagNameHash := hash.Fnv1aHash(tagsName)
+	tagNameHash := hashStringTuple(tagsName)
 
 	var (
 		pts      []*point.Point
@@ -287,26 +320,27 @@ func (buk *bucket) AddMetric(fieldName, action string, tagsName,
 
 	buk.Lock()
 
-	if buk.by == nil {
-		buk.by = map[uint64][]string{}
+	if buk.groups == nil {
+		buk.groups = map[uint64][]*tagNameGroup{}
 	}
 
-	if buk.group == nil {
-		buk.group = map[uint64]*ptsGroup{}
+	var group *ptsGroup
+	for _, entry := range buk.groups[tagNameHash] {
+		if slices.Equal(entry.tagsName, tagsName) {
+			group = entry.group
+			break
+		}
 	}
-
-	if _, ok := buk.by[tagNameHash]; !ok {
+	if group == nil {
 		t := make([]string, len(tagsName))
 		copy(t, tagsName)
-		buk.by[tagNameHash] = t
-	}
-
-	group, ok := buk.group[tagNameHash]
-	if !ok {
 		group = &ptsGroup{
 			countLimit: buk.countLimit,
 		}
-		buk.group[tagNameHash] = group
+		buk.groups[tagNameHash] = append(buk.groups[tagNameHash], &tagNameGroup{
+			tagsName: t,
+			group:    group,
+		})
 	}
 
 	added := group.addMetric(tagsValue, fieldName, action, aggField)
@@ -340,8 +374,7 @@ func newBucket(cat point.Category, name string, interval time.Duration,
 		interval:   interval,
 		keepValue:  keepValue,
 		countLimit: count,
-		by:         map[uint64][]string{},
-		group:      map[uint64]*ptsGroup{},
+		groups:     map[uint64][]*tagNameGroup{},
 		uploadFn:   uploadFn,
 		category:   cat,
 		globalTags: gTags,
@@ -386,24 +419,23 @@ func conv2Pt(b *bucket, tagsName []string, aggTF *aggFields) (*point.Point, bool
 func endAgg(b *bucket) []*point.Point {
 	pts := []*point.Point{}
 
-	for tagNameHash, group := range b.group {
-		if group == nil {
-			continue
-		}
-		tagsName, ok := b.by[tagNameHash]
-		if !ok {
-			continue
-		}
-		for _, tl := range group.timeline {
-			if pt, ok := conv2Pt(b, tagsName, tl); ok {
-				pts = append(pts, pt)
+	for _, entries := range b.groups {
+		for _, entry := range entries {
+			if entry == nil || entry.group == nil {
+				continue
+			}
+			for _, bucketList := range entry.group.timeline {
+				for _, tl := range bucketList {
+					if pt, ok := conv2Pt(b, entry.tagsName, tl); ok {
+						pts = append(pts, pt)
+					}
+				}
 			}
 		}
 	}
 
 	if !b.keepValue {
-		b.by = map[uint64][]string{}
-		b.group = map[uint64]*ptsGroup{}
+		b.groups = map[uint64][]*tagNameGroup{}
 	}
 
 	return pts

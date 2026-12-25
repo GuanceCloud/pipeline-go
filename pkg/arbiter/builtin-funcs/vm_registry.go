@@ -317,21 +317,28 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 			return 0, err
 		}
 		if re != nil {
-			names := re.MatchNames()
 			if re.WithTypeInfo() {
-				if fields, err := re.RunWithTypeInfo(x.Str, a[3].Bool()); err == nil {
-					ref, result := v.Objects.AllocMap(len(names))
-					for i, key := range names {
-						result[key] = v.Objects.FromAny(ast.DectDataType(fields[i]))
+				bufPtr, buf := acquireArbiterGrokAnyBuf()
+				if fields, err := re.RunWithTypeInfoTo(x.Str, a[3].Bool(), buf); err == nil {
+					ref, result := v.Objects.AllocMap(len(fields))
+					for i, fv := range fields {
+						result[re.MatchName(i)] = v.Objects.FromAny(ast.DectDataType(fv))
 					}
+					releaseArbiterGrokAnyBuf(bufPtr, fields)
 					return pair(dst, vm.MapRefValue(ref), true)
 				}
-			} else if fields, err := re.Run(x.Str, a[3].Bool()); err == nil {
-				ref, result := v.Objects.AllocMap(len(names))
-				for i, key := range names {
-					result[key] = vm.StringValue(fields[i])
+				releaseArbiterGrokAnyBuf(bufPtr, buf)
+			} else {
+				bufPtr, buf := acquireArbiterGrokStrBuf()
+				if fields, err := re.RunTo(x.Str, a[3].Bool(), buf); err == nil {
+					ref, result := v.Objects.AllocMap(len(fields))
+					for i, fv := range fields {
+						result[re.MatchName(i)] = vm.StringValue(fv)
+					}
+					releaseArbiterGrokStrBuf(bufPtr, fields)
+					return pair(dst, vm.MapRefValue(ref), true)
 				}
-				return pair(dst, vm.MapRefValue(ref), true)
+				releaseArbiterGrokStrBuf(bufPtr, buf)
 			}
 		}
 		ref, _ := v.Objects.AllocMap(0)

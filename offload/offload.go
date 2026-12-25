@@ -196,6 +196,7 @@ func (offload *OffloadWorker) sendOrCache(s uint64, cat point.Category, cache []
 			if err := offload.sender.Send(s, cat, cache); err != nil {
 				l.Errorf("offload send failed: %v", err)
 			}
+			s++
 			cache = make([]*point.Point, 0, ptsBuf)
 			ptsInput = ptsInput[diff:]
 		}
@@ -204,13 +205,13 @@ func (offload *OffloadWorker) sendOrCache(s uint64, cat point.Category, cache []
 			if err := offload.sender.Send(s, cat, ptsInput[:ptsBuf:ptsBuf]); err != nil {
 				l.Errorf("offload send failed: %v", err)
 			}
+			s++
 			ptsInput = ptsInput[ptsBuf:]
 		}
 
 		if len(ptsInput) > 0 {
 			cache = append(cache, ptsInput...)
 		}
-		s++
 	}
 	return cache, s
 }

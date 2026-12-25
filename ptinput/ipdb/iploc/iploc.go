@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/GuanceCloud/cliutils/logger"
 	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
@@ -75,6 +76,7 @@ func InitLog() {
 }
 
 type IPloc struct {
+	mu         sync.RWMutex
 	db         DB
 	ispPrefix  [33]map[uint32]string
 	ispLenMask uint64
@@ -130,8 +132,10 @@ func (iploc *IPloc) Init(dataDir string, config map[string]string) {
 		l.Warnf("iploc load ip lib error: %s", err.Error())
 	}
 
+	iploc.mu.Lock()
 	iploc.ispPrefix = [33]map[uint32]string{}
 	iploc.ispLenMask = 0
+	iploc.mu.Unlock()
 
 	if err := iploc.loadISP(filepath.Join(ipdbDir, ispFile)); err != nil {
 		l.Warnf("isp file load error: %s", err.Error())
@@ -143,10 +147,12 @@ func (iploc *IPloc) Close() error {
 	if iploc == nil {
 		return nil
 	}
-	if iploc.db != nil {
-		err := iploc.db.Close()
-		iploc.db = nil
-		return err
+	iploc.mu.Lock()
+	db := iploc.db
+	iploc.db = nil
+	iploc.mu.Unlock()
+	if db != nil {
+		return db.Close()
 	}
 	return nil
 }
@@ -161,10 +167,13 @@ func (iploc *IPloc) loadIPLib(f string) error {
 	if err != nil {
 		return err
 	}
-	if iploc.db != nil {
-		_ = iploc.db.Close()
-	}
+	iploc.mu.Lock()
+	oldDB := iploc.db
 	iploc.db = db
+	iploc.mu.Unlock()
+	if oldDB != nil {
+		_ = oldDB.Close()
+	}
 
 	return nil
 }
@@ -236,8 +245,10 @@ func (iploc *IPloc) loadISP(f string) error {
 	}
 
 	if ruleCount != 0 {
+		iploc.mu.Lock()
 		iploc.ispPrefix = prefixes
 		iploc.ispLenMask = lenMask
+		iploc.mu.Unlock()
 		l.Infof("found new %d rules", ruleCount)
 	} else {
 		l.Infof("no rules founded")
@@ -247,6 +258,12 @@ func (iploc *IPloc) loadISP(f string) error {
 }
 
 func (iploc *IPloc) SearchIsp(ip string) string {
+	iploc.mu.RLock()
+	defer iploc.mu.RUnlock()
+	return iploc.searchIspLocked(ip)
+}
+
+func (iploc *IPloc) searchIspLocked(ip string) string {
 	if iploc.ispLenMask == 0 {
 		return "unknown"
 	}
@@ -276,14 +293,19 @@ func (iploc *IPloc) Geo(ip string) (*ipdb.IPdbRecord, error) {
 
 func (iploc *IPloc) GeoWithChecker(ip string, check ipdb.CheckData) (*ipdb.IPdbRecord, error) {
 	record := &ipdb.IPdbRecord{}
+	iploc.mu.RLock()
 	if iploc.db == nil {
+		iploc.mu.RUnlock()
 		return record, nil
 	}
 
-	r, err := iploc.get(ip)
+	r, err := iploc.db.Get_all(ip)
 	if err != nil {
+		iploc.mu.RUnlock()
 		return nil, err
 	}
+	isp := iploc.searchIspLocked(ip)
+	iploc.mu.RUnlock()
 
 	switch r.City {
 	case ErrInvalidIP, ErrInvalidDB:
@@ -303,7 +325,7 @@ func (iploc *IPloc) GeoWithChecker(ip string, check ipdb.CheckData) (*ipdb.IPdbR
 	record.City = r.City
 	record.Region = r.Region
 	record.Country = r.Country_short
-	record.Isp = iploc.SearchIsp(ip)
+	record.Isp = isp
 
 	if check != nil {
 		return check(record), err
@@ -313,6 +335,8 @@ func (iploc *IPloc) GeoWithChecker(ip string, check ipdb.CheckData) (*ipdb.IPdbR
 }
 
 func (iploc *IPloc) get(ip string) (*ip2location.IP2Locationrecord, error) {
+	iploc.mu.RLock()
+	defer iploc.mu.RUnlock()
 	if iploc.db == nil {
 		return nil, fmt.Errorf("GEO DB not set")
 	}

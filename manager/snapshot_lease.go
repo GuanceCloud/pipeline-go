@@ -68,8 +68,9 @@ func (l *SnapshotLease) Release() {
 // coordinates lock-free batch leases with exact-once retirement of replaced
 // snapshots once all in-flight leases finish.
 type SnapshotManager struct {
-	current atomic.Pointer[leasedSnapshot]
-	genSeq  atomic.Uint64
+	publishMu sync.Mutex
+	current   atomic.Pointer[leasedSnapshot]
+	genSeq    atomic.Uint64
 }
 
 // NewSnapshotManager creates an empty SnapshotManager.
@@ -82,6 +83,7 @@ func NewSnapshotManager() *SnapshotManager {
 // reference dropped and its retire hook called once all active leases release.
 // Passing mgr == nil clears the active snapshot.
 func (sm *SnapshotManager) Publish(mgr *Manager, onRetire func(*Manager)) uint64 {
+	sm.publishMu.Lock()
 	var next *leasedSnapshot
 	var gen uint64
 	if mgr != nil {
@@ -95,6 +97,8 @@ func (sm *SnapshotManager) Publish(mgr *Manager, onRetire func(*Manager)) uint64
 	}
 
 	prev := sm.current.Swap(next)
+	sm.publishMu.Unlock()
+
 	if prev != nil {
 		if prev.refs.Add(-1) == 0 {
 			prev.retire()

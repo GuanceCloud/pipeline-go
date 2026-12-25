@@ -6,6 +6,7 @@
 package ptinput
 
 import (
+	"math"
 	"sync"
 	"time"
 
@@ -54,6 +55,10 @@ func NewFieldSchema(names ...string) *FieldSchema {
 		}
 		if _, exists := fs.index[name]; exists {
 			continue
+		}
+		if len(fs.names) >= math.MaxUint16 {
+			// Guard uint16 FieldSlot overflow; remaining keys fall back to KVs scan.
+			break
 		}
 		slot := FieldSlot(len(fs.names))
 		fs.index[name] = slot
@@ -895,7 +900,40 @@ func (pv *PointView) RenameKey(from, to string) error {
 		if tc.state != slotDirty && tc.state != slotDeleted {
 			pv.dirtyList = append(pv.dirtyList, toSlot)
 		}
-		if fc.hasVMVal {
+		if fc.state == slotBound && fc.kv != nil {
+			// Preserve original physical KV semantics for clean bound fields
+			// (e.g. composite Field_A) even if GetSlotValue cached a vmVal.
+			if _, isAny := fc.kv.Val.(*point.Field_A); isAny {
+				v, dt := getVal(fc.kv, true)
+				tc.val = v
+				tc.vmVal = vm.Value{}
+				tc.kv = nil
+				tc.dtype = dt
+				tc.isTag = fromIsTag
+				tc.loaded = true
+				tc.hasVMVal = false
+				tc.state = slotDirty
+			} else if fc.hasVMVal {
+				tc.vmVal = fc.vmVal
+				tc.val = nil
+				tc.kv = nil
+				tc.dtype = fc.vmVal.Kind.DType()
+				tc.isTag = fromIsTag
+				tc.loaded = false
+				tc.hasVMVal = true
+				tc.state = slotDirty
+			} else {
+				vmV := kvToVMValue(fc.kv)
+				tc.vmVal = vmV
+				tc.val = nil
+				tc.kv = nil
+				tc.dtype = vmV.Kind.DType()
+				tc.isTag = fromIsTag
+				tc.loaded = false
+				tc.hasVMVal = true
+				tc.state = slotDirty
+			}
+		} else if fc.hasVMVal {
 			tc.vmVal = fc.vmVal
 			tc.val = nil
 			tc.kv = nil

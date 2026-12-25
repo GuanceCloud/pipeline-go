@@ -90,13 +90,7 @@ func (m *Manager) QueryScript(category point.Category, name string,
 	DisableDefaultP ...struct{}) (*platypus.PlScript, bool) {
 
 	if v, ok := m.whichStore(category); ok {
-		if ss, ok := v.IndexGet(name); ok {
-			return ss, ok
-		}
-
-		if len(DisableDefaultP) == 0 {
-			return v.IndexDefault()
-		}
+		return v.IndexGetOrDefault(name, len(DisableDefaultP) == 0)
 	}
 	return nil, false
 }

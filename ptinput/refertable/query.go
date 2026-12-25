@@ -7,7 +7,18 @@ package refertable
 
 import (
 	"math"
+	"reflect"
 )
+
+func isHashableQueryValue(v any) bool {
+	switch v.(type) {
+	case nil, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, bool:
+		return true
+	default:
+		t := reflect.TypeOf(v)
+		return t != nil && t.Comparable()
+	}
+}
 
 func queryFirst(index map[string]map[any][]int,
 	keys []string, values []any,
@@ -18,6 +29,9 @@ func queryFirst(index map[string]map[any][]int,
 	}
 
 	if n == 1 {
+		if !isHashableQueryValue(values[0]) {
+			return 0, false
+		}
 		m, ok := index[keys[0]]
 		if !ok {
 			return 0, false
@@ -37,6 +51,9 @@ func queryFirst(index map[string]map[any][]int,
 	tailDataIdx := math.MaxInt
 
 	for kIdx, key := range keys {
+		if !isHashableQueryValue(values[kIdx]) {
+			return 0, false
+		}
 		m, ok := index[key]
 		if !ok {
 			return 0, false
@@ -96,6 +113,9 @@ func query(index map[string]map[any][]int,
 	}
 
 	if len(keys) == 1 {
+		if !isHashableQueryValue(values[0]) {
+			return nil, false
+		}
 		m, ok := index[keys[0]]
 		if !ok {
 			return nil, false
@@ -121,6 +141,9 @@ func query(index map[string]map[any][]int,
 	tailDataIdx := math.MaxInt
 
 	for kIdx, key := range keys {
+		if !isHashableQueryValue(values[kIdx]) {
+			return nil, false
+		}
 		// value map
 		m, ok := index[key]
 		if !ok {

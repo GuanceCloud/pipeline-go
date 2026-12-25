@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/GuanceCloud/grok"
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -16,6 +17,49 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+const maxPooledArbiterGrokBufCap = 256
+
+var (
+	arbiterGrokStrBufPool = sync.Pool{New: func() any { s := make([]string, 0, 16); return &s }}
+	arbiterGrokAnyBufPool = sync.Pool{New: func() any { s := make([]any, 0, 16); return &s }}
+)
+
+func acquireArbiterGrokStrBuf() (*[]string, []string) {
+	p, _ := arbiterGrokStrBufPool.Get().(*[]string)
+	if p == nil {
+		return nil, nil
+	}
+	return p, (*p)[:0]
+}
+
+func releaseArbiterGrokStrBuf(p *[]string, s []string) {
+	for i := range s {
+		s[i] = ""
+	}
+	if p != nil && cap(s) <= maxPooledArbiterGrokBufCap {
+		*p = s[:0]
+		arbiterGrokStrBufPool.Put(p)
+	}
+}
+
+func acquireArbiterGrokAnyBuf() (*[]any, []any) {
+	p, _ := arbiterGrokAnyBufPool.Get().(*[]any)
+	if p == nil {
+		return nil, nil
+	}
+	return p, (*p)[:0]
+}
+
+func releaseArbiterGrokAnyBuf(p *[]any, s []any) {
+	for i := range s {
+		s[i] = nil
+	}
+	if p != nil && cap(s) <= maxPooledArbiterGrokBufCap {
+		*p = s[:0]
+		arbiterGrokAnyBufPool.Put(p)
+	}
+}
 
 var FnGrokDesc = runtimev2.FnDesc{
 	Name: "grok",
@@ -111,33 +155,37 @@ func FnGrok(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	var r map[string]any
 	if grokRe.WithTypeInfo() {
-		result, err := grokRe.RunWithTypeInfo(val, trim)
+		bufPtr, buf := acquireArbiterGrokAnyBuf()
+		result, err := grokRe.RunWithTypeInfoTo(val, trim, buf)
 		if err != nil {
+			releaseArbiterGrokAnyBuf(bufPtr, buf)
 			ctx.Regs.ReturnAppend(
 				runtimev2.V{V: map[string]any(nil), T: ast.Map},
 				runtimev2.V{V: false, T: ast.Bool},
 			)
 			return nil
 		}
-		names := grokRe.MatchNames()
-		r = make(map[string]any, len(names))
-		for i, name := range names {
-			r[name] = result[i]
+		r = make(map[string]any, len(result))
+		for i, v := range result {
+			r[grokRe.MatchName(i)] = v
 		}
+		releaseArbiterGrokAnyBuf(bufPtr, result)
 	} else {
-		result, err := grokRe.Run(val, trim)
+		bufPtr, buf := acquireArbiterGrokStrBuf()
+		result, err := grokRe.RunTo(val, trim, buf)
 		if err != nil {
+			releaseArbiterGrokStrBuf(bufPtr, buf)
 			ctx.Regs.ReturnAppend(
 				runtimev2.V{V: map[string]any(nil), T: ast.Map},
 				runtimev2.V{V: false, T: ast.Bool},
 			)
 			return nil
 		}
-		names := grokRe.MatchNames()
-		r = make(map[string]any, len(names))
-		for i, name := range names {
-			r[name] = result[i]
+		r = make(map[string]any, len(result))
+		for i, v := range result {
+			r[grokRe.MatchName(i)] = v
 		}
+		releaseArbiterGrokStrBuf(bufPtr, result)
 	}
 
 	ctx.Regs.ReturnAppend(

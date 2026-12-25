@@ -27,23 +27,11 @@ func decodeView(resp *http.Response, kodo bool, total *ProgressMetric) (*QueryVi
 		view.Message = fmt.Sprintf("expected Content-Type of the request response was `application/json`, but it was actually `%s`", ct)
 		return view, nil
 	}
-	var payload string
-	if kodo {
-		var buf strings.Builder
-		if resp.ContentLength > 0 {
-			buf.Grow(int(min(resp.ContentLength, 8<<20)))
-		}
-		if _, err := io.Copy(&buf, resp.Body); err != nil {
-			return nil, err
-		}
-		payload = buf.String()
-	} else {
-		body, err := arbiterhttp.ReadBody(resp.Body)
-		if err != nil {
-			return nil, err
-		}
-		payload = string(body)
+	body, err := arbiterhttp.ReadBody(resp.Body)
+	if err != nil {
+		return nil, err
 	}
+	payload := string(body)
 	if !gjson.Valid(payload) {
 		var raw json.RawMessage
 		if err := json.Unmarshal([]byte(payload), &raw); err != nil {
@@ -67,7 +55,6 @@ func decodeView(resp *http.Response, kodo bool, total *ProgressMetric) (*QueryVi
 	if kodo && !series.Exists() {
 		series = data["Series"]
 	}
-	var err error
 	if series.IsArray() {
 		series.ForEach(func(_, s gjson.Result) bool {
 			var sv *SeriesView
@@ -105,13 +92,26 @@ func decodeSeries(s gjson.Result) (*SeriesView, error) {
 		skip = append(skip, name.Type != gjson.String)
 		return true
 	})
+	const maxSeriesCells = 64_000_000
 	n := 0
+	numCols := len(cols)
 	values.ForEach(func(_, row gjson.Result) bool {
-		if row.IsArray() {
+		if !row.IsArray() {
+			return true
+		}
+		width := 0
+		row.ForEach(func(_, _ gjson.Result) bool {
+			width++
+			return width <= numCols
+		})
+		if width == numCols {
 			n++
 		}
 		return true
 	})
+	if numCols > 0 && n > maxSeriesCells/numCols {
+		return nil, fmt.Errorf("dql series dimensions exceed cell budget (%d rows x %d cols)", n, numCols)
+	}
 	var tags map[string]string
 	var other map[string]any
 	if t := fields["tags"]; t.IsObject() {

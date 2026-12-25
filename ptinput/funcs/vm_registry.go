@@ -733,21 +733,26 @@ type compileCtxPatternStorage struct {
 
 func (s *compileCtxPatternStorage) SetPattern(name string, p *grok.GrokPattern) {
 	if p != nil && s.ctx != nil {
-		s.ctx.SetPattern(name, p.Pattern())
+		s.ctx.SetCompiledPattern(name, p)
 	}
 }
 
 func (s *compileCtxPatternStorage) GetPattern(name string) (*grok.GrokPattern, bool) {
-	if !s.visited[name] {
-		if raw, ok := s.ctx.GetPattern(name); ok {
-			if s.visited == nil {
-				s.visited = make(map[string]bool, 4)
-			}
-			s.visited[name] = true
-			deP, err := grok.DenormalizePattern(raw, s)
-			delete(s.visited, name)
-			if err == nil {
-				return deP, true
+	if s.ctx != nil {
+		if compiled, ok := s.ctx.GetCompiledPattern(name); ok && compiled != nil {
+			return compiled, true
+		}
+		if !s.visited[name] {
+			if raw, ok := s.ctx.GetPattern(name); ok {
+				if s.visited == nil {
+					s.visited = make(map[string]bool, 4)
+				}
+				s.visited[name] = true
+				deP, err := grok.DenormalizePattern(raw, s)
+				delete(s.visited, name)
+				if err == nil {
+					return deP, true
+				}
 			}
 		}
 	}
@@ -1694,14 +1699,9 @@ func specAddPattern() vm.FunctionSpec {
 				return nil, errchain.NewErr(ctx.ScriptName(), expr.NamePos, err.Error())
 			}
 
-			// If redefining an existing pattern name in terms of itself (e.g.
-			// add_pattern("P", "%{P}x")), store the denormalized form when no
-			// typed variables would be lost so inner scope doesn't recurse.
-			stored := pattern
-			if _, existed := ctx.GetPattern(name); existed && strings.Contains(pattern, "%{"+name) && len(deP.TypedVar()) == 0 {
-				stored = deP.Denormalized()
-			}
-			ctx.SetPattern(name, stored)
+			// Bind the immutable denormalized *grok.GrokPattern (including typed
+			// variable metadata) at definition time to match legacy AddPatternChecking.
+			ctx.SetCompiledPattern(name, deP)
 			return nil, nil
 		},
 		RawInvoke: func(_ *vm.VM, _ *vm.CallSite) (int, error) {
@@ -1793,18 +1793,20 @@ func specGrok() vm.FunctionSpec {
 			}
 
 			if grokRe.WithTypeInfo() {
+				bufPtr, buf := acquireGrokAnyBuf()
 				var (
 					result []any
 					err    error
 				)
 				if observer != nil {
 					var meta grok.RunMeta
-					result, err = grokRe.RunWithTypeInfoWithMeta(val, cd.trimSpace, &meta)
+					result, err = grokRe.RunWithTypeInfoToWithMeta(val, cd.trimSpace, buf, &meta)
 					observeGrokRun(observer, v.Program().Name, site.Pos.Ln, site.Pos.Col, meta, start)
 				} else {
-					result, err = grokRe.RunWithTypeInfo(val, cd.trimSpace)
+					result, err = grokRe.RunWithTypeInfoTo(val, cd.trimSpace, buf)
 				}
 				if err != nil {
+					releaseGrokAnyBuf(bufPtr, buf)
 					v.SetCallResult(site, 0, vm.BoolValue(false))
 					return 1, nil
 				}
@@ -1829,23 +1831,27 @@ func specGrok() vm.FunctionSpec {
 					if fastPV != nil && i < len(cd.matchSlots) && cd.matchSlots[i] != noFieldSlot {
 						fastPV.SetSlotValue(cd.matchSlots[i], mv, false)
 					} else if !vmSetPointVal(v, normName, mv, false, false) {
+						releaseGrokAnyBuf(bufPtr, result)
 						v.SetCallResult(site, 0, vm.BoolValue(false))
 						return 1, nil
 					}
 				}
+				releaseGrokAnyBuf(bufPtr, result)
 			} else {
+				bufPtr, buf := acquireGrokStrBuf()
 				var (
 					result []string
 					err    error
 				)
 				if observer != nil {
 					var meta grok.RunMeta
-					result, err = grokRe.RunWithMeta(val, cd.trimSpace, &meta)
+					result, err = grokRe.RunToWithMeta(val, cd.trimSpace, buf, &meta)
 					observeGrokRun(observer, v.Program().Name, site.Pos.Ln, site.Pos.Col, meta, start)
 				} else {
-					result, err = grokRe.Run(val, cd.trimSpace)
+					result, err = grokRe.RunTo(val, cd.trimSpace, buf)
 				}
 				if err != nil {
+					releaseGrokStrBuf(bufPtr, buf)
 					v.SetCallResult(site, 0, vm.BoolValue(false))
 					return 1, nil
 				}
@@ -1854,6 +1860,7 @@ func specGrok() vm.FunctionSpec {
 						if slot != noFieldSlot {
 							fastPV.SetSlotValue(slot, vm.StringValue(result[i]), false)
 						} else if !vmSetPointVal(v, cd.matchNorm[i], vm.StringValue(result[i]), false, false) {
+							releaseGrokStrBuf(bufPtr, result)
 							v.SetCallResult(site, 0, vm.BoolValue(false))
 							return 1, nil
 						}
@@ -1861,11 +1868,13 @@ func specGrok() vm.FunctionSpec {
 				} else {
 					for i, normName := range cd.matchNorm {
 						if !vmSetPointVal(v, normName, vm.StringValue(result[i]), false, false) {
+							releaseGrokStrBuf(bufPtr, result)
 							v.SetCallResult(site, 0, vm.BoolValue(false))
 							return 1, nil
 						}
 					}
 				}
+				releaseGrokStrBuf(bufPtr, result)
 			}
 
 			v.SetCallResult(site, 0, vm.BoolValue(true))

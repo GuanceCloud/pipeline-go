@@ -83,6 +83,9 @@ func (p *PlReferTablesSqlite) Query(tableName string, colName []string, colValue
 			l.Errorf("failed to scan query result: %v", err)
 			return nil, false
 		}
+	} else if err := result.Err(); err != nil {
+		l.Errorf("query rows iteration error: %v", err)
+		return nil, false
 	}
 
 	ret := make(map[string]any)

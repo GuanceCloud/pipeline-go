@@ -19,7 +19,7 @@ func TestParsePattern(t *testing.T) {
 		if len(pattern) != len(de) {
 			t.Error("length not equal")
 		}
-		for k := range de {
+		for k := range pattern {
 			if _, ok := de[k]; !ok {
 				t.Errorf("%s not exists", k)
 			}

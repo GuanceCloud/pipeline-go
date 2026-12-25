@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/logger"
@@ -24,6 +25,8 @@ const (
 	SchemeHTTPS = "https"
 
 	PullDuration = time.Second
+
+	maxReferTableBodyBytes = 128 << 20
 )
 
 var (
@@ -64,6 +67,7 @@ type RefTbCfg struct {
 type ReferTable struct {
 	inConfig     InConfig
 	initFinished chan struct{}
+	initOnce     sync.Once
 	tables       PlReferTables
 	transport    *http.Transport
 }
@@ -234,12 +238,10 @@ func (refT *ReferTable) getAndUpdate(ctx context.Context) error {
 		}
 	}
 
-	select {
-	case <-refT.initFinished:
-	default:
-		if refT.initFinished != nil {
+	if refT.initFinished != nil {
+		refT.initOnce.Do(func() {
 			close(refT.initFinished)
-		}
+		})
 	}
 	return nil
 }
@@ -257,9 +259,12 @@ func httpGet(ctx context.Context, url string, transport *http.Transport) ([]refe
 		return nil, fmt.Errorf("url: %s, status: %s", url, resp.Status)
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReferTableBodyBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxReferTableBodyBytes {
+		return nil, fmt.Errorf("url: %s, response exceeds max size %d bytes", url, maxReferTableBodyBytes)
 	}
 
 	tables, err := decodeJSONData(data)
