@@ -8,6 +8,7 @@ package funcs
 import (
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/goccy/go-json"
@@ -78,13 +79,13 @@ func JSONChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if funcExpr.Param[4] != nil {
 		switch funcExpr.Param[4].NodeType { //nolint:exhaustive
 		case ast.TypeBoolLiteral:
-			if funcExpr.Param[4].BoolLiteral().Val == lastIdxExpr {
+			if funcExpr.Param[4].BoolLiteral().Val && lastIdxExpr {
 				return runtime.NewRunError(ctx, "does not support deleting elements in the list",
 					funcExpr.Param[4].StartPos())
 			}
 		default:
 			return runtime.NewRunError(ctx, fmt.Sprintf("expect BoolLiteral, got %s",
-				funcExpr.Param[3].NodeType), funcExpr.Param[4].StartPos())
+				funcExpr.Param[4].NodeType), funcExpr.Param[4].StartPos())
 		}
 	}
 
@@ -152,7 +153,7 @@ func JSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 				deleteAfterExtract = funcExpr.Param[4].BoolLiteral().Val
 			default:
 				return runtime.NewRunError(ctx, fmt.Sprintf("expect BoolLiteral, got %s",
-					funcExpr.Param[3].NodeType), funcExpr.Param[4].StartPos())
+					funcExpr.Param[4].NodeType), funcExpr.Param[4].StartPos())
 			}
 		}
 
@@ -197,7 +198,7 @@ func JSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		}
 	} else {
 		var err error
-		v, dtype, err = GJSONGet(cont, jpath, getCompiledGJSONPath(compiled))
+		v, dtype, err = gjsonGetForPt(cont, jpath, getCompiledGJSONPath(compiled))
 		if err != nil {
 			l.Debug(err)
 			return nil
@@ -277,20 +278,422 @@ func GJSONGet(s string, node *ast.Node, compiled *compiledGJSONPath) (any, ast.D
 		return nil, ast.Invalid, fmt.Errorf("invalid json")
 	}
 
+	var (
+		valRaw string
+		err    error
+	)
 	if compiled != nil && compiled.ok {
-		res, err := gjsonGetByPathParts(gjson.Parse(s), compiled.parts)
-		if err != nil {
-			return nil, ast.Invalid, err
-		}
-		return gjsonResultValue(res)
+		valRaw, err = jsonRawGetByPathParts(s, compiled.parts)
+	} else {
+		valRaw, err = jsonRawGet(s, node)
 	}
-
-	res, err := gjsonGet(gjson.Parse(s), node)
 	if err != nil {
 		return nil, ast.Invalid, err
 	}
 
-	return gjsonResultValue(res)
+	return gjsonResultValue(gjson.Parse(valRaw))
+}
+
+func gjsonGetForPt(s string, node *ast.Node, compiled *compiledGJSONPath) (any, ast.DType, error) {
+	if !gjson.Valid(s) {
+		return nil, ast.Invalid, fmt.Errorf("invalid json")
+	}
+
+	var (
+		valRaw string
+		err    error
+	)
+	if compiled != nil && compiled.ok {
+		valRaw, err = jsonRawGetByPathParts(s, compiled.parts)
+	} else {
+		valRaw, err = jsonRawGet(s, node)
+	}
+	if err != nil {
+		return nil, ast.Invalid, err
+	}
+
+	return parseJSONRawForPt(valRaw)
+}
+
+func skipJSONWS(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+func skipJSONString(s string, i int) (int, bool, bool) {
+	if i >= len(s) || s[i] != '"' {
+		return i, false, false
+	}
+	i++
+	hasEscape := false
+	for i < len(s) {
+		c := s[i]
+		if c == '"' {
+			return i + 1, hasEscape, true
+		}
+		if c == '\\' {
+			hasEscape = true
+			i += 2
+			continue
+		}
+		i++
+	}
+	return i, hasEscape, false
+}
+
+func skipJSONValue(s string, i int) (int, bool) {
+	if i >= len(s) {
+		return i, false
+	}
+	switch s[i] {
+	case '"':
+		end, _, ok := skipJSONString(s, i)
+		return end, ok
+	case '{', '[':
+		depth := 1
+		i++
+		for i < len(s) && depth > 0 {
+			switch s[i] {
+			case '"':
+				next, _, ok := skipJSONString(s, i)
+				if !ok {
+					return i, false
+				}
+				i = next
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+			i++
+		}
+		return i, depth == 0
+	default:
+		start := i
+		for i < len(s) {
+			switch s[i] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return i, i > start
+			}
+			i++
+		}
+		return i, i > start
+	}
+}
+
+func jsonObjectGetLast(raw, key string) (string, bool, bool) {
+	i := skipJSONWS(raw, 0)
+	if i >= len(raw) || raw[i] != '{' {
+		return "", false, false
+	}
+	i = skipJSONWS(raw, i+1)
+	if i >= len(raw) {
+		return "", false, false
+	}
+	if raw[i] == '}' {
+		return "", false, true
+	}
+
+	var (
+		lastVal string
+		found   bool
+	)
+
+	for i < len(raw) {
+		if raw[i] != '"' {
+			return "", false, false
+		}
+		kStart := i + 1
+		kEndQuote, hasEsc, ok := skipJSONString(raw, i)
+		if !ok {
+			return "", false, false
+		}
+		kEnd := kEndQuote - 1
+
+		var matched bool
+		if !hasEsc {
+			matched = len(key) == kEnd-kStart && raw[kStart:kEnd] == key
+		} else {
+			matched = gjson.Parse(raw[i:kEndQuote]).Str == key
+		}
+
+		i = skipJSONWS(raw, kEndQuote)
+		if i >= len(raw) || raw[i] != ':' {
+			return "", false, false
+		}
+		i = skipJSONWS(raw, i+1)
+		vStart := i
+		vEnd, ok := skipJSONValue(raw, vStart)
+		if !ok {
+			return "", false, false
+		}
+		if matched {
+			lastVal = raw[vStart:vEnd]
+			found = true
+		}
+
+		i = skipJSONWS(raw, vEnd)
+		if i >= len(raw) {
+			return "", false, false
+		}
+		if raw[i] == '}' {
+			return lastVal, found, true
+		}
+		if raw[i] != ',' {
+			return "", false, false
+		}
+		i = skipJSONWS(raw, i+1)
+	}
+
+	return "", false, false
+}
+
+func jsonArrayCount(raw string, firstElemPos int) (int, bool) {
+	i := firstElemPos
+	count := 0
+	for i < len(raw) {
+		vEnd, ok := skipJSONValue(raw, i)
+		if !ok {
+			return 0, false
+		}
+		count++
+		i = skipJSONWS(raw, vEnd)
+		if i >= len(raw) {
+			return 0, false
+		}
+		if raw[i] == ']' {
+			return count, true
+		}
+		if raw[i] != ',' {
+			return 0, false
+		}
+		i = skipJSONWS(raw, i+1)
+	}
+	return 0, false
+}
+
+func jsonArrayGetIndex(raw string, index int) (string, bool, bool) {
+	i := skipJSONWS(raw, 0)
+	if i >= len(raw) || raw[i] != '[' {
+		return "", false, false
+	}
+	i = skipJSONWS(raw, i+1)
+	if i >= len(raw) {
+		return "", false, false
+	}
+	if raw[i] == ']' {
+		return "", false, true
+	}
+
+	if index < 0 {
+		total, ok := jsonArrayCount(raw, i)
+		if !ok {
+			return "", false, false
+		}
+		index += total
+		if index < 0 {
+			return "", false, true
+		}
+	}
+
+	cur := 0
+	for i < len(raw) {
+		vStart := i
+		vEnd, ok := skipJSONValue(raw, vStart)
+		if !ok {
+			return "", false, false
+		}
+		if cur == index {
+			return raw[vStart:vEnd], true, true
+		}
+		cur++
+		i = skipJSONWS(raw, vEnd)
+		if i >= len(raw) {
+			return "", false, false
+		}
+		if raw[i] == ']' {
+			return "", false, true
+		}
+		if raw[i] != ',' {
+			return "", false, false
+		}
+		i = skipJSONWS(raw, i+1)
+	}
+
+	return "", false, false
+}
+
+func jsonRawGetByPathParts(raw string, parts []string) (string, error) {
+	cur := raw
+	for _, part := range parts {
+		next, found, isObj := jsonObjectGetLast(cur, part)
+		if !isObj {
+			return "", fmt.Errorf("unsupport identifier get")
+		}
+		if !found {
+			return "", fmt.Errorf("%v not found", part)
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+func jsonRawGet(raw string, node *ast.Node) (string, error) {
+	switch node.NodeType { //nolint:exhaustive
+	case ast.TypeStringLiteral:
+		return jsonRawGetByIdentifier(raw, node.StringLiteral().Val)
+	case ast.TypeAttrExpr:
+		return jsonRawGetByAttr(raw, node.AttrExpr())
+	case ast.TypeIdentifier:
+		return jsonRawGetByIdentifier(raw, node.Identifier().Name)
+	case ast.TypeIndexExpr:
+		child, err := jsonRawGetByIdentifierNode(raw, node.IndexExpr().Obj)
+		if err != nil {
+			return "", err
+		}
+		return jsonRawGetByIndex(child, node.IndexExpr(), 0)
+	default:
+		return "", fmt.Errorf("json unsupport get from %s", node.NodeType)
+	}
+}
+
+func jsonRawGetByAttr(raw string, i *ast.AttrExpr) (string, error) {
+	if i.Attr != nil {
+		child, err := jsonRawGet(raw, i.Obj)
+		if err != nil {
+			return "", err
+		}
+		return jsonRawGet(child, i.Attr)
+	}
+	return jsonRawGet(raw, i.Obj)
+}
+
+func jsonRawGetByIdentifierNode(raw string, i *ast.Identifier) (string, error) {
+	if i == nil {
+		return raw, nil
+	}
+	return jsonRawGetByIdentifier(raw, i.Name)
+}
+
+func jsonRawGetByIdentifier(raw, key string) (string, error) {
+	val, found, isObj := jsonObjectGetLast(raw, key)
+	if !isObj {
+		return "", fmt.Errorf("unsupport identifier get")
+	}
+	if !found {
+		return "", fmt.Errorf("%v not found", key)
+	}
+	return val, nil
+}
+
+func jsonRawGetByIndex(raw string, i *ast.IndexExpr, dimension int) (string, error) {
+	if dimension >= len(i.Index) {
+		return "", fmt.Errorf("dimension exceed")
+	}
+
+	index, err := jsonIndex(i.Index[dimension])
+	if err != nil {
+		return "", err
+	}
+
+	child, found, isArr := jsonArrayGetIndex(raw, index)
+	if !isArr {
+		return "", fmt.Errorf("unsupport index get")
+	}
+	if !found {
+		return "", fmt.Errorf("index out of range")
+	}
+
+	if dimension == len(i.Index)-1 {
+		return child, nil
+	}
+
+	return jsonRawGetByIndex(child, i, dimension+1)
+}
+
+func compactJSONRaw(raw string) string {
+	inStr := false
+	needsCompact := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inStr {
+			if c == '\\' {
+				i++
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case ' ', '\t', '\n', '\r':
+			needsCompact = true
+			goto doCompact
+		}
+	}
+doCompact:
+	if !needsCompact {
+		return raw
+	}
+
+	var b strings.Builder
+	b.Grow(len(raw))
+	inStr = false
+	start := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inStr {
+			if c == '\\' {
+				i++
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case ' ', '\t', '\n', '\r':
+			if i > start {
+				b.WriteString(raw[start:i])
+			}
+			start = i + 1
+		}
+	}
+	if start < len(raw) {
+		b.WriteString(raw[start:])
+	}
+	return b.String()
+}
+
+func parseJSONRawForPt(valRaw string) (any, ast.DType, error) {
+	if len(valRaw) == 0 {
+		return nil, ast.Invalid, fmt.Errorf("empty json value")
+	}
+	switch valRaw[0] {
+	case '"':
+		if len(valRaw) >= 2 && strings.IndexByte(valRaw, '\\') < 0 {
+			return valRaw[1 : len(valRaw)-1], ast.String, nil
+		}
+		return gjson.Parse(valRaw).Str, ast.String, nil
+	case 't':
+		return true, ast.Bool, nil
+	case 'f':
+		return false, ast.Bool, nil
+	case 'n':
+		return nil, ast.Nil, nil
+	case '{', '[':
+		return compactJSONRaw(valRaw), ast.String, nil
+	default:
+		if f, err := strconv.ParseFloat(valRaw, 64); err == nil {
+			return f, ast.Float, nil
+		}
+		return gjson.Parse(valRaw).Float(), ast.Float, nil
+	}
 }
 
 func getCompiledJSONCall(funcExpr *ast.CallExpr) *compiledJSONCall {
@@ -338,25 +741,6 @@ func jsonGet(val any, node *ast.Node, deleteAfter bool) (any, error) {
 		return getByIndex(child, node.IndexExpr(), 0, deleteAfter)
 	default:
 		return nil, fmt.Errorf("json unsupport get from %s", node.NodeType)
-	}
-}
-
-func gjsonGet(res gjson.Result, node *ast.Node) (gjson.Result, error) {
-	switch node.NodeType { //nolint:exhaustive
-	case ast.TypeStringLiteral:
-		return gjsonGetByIdentifier(res, node.StringLiteral().Val)
-	case ast.TypeAttrExpr:
-		return gjsonGetByAttr(res, node.AttrExpr())
-	case ast.TypeIdentifier:
-		return gjsonGetByIdentifier(res, node.Identifier().Name)
-	case ast.TypeIndexExpr:
-		child, err := gjsonGetByIdentifierNode(res, node.IndexExpr().Obj)
-		if err != nil {
-			return gjson.Result{}, err
-		}
-		return gjsonGetByIndex(child, node.IndexExpr(), 0)
-	default:
-		return gjson.Result{}, fmt.Errorf("json unsupport get from %s", node.NodeType)
 	}
 }
 
@@ -436,18 +820,6 @@ func getByAttr(val any, i *ast.AttrExpr, deleteAfter bool) (any, error) {
 	}
 }
 
-func gjsonGetByAttr(res gjson.Result, i *ast.AttrExpr) (gjson.Result, error) {
-	if i.Attr != nil {
-		child, err := gjsonGet(res, i.Obj)
-		if err != nil {
-			return gjson.Result{}, err
-		}
-		return gjsonGet(child, i.Attr)
-	}
-
-	return gjsonGet(res, i.Obj)
-}
-
 func getByIdentifier(val any, i *ast.Identifier, deleteAfter bool) (any, error) {
 	if i == nil {
 		return val, nil
@@ -466,48 +838,6 @@ func getByIdentifier(val any, i *ast.Identifier, deleteAfter bool) (any, error) 
 	default:
 		return nil, fmt.Errorf("%v unsupport identifier get", reflect.TypeOf(v))
 	}
-}
-
-func gjsonGetByIdentifierNode(res gjson.Result, i *ast.Identifier) (gjson.Result, error) {
-	if i == nil {
-		return res, nil
-	}
-
-	return gjsonGetByIdentifier(res, i.Name)
-}
-
-func gjsonGetByIdentifier(res gjson.Result, key string) (gjson.Result, error) {
-	if !res.IsObject() {
-		return gjson.Result{}, fmt.Errorf("%s unsupport identifier get", res.Type)
-	}
-
-	var (
-		child gjson.Result
-		found bool
-	)
-	res.ForEach(func(k, v gjson.Result) bool {
-		if k.String() == key {
-			child = v
-			found = true
-		}
-		return true
-	})
-	if !found {
-		return gjson.Result{}, fmt.Errorf("%v not found", key)
-	}
-
-	return child, nil
-}
-
-func gjsonGetByPathParts(res gjson.Result, parts []string) (gjson.Result, error) {
-	for _, part := range parts {
-		var err error
-		res, err = gjsonGetByIdentifier(res, part)
-		if err != nil {
-			return gjson.Result{}, err
-		}
-	}
-	return res, nil
 }
 
 func getByIndex(val any, i *ast.IndexExpr, dimension int, deleteAfter bool) (any, error) {
@@ -548,37 +878,6 @@ func getByIndex(val any, i *ast.IndexExpr, dimension int, deleteAfter bool) (any
 	}
 }
 
-func gjsonGetByIndex(res gjson.Result, i *ast.IndexExpr, dimension int) (gjson.Result, error) {
-	if !res.IsArray() {
-		return gjson.Result{}, fmt.Errorf("%s unsupport index get", res.Type)
-	}
-
-	if dimension >= len(i.Index) {
-		return gjson.Result{}, fmt.Errorf("dimension exceed")
-	}
-
-	index, err := jsonIndex(i.Index[dimension])
-	if err != nil {
-		return gjson.Result{}, err
-	}
-
-	arr := res.Array()
-	if index < 0 {
-		index = len(arr) + index
-	}
-
-	if index < 0 || index >= len(arr) {
-		return gjson.Result{}, fmt.Errorf("index out of range")
-	}
-
-	child := arr[index]
-	if dimension == len(i.Index)-1 {
-		return child, nil
-	}
-
-	return gjsonGetByIndex(child, i, dimension+1)
-}
-
 func jsonIndex(node *ast.Node) (int, error) {
 	switch node.NodeType { //nolint:exhaustive
 	case ast.TypeIntegerLiteral:
@@ -613,9 +912,15 @@ func gjsonResultValue(res gjson.Result) (any, ast.DType, error) {
 }
 
 func lastIsIndex(expr *ast.Node) (bool, error) {
+	if expr == nil {
+		return false, nil
+	}
 	switch expr.NodeType { //nolint:exhaustive
 	case ast.TypeAttrExpr:
-		return lastIsIndex(expr.AttrExpr().Attr)
+		if expr.AttrExpr().Attr != nil {
+			return lastIsIndex(expr.AttrExpr().Attr)
+		}
+		return lastIsIndex(expr.AttrExpr().Obj)
 	case ast.TypeIdentifier:
 		return false, nil
 	case ast.TypeIndexExpr:

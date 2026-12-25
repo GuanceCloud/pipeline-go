@@ -15,3 +15,12 @@ func TestXML(t *testing.T) {
 		runCase(t, tc)
 	}
 }
+
+func TestXMLMissingXPath(t *testing.T) {
+	runCase(t, ProgCase{
+		Name: "missing_xpath",
+		Script: `v, ok = xml_query("<root/>", "/root/missing")
+printf("[%s] %v",v,ok)`,
+		Stdout: "[] false",
+	})
+}

@@ -76,6 +76,24 @@ func TestHash(t *testing.T) {
 			expect:  "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
 		},
 		{
+			name: "empty_sha256",
+			pl: `
+			sum = hash("", "sha256")
+			pt_kvs_set("result", sum)
+			`,
+			keyName: "result",
+			expect:  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		},
+		{
+			name: "empty_md5",
+			pl: `
+			sum = hash("", "md5")
+			pt_kvs_set("result", sum)
+			`,
+			keyName: "result",
+			expect:  "d41d8cd98f00b204e9800998ecf8427e",
+		},
+		{
 			name: "sha512",
 			pl: `
 			sum = hash("abc", )

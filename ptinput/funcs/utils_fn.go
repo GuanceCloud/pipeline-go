@@ -7,11 +7,18 @@ package funcs
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+var wrapFnValsPool = sync.Pool{
+	New: func() any {
+		return new([8]any)
+	},
+}
 
 type FnCall func(ctx *runtime.Task, funcExpr *ast.CallExpr, vals ...any) *errchain.PlError
 
@@ -37,7 +44,19 @@ func WrapFnCall(fn FnCall, paramDesc []*Param) runtime.FuncCall {
 		// Note that some functions do not take the value of the variable
 		// corresponding to the parameter, but its name.
 
-		vals := make([]any, len(funcExpr.Param))
+		n := len(funcExpr.Param)
+		var (
+			vals    []any
+			poolBuf *[8]any
+		)
+		if n == 0 {
+			vals = nil
+		} else if n <= len(poolBuf) {
+			poolBuf = wrapFnValsPool.Get().(*[8]any)
+			vals = poolBuf[:n]
+		} else {
+			vals = make([]any, n)
+		}
 
 		lenP := len(paramDesc)
 		varP := false
@@ -49,6 +68,10 @@ func WrapFnCall(fn FnCall, paramDesc []*Param) runtime.FuncCall {
 
 			for i := 0; i < lenP; i++ {
 				if val, err := getParam(ctx, paramDesc[i], funcExpr.Param[i]); err != nil {
+					if poolBuf != nil {
+						clear(vals)
+						wrapFnValsPool.Put(poolBuf)
+					}
 					return err
 				} else {
 					vals[i] = val
@@ -57,13 +80,22 @@ func WrapFnCall(fn FnCall, paramDesc []*Param) runtime.FuncCall {
 
 			if varP {
 				if v, err := getVarParam(ctx, paramDesc[lenP], funcExpr.Param[lenP:]); err != nil {
+					if poolBuf != nil {
+						clear(vals)
+						wrapFnValsPool.Put(poolBuf)
+					}
 					return err
 				} else {
 					vals[lenP] = v
 				}
 			}
 		}
-		return fn(ctx, funcExpr, vals...)
+		err := fn(ctx, funcExpr, vals...)
+		if poolBuf != nil {
+			clear(vals)
+			wrapFnValsPool.Put(poolBuf)
+		}
+		return err
 	}
 }
 
@@ -161,6 +193,9 @@ func getValDtype(v any) ast.DType {
 
 func checkParams(ctx *runtime.Task, funcExpr *ast.CallExpr, paramDesc []*Param) *errchain.PlError {
 	lenP := len(paramDesc)
+	if lenP == 0 {
+		return nil
+	}
 	varP := false
 	if paramDesc[lenP-1].VariableP {
 		lenP -= 1

@@ -54,7 +54,7 @@ func FnGeoIP(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 }
 
 func GeoIPHandle(db ipdb.IPdb, ip string) (map[string]any, error) {
-	if db == nil {
+	if db == nil || isNilContextValue(db) {
 		return map[string]any{}, nil
 	}
 

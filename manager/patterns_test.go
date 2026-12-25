@@ -19,7 +19,7 @@ func TestParsePattern(t *testing.T) {
 		if len(pattern) != len(de) {
 			t.Error("length not equal")
 		}
-		for k := range de {
+		for k := range pattern {
 			if _, ok := de[k]; !ok {
 				t.Errorf("%s not exists", k)
 			}
@@ -29,7 +29,7 @@ func TestParsePattern(t *testing.T) {
 
 func BenchmarkParse(b *testing.B) {
 	for i := 0; i < b.N; i++ {
-		if v, err := grok.DenormalizePatternsFromMap(grok.CopyDefalutPatterns()); err != nil {
+		if v, err := grok.DenormalizePatternsFromMap(grok.CopyDefalutPatterns()); len(err) != 0 {
 			b.Log(v)
 			b.Error(err)
 		}

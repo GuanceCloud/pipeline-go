@@ -46,6 +46,22 @@ func TestMatch(t *testing.T) {
 			outkey:   "abc",
 			fail:     true,
 		},
+		{
+			name: "non_string_must_not_match_empty_regex",
+			pl: `num = 123
+			add_key(res, match("^$", num))`,
+			in:       `test`,
+			expected: false,
+			outkey:   "res",
+		},
+		{
+			name: "call_expr_supported",
+			pl: `pt_kvs_set("s", "hello123")
+			add_key(res, match("^hello[0-9]+$", pt_kvs_get("s")))`,
+			in:       `test`,
+			expected: true,
+			outkey:   "res",
+		},
 	}
 
 	for idx, tc := range cases {

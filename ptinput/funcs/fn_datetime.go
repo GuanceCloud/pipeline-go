@@ -121,7 +121,7 @@ func DateTime(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	if tz != "" {
-		loc, err := time.LoadLocation(tz)
+		loc, err := loadLocationCached(tz)
 		if err != nil {
 			return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[2].StartPos())
 		}

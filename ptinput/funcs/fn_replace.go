@@ -10,11 +10,20 @@ import (
 	"reflect"
 	"regexp"
 
+	"github.com/GuanceCloud/pipeline-go/internal/saferegexp"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+const maxReplaceOutputBytes = saferegexp.DefaultMaxReplaceOutputBytes
+
+// boundedReplaceAllString applies re.ReplaceAllString while rejecting outputs
+// that would exceed maxReplaceOutputBytes before allocating unbounded memory.
+func boundedReplaceAllString(re *regexp.Regexp, src, repl string) (string, bool) {
+	return saferegexp.BoundedReplaceAllString(re, src, repl, maxReplaceOutputBytes)
+}
 
 func ReplaceChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if len(funcExpr.Param) != 3 {
@@ -86,8 +95,13 @@ func Replace(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil //nolint:nilerr
 	}
 
-	newCont := reg.ReplaceAllString(cont, dz)
-	_ = addKey2PtWithVal(ctx.InData(), key, newCont, ast.String, ptinput.KindPtDefault)
+	newCont, ok := boundedReplaceAllString(reg, cont, dz)
+	if !ok {
+		return runtime.NewRunError(ctx, fmt.Sprintf("replace output exceeds max size %d bytes", maxReplaceOutputBytes), funcExpr.NamePos)
+	}
+	if newCont != cont {
+		_ = addKey2PtWithVal(ctx.InData(), key, newCont, ast.String, ptinput.KindPtDefault)
+	}
 
 	return nil
 }

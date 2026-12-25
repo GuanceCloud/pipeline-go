@@ -387,10 +387,16 @@ func (pt *PlPoint) Delete(key string) {
 }
 
 func (pt *PlPoint) RenameKey(from, to string) error {
+	if from == to {
+		return nil
+	}
+
 	if v, ok := pt.fields[from]; ok {
+		delete(pt.tags, to)
 		pt.fields[to] = v
 		delete(pt.fields, from)
 	} else if v, ok := pt.tags[from]; ok {
+		delete(pt.fields, to)
 		pt.tags[to] = v
 		delete(pt.tags, from)
 	} else {
@@ -433,6 +439,10 @@ func (pt *PlPoint) GetPlReferTables() refertable.PlReferTables {
 
 func (pt *PlPoint) SetPtWinPool(w *ptwindow.WindowPool) {
 	pt.ptWindowPool = w
+}
+
+func (pt *PlPoint) GetPtWinPool() *ptwindow.WindowPool {
+	return pt.ptWindowPool
 }
 
 func (pt *PlPoint) PtWinRegister(before, after int, k, v []string) {

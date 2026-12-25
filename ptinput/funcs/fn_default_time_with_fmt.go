@@ -94,7 +94,7 @@ func DefaultTimeWithFmt(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlE
 	}
 
 	if tz != "" {
-		timezone, err = time.LoadLocation(tz)
+		timezone, err = loadLocationCached(tz)
 	}
 
 	if err == nil {

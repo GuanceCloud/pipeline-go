@@ -17,6 +17,11 @@ import (
 	"github.com/antchfx/xmlquery"
 )
 
+const (
+	maxXMLInputBytes  = 4 << 20
+	maxXMLOutputBytes = 4 << 20
+)
+
 func XMLChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if len(funcExpr.Param) != 3 {
 		return runtime.NewRunError(ctx, fmt.Sprintf(
@@ -86,6 +91,10 @@ func XML(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		l.Debug(err)
 		return nil
 	}
+	if len(cont) > maxXMLInputBytes {
+		l.Debugf("xml input exceeds max size %d bytes", maxXMLInputBytes)
+		return nil
+	}
 
 	doc, err := xmlquery.Parse(strings.NewReader(cont))
 	if err != nil {
@@ -104,7 +113,13 @@ func XML(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
-	_ = addKey2PtWithVal(ctx.InData(), fieldName, dest.InnerText(),
+	text := dest.InnerText()
+	if len(text) > maxXMLOutputBytes {
+		l.Debugf("xml output exceeds max size %d bytes", maxXMLOutputBytes)
+		return nil
+	}
+
+	_ = addKey2PtWithVal(ctx.InData(), fieldName, text,
 		ast.String, ptinput.KindPtDefault)
 
 	return nil

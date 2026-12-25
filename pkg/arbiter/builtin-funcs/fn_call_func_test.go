@@ -3,11 +3,13 @@ package funcs
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	dffunc "github.com/GuanceCloud/pipeline-go/pkg/arbiter/df-func"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
+
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp/testserver"
 )
 
 func mockDFFunc(w http.ResponseWriter, r *http.Request) {
@@ -30,13 +32,12 @@ func TestCallFunc(t *testing.T) {
 	cases := []ProgCase{}
 	cases = append(cases, cCallFunc.Progs...)
 
-	server := httptest.NewServer(http.HandlerFunc(mockDFFunc))
-	defer server.Close()
+	server := testserver.Start(t, arbiterhttp.DFFunc, http.HandlerFunc(mockDFFunc))
 
 	for _, tc := range cases {
 		t.Run(tc.Name, func(t *testing.T) {
 			runCase(t, tc, map[runtimev2.TaskP]any{
-				PCallFunc: dffunc.NewDFFunc(server.URL),
+				PCallFunc: dffunc.NewDFFunc(server),
 			})
 		})
 	}

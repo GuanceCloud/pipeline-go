@@ -98,7 +98,7 @@ Function examples:
 
 ## `b64enc` {#fn-b64enc}
 
-Function prototype: `fn b64enc(data: str) -> (str, bool)`
+Function prototype: `fn b64enc(data: str) -> str`
 
 Function description: Base64 encoding.
 
@@ -110,7 +110,6 @@ Function parameters:
 Function returns:
 
 - `str`: The encoded string.
-- `bool`: Whether encoding is successful.
 
 
 Function examples:
@@ -185,7 +184,7 @@ Function examples:
     Standard output:
 
     ```txt
-    {"detail":{"exeception":"TypeError(\"echo() missing 1 required positional argument: 'arg_1'\")"},"error":"call function failed, api status code 599","message":"Func task failed","ok":false,"reason":"EFuncFailed"}
+    {"detail":{"exception":"TypeError(\"echo() missing 1 required positional argument: 'arg_1'\")"},"error":"call function failed, api status code 599","message":"Func task failed","ok":false,"reason":"EFuncFailed"}
     ```
 
     
@@ -629,7 +628,7 @@ Function examples:
 
 ## `dump_json` {#fn-dump_json}
 
-Function prototype: `fn dump_json(v: str, indent: str = "") -> (str, bool)`
+Function prototype: `fn dump_json(v: bool|int|float|str|list|map, indent: str = "") -> (str, bool)`
 
 Function description: Returns the JSON encoding of v.
 
@@ -2378,7 +2377,7 @@ Function examples:
 
 ## `value_type` {#fn-value_type}
 
-Function prototype: `fn value_type(val: str) -> str`
+Function prototype: `fn value_type(val: bool|int|float|str|list|map) -> str`
 
 Function description: Returns the type of the value.
 

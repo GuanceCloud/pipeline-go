@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	funcs "github.com/GuanceCloud/pipeline-go/pkg/arbiter/builtin-funcs"
 )
@@ -329,28 +330,19 @@ func makeSnippet(text, query string, maxLen int) string {
 		return ""
 	}
 
-	lowerText := strings.ToLower(text)
-	lowerQuery := strings.ToLower(query)
-	idx := strings.Index(lowerText, lowerQuery)
-	if idx < 0 {
-		idx = 0
-	}
+	lower := strings.ToLower(text)
+	idx := max(0, strings.Index(lower, strings.ToLower(query)))
+	match := utf8.RuneCountInString(lower[:idx])
+	runes := []rune(text)
+	start := max(0, match-maxLen/3)
+	end := min(len(runes), start+maxLen)
 
-	start := idx - maxLen/3
-	if start < 0 {
-		start = 0
-	}
-	end := start + maxLen
-	if end > len(text) {
-		end = len(text)
-	}
-
-	snippet := strings.TrimSpace(text[start:end])
+	snippet := strings.TrimSpace(string(runes[start:end]))
 	snippet = strings.Join(strings.FieldsFunc(snippet, unicode.IsSpace), " ")
 	if start > 0 {
 		snippet = "..." + snippet
 	}
-	if end < len(text) {
+	if end < len(runes) {
 		snippet += "..."
 	}
 	return snippet

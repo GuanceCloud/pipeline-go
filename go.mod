@@ -5,12 +5,11 @@ go 1.26
 require (
 	github.com/DataDog/datadog-agent/pkg/obfuscate v0.47.1
 	github.com/GuanceCloud/cliutils v1.1.22-0.20260326081525-39733a0223bf
-	github.com/GuanceCloud/grok v1.1.5-0.20260617045039-38219b0a7154
-	github.com/GuanceCloud/platypus v0.3.5-0.20260529080946-6085d331d151
+	github.com/GuanceCloud/grok v1.1.5-0.20261225065517-0a0995848c61
+	github.com/GuanceCloud/platypus v0.3.5-0.20261225073009-b4f7e3e96f56
 	github.com/antchfx/xmlquery v1.3.18
 	github.com/araddon/dateparse v0.0.0-20201001162425-8aadafed4dc4
 	github.com/avast/retry-go v3.0.0+incompatible
-	github.com/dgraph-io/ristretto v0.2.0
 	github.com/goccy/go-json v0.10.3
 	github.com/influxdata/influxdb1-client v0.0.0-20220302092344-a9ab5670611c
 	github.com/ip2location/ip2location-go v8.3.0+incompatible
@@ -41,6 +40,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.2.0 // indirect
 	github.com/chenzhuoyu/base64x v0.0.0-20221115062448-fe3a3abad311 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
+	github.com/dgryski/go-farm v0.0.0-20200201041132-a6ae2369ad13 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/gin-contrib/sse v0.1.0 // indirect
 	github.com/gin-gonic/gin v1.9.0 // indirect

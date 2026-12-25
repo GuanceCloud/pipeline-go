@@ -255,11 +255,14 @@ grok(_, "%{NOTSPACE:client_ip} %{NOTSPACE:http_ident} %{NOTSPACE:http_auth} \\[%
 		if info.PatternHash == 0 {
 			t.Fatal("expected pattern hash")
 		}
-		if info.Path == "" {
-			t.Fatal("expected path")
+		if info.Path != "regexp" {
+			t.Fatalf("expected regexp path, got %q", info.Path)
 		}
-		if info.WorkUnits <= 0 {
-			t.Fatalf("expected positive work units, got %d", info.WorkUnits)
+		if info.FallbackReason != "none" {
+			t.Fatalf("expected none fallback reason, got %q", info.FallbackReason)
+		}
+		if info.WorkUnits != 0 {
+			t.Fatalf("expected zero work units on pure regexp path, got %d", info.WorkUnits)
 		}
 		if info.Cost <= 0 {
 			t.Fatalf("expected positive cost, got %s", info.Cost)

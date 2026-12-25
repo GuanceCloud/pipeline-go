@@ -31,6 +31,10 @@ func (pt *Pt) SetPtWinPool(w *ptwindow.WindowPool) {
 	pt.ptWindowPool = w
 }
 
+func (pt *Pt) GetPtWinPool() *ptwindow.WindowPool {
+	return pt.ptWindowPool
+}
+
 func (pt *Pt) PtWinRegister(before, after int, k, v []string) {
 	if len(k) != len(v) || len(k) == 0 {
 		return

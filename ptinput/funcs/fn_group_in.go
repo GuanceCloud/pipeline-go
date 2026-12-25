@@ -89,7 +89,7 @@ func GroupIn(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			dtype = ast.String
 		case ast.TypeBoolLiteral:
 			val = value.BoolLiteral().Val
-			dtype = ast.String
+			dtype = ast.Bool
 		default:
 			return nil
 		}

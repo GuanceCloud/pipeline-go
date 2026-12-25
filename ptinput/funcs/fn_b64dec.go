@@ -57,6 +57,10 @@ func B64dec(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		l.Debugf("key `%s` has value not of type string, ignored", key)
 		return nil
 	}
+	const maxBase64OutputBytes = 16 << 20
+	if base64.StdEncoding.DecodedLen(len(cont)) > maxBase64OutputBytes {
+		return runtime.NewRunError(ctx, fmt.Sprintf("b64dec output exceeds max size %d bytes", maxBase64OutputBytes), funcExpr.NamePos)
+	}
 	res, err := base64.StdEncoding.DecodeString(cont)
 	if err != nil {
 		return runtime.NewRunError(ctx, err.Error(), funcExpr.NamePos)

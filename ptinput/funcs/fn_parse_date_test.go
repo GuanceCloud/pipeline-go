@@ -277,3 +277,18 @@ parse_date(key="time", yy=year, MM=month, dd=day, hh=hour, mm=min, ss=sec, zone=
 		})
 	}
 }
+
+func TestParseDateZeroArgsAndNilKeyNoPanic(t *testing.T) {
+	if _, err := getKeyName(nil); err == nil {
+		t.Fatal("expected error for getKeyName(nil)")
+	}
+
+	for _, script := range []string{
+		`parse_date()`,
+		`parse_date(yy="2020")`,
+	} {
+		if _, err := NewTestingRunner(script); err == nil {
+			t.Fatalf("expected compile error for %q, got nil", script)
+		}
+	}
+}

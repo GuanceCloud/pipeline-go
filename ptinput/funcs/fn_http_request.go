@@ -2,6 +2,8 @@ package funcs
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -9,25 +11,113 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/goccy/go-json"
 
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
 
-var defaultTransport http.RoundTripper = &http.Transport{
-	DialContext: ((&net.Dialer{
+const defaultMaxHTTPRespBodySize int64 = 10 << 20 // 10 MiB
+
+var (
+	baseDialer = &net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
-	}).DialContext),
-	MaxIdleConns:          100,
-	IdleConnTimeout:       90 * time.Second,
-	TLSHandshakeTimeout:   10 * time.Second,
-	ExpectContinueTimeout: 1 * time.Second,
+	}
+	defaultTransport http.RoundTripper = &http.Transport{
+		DialContext:           policyDialContext,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+)
+
+func isInternalIP(ip net.IP) bool {
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified()
+}
+
+// policyDialContext enforces gNetFilterPolicy on the exact IP dialed,
+// preventing DNS rebinding and dual-record SSRF bypasses.
+func policyDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	policy := gNetFilterPolicy.Load()
+	if policy == nil || (!policy.disableInternal && len(policy.cidrsWhitelist) == 0 && len(policy.hostWhitelist) == 0) {
+		return baseDialer.DialContext(ctx, network, addr)
+	}
+
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, allowed := range policy.hostWhitelist {
+		if host == allowed {
+			return baseDialer.DialContext(ctx, network, addr)
+		}
+	}
+
+	var ips []net.IP
+	if parsed := net.ParseIP(host); parsed != nil {
+		ips = []net.IP{parsed}
+	} else {
+		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(resolved) == 0 {
+			return nil, fmt.Errorf("dial target %q blocked: dns resolution failed", host)
+		}
+		ips = make([]net.IP, 0, len(resolved))
+		for _, ipAddr := range resolved {
+			ips = append(ips, ipAddr.IP)
+		}
+	}
+
+	var allowedIPs []net.IP
+	if len(policy.cidrsWhitelist) > 0 {
+		for _, ip := range ips {
+			for _, cidr := range policy.cidrsWhitelist {
+				if _, ipNet, err := net.ParseCIDR(cidr); err == nil && ipNet != nil && ipNet.Contains(ip) {
+					allowedIPs = append(allowedIPs, ip)
+					break
+				}
+			}
+		}
+		if len(allowedIPs) == 0 {
+			return nil, fmt.Errorf("dial target %q blocked by net filter policy", host)
+		}
+	} else if len(policy.hostWhitelist) > 0 {
+		return nil, fmt.Errorf("dial target %q blocked by net filter policy", host)
+	} else if policy.disableInternal {
+		for _, ip := range ips {
+			if isInternalIP(ip) {
+				return nil, fmt.Errorf("dial target %q blocked: internal ip %s", host, ip.String())
+			}
+		}
+		allowedIPs = ips
+	} else {
+		allowedIPs = ips
+	}
+
+	var lastErr error
+	for _, ip := range allowedIPs {
+		conn, err := baseDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("dial target %q blocked by net filter policy", host)
 }
 
 type netFilterPolicy struct {
@@ -74,7 +164,7 @@ func requestURLBlocked(target string) bool {
 	return filterURL(target, policy.disableInternal, policy.cidrsWhitelist, policy.hostWhitelist)
 }
 
-func filterHost(host string, disableInternal bool, cidrsWhite []string, hostWhite []string) bool {
+func filterHost(host string, disableInternal bool, cidrsWhite, hostWhite []string, lookup func(string) ([]net.IP, error)) bool {
 	// host whitelist
 	for i := range hostWhite {
 		if host == hostWhite[i] {
@@ -85,7 +175,7 @@ func filterHost(host string, disableInternal bool, cidrsWhite []string, hostWhit
 	var ips []net.IP
 	if len(cidrsWhite) > 0 || disableInternal {
 		var err error
-		if ips, err = net.LookupIP(host); err != nil {
+		if ips, err = lookup(host); err != nil {
 			return true
 		}
 	}
@@ -110,11 +200,7 @@ func filterHost(host string, disableInternal bool, cidrsWhite []string, hostWhit
 	// disable internal netwrok
 	if disableInternal {
 		for _, ip := range ips {
-			if ip.IsLoopback() ||
-				ip.IsPrivate() ||
-				ip.IsLinkLocalUnicast() ||
-				ip.IsLinkLocalMulticast() ||
-				ip.IsUnspecified() {
+			if isInternalIP(ip) {
 				return true
 			}
 		}
@@ -124,6 +210,10 @@ func filterHost(host string, disableInternal bool, cidrsWhite []string, hostWhit
 }
 
 func filterURL(urlStr string, disable bool, cidrs, hosts []string) bool {
+	return filterURLWithLookup(urlStr, disable, cidrs, hosts, net.LookupIP)
+}
+
+func filterURLWithLookup(urlStr string, disable bool, cidrs, hosts []string, lookup func(string) ([]net.IP, error)) bool {
 	urlP, err := url.Parse(urlStr)
 	if err != nil || urlP == nil {
 		return true
@@ -132,8 +222,11 @@ func filterURL(urlStr string, disable bool, cidrs, hosts []string) bool {
 	if urlP.Scheme != "http" && urlP.Scheme != "https" {
 		return true
 	}
+	if urlP.Hostname() == "" {
+		return true
+	}
 
-	return filterHost(urlP.Hostname(), disable, cidrs, hosts)
+	return filterHost(urlP.Hostname(), disable, cidrs, hosts, lookup)
 }
 
 func HTTPRequestChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
@@ -217,12 +310,25 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	// Send HTTP request
+	reqCtx, cancel := httpRequestContext(ctx, time.Duration(10)*time.Second)
+	defer cancel()
+
 	client := &http.Client{
 		Transport: defaultTransport,
 		Timeout:   time.Duration(10) * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if req == nil || req.URL == nil || requestURLBlocked(req.URL.String()) {
+				return fmt.Errorf("redirect target blocked by net filter policy")
+			}
+			arbiterhttp.StripSensitiveHeadersOnCrossOriginRedirect(req, via)
+			return nil
+		},
 	}
 
-	req, errR := http.NewRequest(method.(string), url.(string), reqBody)
+	req, errR := http.NewRequestWithContext(reqCtx, method.(string), url.(string), reqBody)
 	if errR != nil {
 		ctx.Regs.ReturnAppend(nil, ast.Nil)
 		return nil
@@ -237,25 +343,79 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	resp, errR := client.Do(req)
 	if errR != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		ctx.Regs.ReturnAppend(nil, ast.Nil)
 		return nil
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
-	body, errR := io.ReadAll(resp.Body)
+	body, errR := io.ReadAll(io.LimitReader(resp.Body, defaultMaxHTTPRespBodySize))
 	if errR != nil {
 		ctx.Regs.ReturnAppend(nil, ast.Nil)
 		return nil
 	}
 
 	respData := map[string]interface{}{
-		prefix + "status_code": resp.StatusCode,
+		prefix + "status_code": int64(resp.StatusCode),
 		prefix + "body":        string(body),
 	}
 	ctx.Regs.ReturnAppend(respData, ast.Map)
 
 	return nil
+}
+
+func httpRequestContext(task *runtime.Task, timeout time.Duration) (context.Context, context.CancelFunc) {
+	base := context.Background()
+	sig := task.Signal()
+	if sig != nil {
+		if ctxSig, ok := sig.(context.Context); ok {
+			base = ctxSig
+		} else if ctxProvider, ok := sig.(interface{ Context() context.Context }); ok {
+			if c := ctxProvider.Context(); c != nil {
+				base = c
+			}
+		}
+	}
+
+	reqCtx, cancel := context.WithTimeout(base, timeout)
+	if sig == nil {
+		return reqCtx, cancel
+	}
+
+	if sig.ExitSignal() {
+		cancel()
+		return reqCtx, cancel
+	}
+
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-reqCtx.Done():
+				return
+			case <-ticker.C:
+				if sig.ExitSignal() {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	var once sync.Once
+	return reqCtx, func() {
+		once.Do(func() {
+			close(done)
+			cancel()
+		})
+	}
 }
 
 func buildBody(val any) io.Reader {

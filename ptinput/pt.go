@@ -7,7 +7,8 @@ package ptinput
 
 import (
 	"fmt"
-	"sync"
+	"reflect"
+	"strconv"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/point"
@@ -18,40 +19,117 @@ import (
 	"github.com/GuanceCloud/pipeline-go/ptinput/refertable"
 	"github.com/GuanceCloud/pipeline-go/ptinput/utils"
 	"github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 	"github.com/goccy/go-json"
 	"github.com/spf13/cast"
 )
 
-var pointCompositeMu sync.Mutex
+// FastVMPoint is an optional zero-boxing extension implemented by *PointView
+// and *Pt so Tier 1 Register VM builtins read and write scalar fields without
+// boxing values into any.
+// Callers must pass scalar vm.Value kinds (Nil/Bool/Int/Float/String) to SetVMValue;
+// container values (List/Map) should be normalized or passed via PlInputPt.Set/SetTag.
+type FastVMPoint interface {
+	PlInputPt
+	GetVMValue(key string) (vm.Value, bool)
+	SetVMValue(key string, val vm.Value, asTag bool) bool
+	DeleteKey(key string)
+}
+
+var _ FastVMPoint = (*Pt)(nil)
 
 func pointAnyRaw(x any) (any, error) {
-	pointCompositeMu.Lock()
-	defer pointCompositeMu.Unlock()
-
 	anyVal, ok := x.(*point.Field_A)
 	if !ok {
 		return nil, fmt.Errorf("unexpected composite field type %T", x)
 	}
+	if anyVal == nil || anyVal.A == nil {
+		return nil, fmt.Errorf("nil value")
+	}
 
-	old := point.EnableDictField
-	point.EnableDictField = true
-	defer func() { point.EnableDictField = old }()
+	switch anyVal.A.TypeUrl {
+	case point.DictFieldType:
+		var m point.Map
+		if err := m.Unmarshal(anyVal.A.Value); err != nil {
+			return nil, err
+		}
 
-	return point.AnyRaw(anyVal.A)
+		res := make(map[string]any, len(m.Map))
+		for k, v := range m.Map {
+			if v == nil || v.GetX() == nil {
+				res[k] = nil
+				continue
+			}
+			switch v.GetX().(type) {
+			case *point.BasicTypes_I:
+				res[k] = v.GetI()
+			case *point.BasicTypes_U:
+				res[k] = v.GetU()
+			case *point.BasicTypes_F:
+				res[k] = v.GetF()
+			case *point.BasicTypes_B:
+				res[k] = v.GetB()
+			case *point.BasicTypes_D:
+				res[k] = v.GetD()
+			case *point.BasicTypes_S:
+				res[k] = v.GetS()
+			default:
+				return nil, fmt.Errorf("unknown type %q within map", reflect.TypeOf(v.GetX()).String())
+			}
+		}
+		return res, nil
+
+	case point.ArrayFieldType:
+		return point.AnyRaw(anyVal.A)
+
+	default:
+		return nil, fmt.Errorf("unknown type %q", anyVal.A.TypeUrl)
+	}
 }
 
 func normalizePointMapValue(v map[string]any) (any, bool) {
-	pointCompositeMu.Lock()
-	defer pointCompositeMu.Unlock()
-
-	old := point.EnableDictField
-	point.EnableDictField = true
-	defer func() { point.EnableDictField = old }()
-
-	dict, err := point.NewMap(v)
-	if err != nil {
-		return nil, false
+	dict := &point.Map{
+		Map: make(map[string]*point.BasicTypes, len(v)),
 	}
+	for k, elem := range v {
+		switch x := elem.(type) {
+		case int8:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_I{I: int64(x)}}
+		case uint8:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_U{U: uint64(x)}}
+		case int16:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_I{I: int64(x)}}
+		case uint16:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_U{U: uint64(x)}}
+		case int32:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_I{I: int64(x)}}
+		case uint32:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_U{U: uint64(x)}}
+		case int:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_I{I: int64(x)}}
+		case uint:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_U{U: uint64(x)}}
+		case int64:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_I{I: x}}
+		case uint64:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_U{U: x}}
+		case float64:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_F{F: x}}
+		case float32:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_F{F: float64(x)}}
+		case string:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_S{S: x}}
+		case []byte:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_D{D: x}}
+		case bool:
+			dict.Map[k] = &point.BasicTypes{X: &point.BasicTypes_B{B: x}}
+		case nil:
+			dict.Map[k] = nil
+		default:
+			return nil, false
+		}
+	}
+
 	anyVal, err := point.NewAny(dict)
 	if err != nil {
 		return nil, false
@@ -139,6 +217,76 @@ func (pp *Pt) SetTag(k string, v any, dtype ast.DType) bool {
 	return true
 }
 
+type fieldWithS struct {
+	f point.Field
+	v point.Field_S
+}
+
+type fieldWithI struct {
+	f point.Field
+	v point.Field_I
+}
+
+type fieldWithF struct {
+	f point.Field
+	v point.Field_F
+}
+
+type fieldWithB struct {
+	f point.Field
+	v point.Field_B
+}
+
+func newPointField(k string, v any, asTag bool) *point.Field {
+	if point.GetPointPool() == nil {
+		switch val := v.(type) {
+		case string:
+			w := &fieldWithS{
+				f: point.Field{Key: k, IsTag: asTag},
+				v: point.Field_S{S: val},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case int64:
+			w := &fieldWithI{
+				f: point.Field{Key: k},
+				v: point.Field_I{I: val},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case int:
+			w := &fieldWithI{
+				f: point.Field{Key: k},
+				v: point.Field_I{I: int64(val)},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case float64:
+			w := &fieldWithF{
+				f: point.Field{Key: k},
+				v: point.Field_F{F: val},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case bool:
+			w := &fieldWithB{
+				f: point.Field{Key: k},
+				v: point.Field_B{B: val},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		}
+	}
+
+	kv := point.NewKV(k, v)
+	if asTag {
+		if _, ok := kv.Val.(*point.Field_S); ok {
+			kv.IsTag = true
+		}
+	}
+	return kv
+}
+
 func (pp *Pt) _set(k string, v any, asTag bool, asField bool) {
 	// replace high level
 	kvs := pp.pt.KVs()
@@ -156,24 +304,273 @@ func (pp *Pt) _set(k string, v any, asTag bool, asField bool) {
 	}
 
 	if asTag {
-		v, _ = normalVal(v, true, false)
-	} else if normalized, ok := normalizePointFieldValue(v); ok {
-		v = normalized
+		if _, ok := v.(string); !ok {
+			v, _ = normalVal(v, true, false)
+		}
 	} else {
-		v, _ = normalVal(v, false, false)
+		switch v.(type) {
+		case string, int64, float64, bool:
+			// already normalized scalar
+		default:
+			if normalized, ok := normalizePointFieldValue(v); ok {
+				v = normalized
+			} else {
+				v, _ = normalVal(v, false, false)
+			}
+		}
 	}
 
-	kv := point.NewKV(k, v, point.WithKVTagSet(asTag))
 	if idx >= 0 {
-		kvs[idx] = kv
-	} else {
-		kvs = append(kvs, kv)
+		existing := kvs[idx]
+		if existing.IsTag == asTag {
+			switch val := v.(type) {
+			case string:
+				if f, ok := existing.Val.(*point.Field_S); ok {
+					f.S = val
+					existing.Type = point.UNSPECIFIED
+					existing.Unit = ""
+					existing.Description = ""
+					return
+				}
+			case int64:
+				if f, ok := existing.Val.(*point.Field_I); ok {
+					f.I = val
+					existing.Type = point.UNSPECIFIED
+					existing.Unit = ""
+					existing.Description = ""
+					return
+				}
+			case float64:
+				if f, ok := existing.Val.(*point.Field_F); ok {
+					f.F = val
+					existing.Type = point.UNSPECIFIED
+					existing.Unit = ""
+					existing.Description = ""
+					return
+				}
+			case bool:
+				if f, ok := existing.Val.(*point.Field_B); ok {
+					f.B = val
+					existing.Type = point.UNSPECIFIED
+					existing.Unit = ""
+					existing.Description = ""
+					return
+				}
+			}
+		}
+		kvs[idx] = newPointField(k, v, asTag)
+		return
 	}
+
+	kvs = append(kvs, newPointField(k, v, asTag))
 	pp.pt.PBPoint().Fields = kvs
 }
 
 func (pp *Pt) Delete(k string) {
 	pp.pt.Del(k)
+}
+
+func (pp *Pt) DeleteKey(k string) {
+	pp.pt.Del(k)
+}
+
+func (pp *Pt) GetVMValue(k string) (vm.Value, bool) {
+	kv := pp.pt.KVs().Get(k)
+	if kv == nil {
+		return vm.Value{}, false
+	}
+	return kvToVMValue(kv), true
+}
+
+func (pp *Pt) SetVMValue(k string, v vm.Value, asTag bool) bool {
+	kvs := pp.pt.KVs()
+	idx := -1
+	existAsTag := false
+	for i, kv := range kvs {
+		if kv.Key == k {
+			idx = i
+			existAsTag = kv.IsTag
+			break
+		}
+	}
+	if existAsTag {
+		asTag = true
+	}
+	if asTag && v.Kind != vm.KindString {
+		v = vm.StringValue(vmValueToTagString(v))
+	}
+	if idx >= 0 {
+		if updatePointFieldVM(kvs[idx], v, asTag) {
+			return true
+		}
+		kvs[idx] = newPointFieldVM(k, v, asTag)
+		return true
+	}
+	kvs = append(kvs, newPointFieldVM(k, v, asTag))
+	pp.pt.PBPoint().Fields = kvs
+	return true
+}
+
+func kvToVMValue(kv *point.Field) vm.Value {
+	if kv == nil {
+		return vm.NilValue()
+	}
+	switch kv.Val.(type) {
+	case *point.Field_S:
+		return vm.StringValue(kv.GetS())
+	case *point.Field_I:
+		return vm.IntValue(kv.GetI())
+	case *point.Field_U:
+		return vm.IntValue(int64(kv.GetU()))
+	case *point.Field_F:
+		return vm.FloatValue(kv.GetF())
+	case *point.Field_B:
+		return vm.BoolValue(kv.GetB())
+	case *point.Field_D:
+		return vm.StringValue(string(kv.GetD()))
+	case *point.Field_A:
+		v, dt := getVal(kv, false)
+		if dt == ast.String {
+			if s, ok := v.(string); ok {
+				return vm.StringValue(s)
+			}
+		}
+		return vm.NilValue()
+	default:
+		return vm.NilValue()
+	}
+}
+
+func vmValueToTagString(v vm.Value) string {
+	switch v.Kind {
+	case vm.KindString:
+		return v.Str
+	case vm.KindInt:
+		return strconv.FormatInt(v.Int(), 10)
+	case vm.KindFloat:
+		return strconv.FormatFloat(v.Float(), 'f', -1, 64)
+	case vm.KindBool:
+		return strconv.FormatBool(v.Bool())
+	default:
+		return ""
+	}
+}
+
+func vmValueToAny(v vm.Value) (any, ast.DType) {
+	switch v.Kind {
+	case vm.KindString:
+		return v.Str, ast.String
+	case vm.KindInt:
+		return v.Int(), ast.Int
+	case vm.KindFloat:
+		return v.Float(), ast.Float
+	case vm.KindBool:
+		return v.Bool(), ast.Bool
+	case vm.KindNil, vm.KindUnbound:
+		return nil, ast.Nil
+	case vm.KindVoid:
+		return nil, ast.Void
+	default:
+		return nil, ast.Nil
+	}
+}
+
+func updatePointFieldVM(existing *point.Field, v vm.Value, asTag bool) bool {
+	if existing == nil || existing.IsTag != asTag {
+		return false
+	}
+	switch v.Kind {
+	case vm.KindString:
+		if f, ok := existing.Val.(*point.Field_S); ok {
+			f.S = v.Str
+			existing.Type = point.UNSPECIFIED
+			existing.Unit = ""
+			existing.Description = ""
+			return true
+		}
+	case vm.KindInt:
+		if f, ok := existing.Val.(*point.Field_I); ok {
+			f.I = v.Int()
+			existing.Type = point.UNSPECIFIED
+			existing.Unit = ""
+			existing.Description = ""
+			return true
+		}
+	case vm.KindFloat:
+		if f, ok := existing.Val.(*point.Field_F); ok {
+			f.F = v.Float()
+			existing.Type = point.UNSPECIFIED
+			existing.Unit = ""
+			existing.Description = ""
+			return true
+		}
+	case vm.KindBool:
+		if f, ok := existing.Val.(*point.Field_B); ok {
+			f.B = v.Bool()
+			existing.Type = point.UNSPECIFIED
+			existing.Unit = ""
+			existing.Description = ""
+			return true
+		}
+	}
+	return false
+}
+
+func newPointFieldVM(k string, v vm.Value, asTag bool) *point.Field {
+	if asTag && v.Kind != vm.KindString {
+		v = vm.StringValue(vmValueToTagString(v))
+	}
+	if point.GetPointPool() == nil {
+		switch v.Kind {
+		case vm.KindString:
+			w := &fieldWithS{
+				f: point.Field{Key: k, IsTag: asTag},
+				v: point.Field_S{S: v.Str},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case vm.KindInt:
+			w := &fieldWithI{
+				f: point.Field{Key: k},
+				v: point.Field_I{I: v.Int()},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case vm.KindFloat:
+			w := &fieldWithF{
+				f: point.Field{Key: k},
+				v: point.Field_F{F: v.Float()},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case vm.KindBool:
+			w := &fieldWithB{
+				f: point.Field{Key: k},
+				v: point.Field_B{B: v.Bool()},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case vm.KindNil, vm.KindVoid, vm.KindUnbound:
+			return point.NewKV(k, nil)
+		}
+	}
+
+	switch v.Kind {
+	case vm.KindString:
+		kv := point.NewKV(k, v.Str)
+		if asTag {
+			kv.IsTag = true
+		}
+		return kv
+	case vm.KindInt:
+		return point.NewKV(k, v.Int())
+	case vm.KindFloat:
+		return point.NewKV(k, v.Float())
+	case vm.KindBool:
+		return point.NewKV(k, v.Bool())
+	default:
+		return point.NewKV(k, nil)
+	}
 }
 
 func (pp *Pt) RenameKey(from, to string) error {
@@ -387,7 +784,25 @@ func normalVal(v any, conv2Str bool, allowComposite bool) (any, ast.DType) {
 
 func Conv2String(v any, dtype ast.DType) (string, error) {
 	switch dtype { //nolint:exhaustive
-	case ast.Int, ast.Float, ast.Bool, ast.String:
+	case ast.String:
+		if s, ok := v.(string); ok {
+			return s, nil
+		}
+		return cast.ToString(v), nil
+	case ast.Int:
+		if i, ok := v.(int64); ok {
+			return strconv.FormatInt(i, 10), nil
+		}
+		return cast.ToString(v), nil
+	case ast.Float:
+		if f, ok := v.(float64); ok {
+			return strconv.FormatFloat(f, 'f', -1, 64), nil
+		}
+		return cast.ToString(v), nil
+	case ast.Bool:
+		if b, ok := v.(bool); ok {
+			return strconv.FormatBool(b), nil
+		}
 		return cast.ToString(v), nil
 	case ast.List, ast.Map:
 		res, err := json.Marshal(v)
@@ -402,9 +817,15 @@ func Conv2String(v any, dtype ast.DType) (string, error) {
 func NewPlPt(cat point.Category, name string,
 	tags map[string]string, fields map[string]any, ptTime time.Time,
 ) PlInputPt {
-	kvs := point.NewKVs(fields)
+	kvs := make(point.KVs, 0, len(tags)+len(fields))
 	for k, v := range tags {
-		kvs = kvs.SetTag(k, v)
+		kvs = append(kvs, newPointField(k, v, true))
+	}
+	for k, v := range fields {
+		if _, isTag := tags[k]; isTag {
+			continue
+		}
+		kvs = append(kvs, newPointField(k, v, false))
 	}
 
 	opt := utils.PtCatOption(cat)

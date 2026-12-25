@@ -7,6 +7,7 @@ package funcs
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/GuanceCloud/grok"
@@ -15,6 +16,49 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+const maxPooledGrokBufCap = 256
+
+var (
+	grokStrBufPool = sync.Pool{New: func() any { s := make([]string, 0, 16); return &s }}
+	grokAnyBufPool = sync.Pool{New: func() any { s := make([]any, 0, 16); return &s }}
+)
+
+func acquireGrokStrBuf() (*[]string, []string) {
+	p, _ := grokStrBufPool.Get().(*[]string)
+	if p == nil {
+		return nil, nil
+	}
+	return p, (*p)[:0]
+}
+
+func releaseGrokStrBuf(p *[]string, s []string) {
+	for i := range s {
+		s[i] = ""
+	}
+	if p != nil && cap(s) <= maxPooledGrokBufCap {
+		*p = s[:0]
+		grokStrBufPool.Put(p)
+	}
+}
+
+func acquireGrokAnyBuf() (*[]any, []any) {
+	p, _ := grokAnyBufPool.Get().(*[]any)
+	if p == nil {
+		return nil, nil
+	}
+	return p, (*p)[:0]
+}
+
+func releaseGrokAnyBuf(p *[]any, s []any) {
+	for i := range s {
+		s[i] = nil
+	}
+	if p != nil && cap(s) <= maxPooledGrokBufCap {
+		*p = s[:0]
+		grokAnyBufPool.Put(p)
+	}
+}
 
 func GrokChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if funcExpr.Grok != nil {
@@ -97,24 +141,27 @@ func Grok(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	if grokRe.WithTypeInfo() {
+		bufPtr, buf := acquireGrokAnyBuf()
 		var result []any
 		if observer != nil {
 			var meta grok.RunMeta
-			result, err = grokRe.RunWithTypeInfoWithMeta(val, trimSpace, &meta)
+			result, err = grokRe.RunWithTypeInfoToWithMeta(val, trimSpace, buf, &meta)
 			observeGrokRun(observer, ctx.Name(), funcExpr.NamePos.Ln, funcExpr.NamePos.Col, meta, start)
 		} else {
-			result, err = grokRe.RunWithTypeInfo(val, trimSpace)
+			result, err = grokRe.RunWithTypeInfoTo(val, trimSpace, buf)
 		}
 		if err != nil {
+			releaseGrokAnyBuf(bufPtr, buf)
 			ctx.Regs.ReturnAppend(false, ast.Bool)
 			return nil
 		}
-		for i, name := range grokRe.MatchNames() {
+		for i, v := range result {
+			name := grokRe.MatchName(i)
 			var dtype ast.DType
-			if result[i] == nil {
+			if v == nil {
 				dtype = ast.Nil
 			} else {
-				switch result[i].(type) {
+				switch v.(type) {
 				case int64:
 					dtype = ast.Int
 				case float64:
@@ -127,30 +174,37 @@ func Grok(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 					continue
 				}
 			}
-			if ok := addKey2PtWithVal(ctx.InData(), name, result[i], dtype, ptinput.KindPtDefault); !ok {
+			if ok := addKey2PtWithVal(ctx.InData(), name, v, dtype, ptinput.KindPtDefault); !ok {
+				releaseGrokAnyBuf(bufPtr, result)
 				ctx.Regs.ReturnAppend(false, ast.Bool)
 				return nil
 			}
 		}
+		releaseGrokAnyBuf(bufPtr, result)
 	} else {
+		bufPtr, buf := acquireGrokStrBuf()
 		var result []string
 		if observer != nil {
 			var meta grok.RunMeta
-			result, err = grokRe.RunWithMeta(val, trimSpace, &meta)
+			result, err = grokRe.RunToWithMeta(val, trimSpace, buf, &meta)
 			observeGrokRun(observer, ctx.Name(), funcExpr.NamePos.Ln, funcExpr.NamePos.Col, meta, start)
 		} else {
-			result, err = grokRe.Run(val, trimSpace)
+			result, err = grokRe.RunTo(val, trimSpace, buf)
 		}
 		if err != nil {
+			releaseGrokStrBuf(bufPtr, buf)
 			ctx.Regs.ReturnAppend(false, ast.Bool)
 			return nil
 		}
-		for i, name := range grokRe.MatchNames() {
-			if ok := addKey2PtWithVal(ctx.InData(), name, result[i], ast.String, ptinput.KindPtDefault); !ok {
+		for i, v := range result {
+			name := grokRe.MatchName(i)
+			if ok := addKey2PtWithVal(ctx.InData(), name, v, ast.String, ptinput.KindPtDefault); !ok {
+				releaseGrokStrBuf(bufPtr, result)
 				ctx.Regs.ReturnAppend(false, ast.Bool)
 				return nil
 			}
 		}
+		releaseGrokStrBuf(bufPtr, result)
 	}
 
 	ctx.Regs.ReturnAppend(true, ast.Bool)

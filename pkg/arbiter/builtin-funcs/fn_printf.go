@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
@@ -33,15 +34,10 @@ func FnPrintfCheck(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 }
 
 func FnPrintf(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
-	var stdout io.Writer
-	if v, ok := ctx.PValue(PStdout); !ok {
+	v, _ := ctx.PValue(PStdout)
+	stdout, ok := v.(io.Writer)
+	if !ok || isNilContextValue(stdout) {
 		return nil
-	} else {
-		if v, ok := v.(io.Writer); ok {
-			stdout = v
-		} else {
-			return nil
-		}
 	}
 
 	format, err := runtimev2.GetParamString(ctx, expr, FnPrintfDesc.Params, 0)
@@ -54,28 +50,33 @@ func FnPrintf(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
+	if len(args) == 0 && !strings.Contains(format, "%") {
+		_, _ = io.WriteString(stdout, format)
+		return nil
+	}
+
 	newArgs := convFmtArgs(args)
-	s := fmt.Sprintf(format, newArgs...)
-	_, _ = stdout.Write([]byte(s))
+	_, _ = fmt.Fprintf(stdout, format, newArgs...)
 
 	return nil
 }
 
 func convFmtArgs(args []any) []any {
-	newArgs := make([]any, len(args))
+	var newArgs []any
 	for i := range args {
-		r := args[i]
 		switch v := args[i].(type) {
-		case map[string]any:
+		case map[string]any, []any:
 			if val, err := json.Marshal(v); err == nil {
-				r = string(val)
-			}
-		case []any:
-			if val, err := json.Marshal(v); err == nil {
-				r = string(val)
+				if newArgs == nil {
+					newArgs = make([]any, len(args))
+					copy(newArgs, args)
+				}
+				newArgs[i] = string(val)
 			}
 		}
-		newArgs[i] = r
+	}
+	if newArgs == nil {
+		return args
 	}
 	return newArgs
 }

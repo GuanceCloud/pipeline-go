@@ -20,7 +20,7 @@ func CastChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			"func `%s' expected 2 args", funcExpr.Name), funcExpr.NamePos)
 	}
 	if _, err := getKeyName(funcExpr.Param[0]); err != nil {
-		return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[1].StartPos())
+		return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[0].StartPos())
 	}
 
 	switch funcExpr.Param[1].NodeType { //nolint:exhaustive

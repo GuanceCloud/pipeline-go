@@ -32,8 +32,6 @@ func StrfmtChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError
 }
 
 func Strfmt(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
-	outdata := make([]interface{}, 0)
-
 	if len(funcExpr.Param) < 2 {
 		return runtime.NewRunError(ctx, fmt.Sprintf(
 			"func `%s' expected more than 2 args", funcExpr.Name), funcExpr.NamePos)
@@ -55,6 +53,7 @@ func Strfmt(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			funcExpr.Param[1].NodeType), funcExpr.Param[1].StartPos())
 	}
 
+	outdata := make([]interface{}, 0, len(funcExpr.Param)-2)
 	for i := 2; i < len(funcExpr.Param); i++ {
 		v, _, _ := runtime.RunStmt(ctx, funcExpr.Param[i])
 		outdata = append(outdata, v)

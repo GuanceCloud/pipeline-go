@@ -9,6 +9,7 @@ package offload
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,13 +23,28 @@ import (
 const DKRcv = "datakit-http"
 
 func sendReq(req *http.Request, cli *http.Client) (resp *http.Response, err error) {
+	attempt := req
 	if err := retry.Do(
 		func() error {
-			resp, err = cli.Do(req)
+			if attempt == nil {
+				attempt = req.Clone(req.Context())
+				if req.Body != nil && req.Body != http.NoBody {
+					if req.GetBody == nil {
+						return retry.Unrecoverable(fmt.Errorf("cannot replay request body"))
+					}
+					attempt.Body, err = req.GetBody()
+					if err != nil {
+						return retry.Unrecoverable(err)
+					}
+				}
+			}
+			resp, err = cli.Do(attempt)
+			attempt = nil
 			if err != nil {
 				return err
 			}
 			if resp.StatusCode/100 == 5 { // server-side error
+				drainAndClose(resp.Body)
 				return fmt.Errorf("doSendReq: %s", resp.Status)
 			}
 			return nil
@@ -40,10 +56,17 @@ func sendReq(req *http.Request, cli *http.Client) (resp *http.Response, err erro
 			l.Warnf("on %dth retry, error: %s", n, err)
 		}),
 	); err != nil {
-		return resp, err
+		return nil, err
 	}
 
-	return resp, err
+	return resp, nil
+}
+
+const maxDrainBodyBytes = 1 << 20
+
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBodyBytes))
+	_ = body.Close()
 }
 
 type DKRecver struct {
@@ -58,12 +81,26 @@ type DKRecver struct {
 func NewDKRecver(addresses []string) (*DKRecver, error) {
 	receiver := &DKRecver{
 		httpCli: &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				if req == nil || req.URL == nil {
+					return fmt.Errorf("invalid redirect target")
+				}
+				if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+					return fmt.Errorf("unsupported redirect scheme: %s", req.URL.Scheme)
+				}
+				return nil
+			},
 			Transport: &http.Transport{
 				DialContext: (&net.Dialer{
 					Timeout:   time.Second * 30,
 					KeepAlive: time.Second * 90,
 				}).DialContext,
 				MaxIdleConns:          100,
+				MaxIdleConnsPerHost:   64,
 				MaxConnsPerHost:       64,
 				IdleConnTimeout:       time.Second * 90,
 				TLSHandshakeTimeout:   time.Second * 10,
@@ -94,17 +131,16 @@ func NewDKRecver(addresses []string) (*DKRecver, error) {
 
 const batchSize = 128
 
-func (recevier *DKRecver) Send(s uint64, cat point.Category, data []*point.Point) error {
+func (receiver *DKRecver) Send(s uint64, cat point.Category, data []*point.Point) error {
 	if len(data) == 0 {
 		return nil
 	}
 
-	i := s % (uint64)(len(recevier.AddrMap))
-	addr := recevier.AddrMap[i][cat]
-
-	if len(recevier.AddrMap) == 0 {
+	if len(receiver.AddrMap) == 0 {
 		return fmt.Errorf("no server address")
 	}
+	i := s % uint64(len(receiver.AddrMap))
+	addr := receiver.AddrMap[i][cat]
 
 	enc := point.GetEncoder(point.WithEncEncoding(point.LineProtocol),
 		point.WithEncBatchSize(batchSize))
@@ -126,17 +162,17 @@ func (recevier *DKRecver) Send(s uint64, cat point.Category, data []*point.Point
 			return err
 		}
 
-		resp, err := sendReq(req, recevier.httpCli)
+		resp, err := sendReq(req, receiver.httpCli)
 		if err != nil {
 			return err
 		}
-		defer resp.Body.Close() //nolint:errcheck
-
 		if resp.StatusCode != http.StatusOK {
 			r := make([]byte, 256)
-			_, _ = resp.Body.Read(r)
-			return fmt.Errorf("lastErrPostURL, http status code: %d, body: %s", resp.StatusCode, string(r))
+			n, _ := io.ReadFull(resp.Body, r)
+			drainAndClose(resp.Body)
+			return fmt.Errorf("lastErrPostURL, http status code: %d, body: %s", resp.StatusCode, string(r[:n]))
 		}
+		drainAndClose(resp.Body)
 	}
 
 	return nil

@@ -97,3 +97,69 @@ sample(2)
 		})
 	}
 }
+
+func TestSampleBoundariesAndInvalidReturn(t *testing.T) {
+	// sample(0) must never return true (fixes <= off-by-one).
+	runnerZero, err := NewTestingRunner(`add_key(res, sample(0))`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		if errR := runScript(runnerZero, pt); errR != nil {
+			t.Fatal(errR)
+		}
+		v, _, err := pt.Get("res")
+		if err != nil || v != false {
+			t.Fatalf("sample(0) expected false, got v=%v err=%v", v, err)
+		}
+	}
+
+	// sample(1) must always return true.
+	runnerOne, err := NewTestingRunner(`add_key(res, sample(1))`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50; i++ {
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		if errR := runScript(runnerOne, pt); errR != nil {
+			t.Fatal(errR)
+		}
+		v, _, err := pt.Get("res")
+		if err != nil || v != true {
+			t.Fatalf("sample(1) expected true, got v=%v err=%v", v, err)
+		}
+	}
+
+	// Out-of-range probability must still return false on the return register.
+	runnerInvalid, err := NewTestingRunner(`r = sample(2); add_key(res, r)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+	if errR := runScript(runnerInvalid, pt); errR != nil {
+		t.Fatal(errR)
+	}
+	v, _, err := pt.Get("res")
+	if err != nil || v != false {
+		t.Fatalf("sample(2) expected false, got v=%v err=%v", v, err)
+	}
+
+	// Integer arithmetic expression works cleanly.
+	runnerIntArith, err := NewTestingRunner(`add_key(r0, sample(1 - 1)); add_key(r1, sample(2 - 1))`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt2 := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+	if errR := runScript(runnerIntArith, pt2); errR != nil {
+		t.Fatal(errR)
+	}
+	v0, _, err := pt2.Get("r0")
+	if err != nil || v0 != false {
+		t.Fatalf("sample(1 - 1) expected false, got v=%v err=%v", v0, err)
+	}
+	v1, _, err := pt2.Get("r1")
+	if err != nil || v1 != true {
+		t.Fatalf("sample(2 - 1) expected true, got v=%v err=%v", v1, err)
+	}
+}

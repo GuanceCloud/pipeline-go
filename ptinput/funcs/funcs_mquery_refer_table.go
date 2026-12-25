@@ -118,6 +118,22 @@ func MQueryReferTableMulti(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.
 		switch val.DType { //nolint:exhaustive
 		case ast.String:
 			colName = append(colName, cast.ToString(val.Value))
+		case ast.List:
+			cols, ok := val.Value.([]any)
+			if !ok {
+				err := fmt.Errorf("unsupported column name value type %s", val.DType)
+				l.Error(err)
+				return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[1].StartPos())
+			}
+			for _, col := range cols {
+				colStr, ok := col.(string)
+				if !ok {
+					err := fmt.Errorf("unsupported column name element type %T", col)
+					l.Error(err)
+					return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[1].StartPos())
+				}
+				colName = append(colName, colStr)
+			}
 		default:
 			err := fmt.Errorf("unsupported column name value type %s", val.DType)
 			l.Error(err)
@@ -190,7 +206,7 @@ func MQueryReferTableMulti(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.
 			case float64:
 				dtype = ast.Float
 			default:
-				return nil
+				continue
 			}
 			_ = addKey2PtWithVal(ctx.InData(), k, v, dtype, ptinput.KindPtDefault)
 		}

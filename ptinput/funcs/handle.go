@@ -6,10 +6,13 @@
 package funcs
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
-	"regexp"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
@@ -19,84 +22,6 @@ import (
 	conv "github.com/spf13/cast"
 	"github.com/tidwall/gjson"
 )
-
-var datePattern = func() []struct {
-	desc        string
-	pattern     *regexp.Regexp
-	goFmt       string
-	defaultYear bool
-} {
-	dataPatternSource := []struct {
-		desc        string
-		pattern     string
-		goFmt       string
-		defaultYear bool
-	}{
-		{
-			desc:    "nginx log datetime, 02/Jan/2006:15:04:05 -0700",
-			pattern: `\d{2}/\w+/\d{4}:\d{2}:\d{2}:\d{2} \+\d{4}`,
-			goFmt:   "02/Jan/2006:15:04:05 -0700",
-		},
-		{
-			desc:    "redis log datetime, 14 May 2019 19:11:40.164",
-			pattern: `\d{2} \w+ \d{4} \d{2}:\d{2}:\d{2}.\d{3}`,
-			goFmt:   "02 Jan 2006 15:04:05.000",
-		},
-		{
-			desc:        "redis log datetime, 14 May 19:11:40.164",
-			pattern:     `\d{2} \w+ \d{2}:\d{2}:\d{2}.\d{3}`,
-			goFmt:       "02 Jan 15:04:05.000 2006",
-			defaultYear: true,
-		},
-		{
-			desc:    "mysql, 171113 14:14:20",
-			pattern: `\d{6} \d{2}:\d{2}:\d{2}`,
-			goFmt:   "060102 15:04:05",
-		},
-
-		{
-			desc:    "gin, 2021/02/27 - 14:14:20",
-			pattern: `\d{4}/\d{2}/\d{2} - \d{2}:\d{2}:\d{2}`,
-			goFmt:   "2006/01/02 - 15:04:05",
-		},
-		{
-			desc:    "apache,  Tue May 18 06:25:05.176170 2021",
-			pattern: `\w+ \w+ \d{2} \d{2}:\d{2}:\d{2}.\d{6} \d{4}`,
-			goFmt:   "Mon Jan 2 15:04:05.000000 2006",
-		},
-		{
-			desc:    "postgresql, 2021-05-27 06:54:14.760 UTC",
-			pattern: `\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} UTC`,
-			goFmt:   "2006-01-02 15:04:05.000 UTC",
-		},
-	}
-
-	dst := []struct {
-		desc        string
-		pattern     *regexp.Regexp
-		goFmt       string
-		defaultYear bool
-	}{}
-
-	for _, p := range dataPatternSource {
-		if c, err := regexp.Compile(p.pattern); err != nil {
-			l.Errorf("Compile `%s` failed!", p.goFmt)
-		} else {
-			dst = append(dst, struct {
-				desc        string
-				pattern     *regexp.Regexp
-				goFmt       string
-				defaultYear bool
-			}{
-				desc:        p.desc,
-				pattern:     c,
-				goFmt:       p.goFmt,
-				defaultYear: p.defaultYear,
-			})
-		}
-	}
-	return dst
-}()
 
 func UrldecodeHandle(path string) (string, error) {
 	params, err := url.QueryUnescape(path)
@@ -108,8 +33,8 @@ func UrldecodeHandle(path string) (string, error) {
 }
 
 func UserAgentHandle(str string) (map[string]interface{}, map[string]ast.DType) {
-	res := make(map[string]interface{})
-	retType := make(map[string]ast.DType)
+	res := make(map[string]interface{}, 8)
+	retType := make(map[string]ast.DType, 8)
 
 	ua := user_agent.New(str)
 
@@ -149,7 +74,7 @@ func GeoIPHandle(db ipdb.IPdb, ip string) (map[string]string, error) {
 		return nil, err
 	}
 
-	res := make(map[string]string)
+	res := make(map[string]string, 4)
 
 	res["city"] = record.City
 	res["province"] = record.Region
@@ -186,54 +111,279 @@ func GroupInHandle(value interface{}, set []interface{}) bool {
 	return false
 }
 
-func parseDatePattern(value string, loc *time.Location) (int64, error) {
-	valueCpy := value
-	for _, p := range datePattern {
-		if p.defaultYear {
-			ty := time.Now()
-			year := ty.Year()
-			value = fmt.Sprintf("%s %d", value, year)
-		} else {
-			value = valueCpy
-		}
+var (
+	errDateNoMatch = errors.New("no match")
 
-		// 默认定义的规则能匹配，不匹配的则由 dataparse 处理
-		if tm, err := time.ParseInLocation(p.goFmt, value, loc); err != nil {
-			continue
-		} else {
-			unixTime := tm.UnixNano()
-			return unixTime, nil
+	tzLocCacheMu sync.RWMutex
+	tzLocCache   = make(map[string]*time.Location, 32)
+)
+
+const maxTZLocCacheSize = 512
+
+func loadLocationCached(tz string) (*time.Location, error) {
+	if tz == "" {
+		return time.Local, nil
+	}
+	if loc, ok := fixedTimezoneLocations[tz]; ok {
+		return loc, nil
+	}
+	if tz[0] == '+' || tz[0] == '-' {
+		return nil, fmt.Errorf("fail to parse timezone %s", tz)
+	}
+	if tz == "Local" {
+		return time.Local, nil
+	}
+
+	tzLocCacheMu.RLock()
+	loc, ok := tzLocCache[tz]
+	tzLocCacheMu.RUnlock()
+	if ok {
+		return loc, nil
+	}
+
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return nil, err
+	}
+
+	tzLocCacheMu.Lock()
+	if len(tzLocCache) >= maxTZLocCacheSize {
+		tzLocCache = make(map[string]*time.Location, 32)
+	}
+	tzLocCache[tz] = loc
+	tzLocCacheMu.Unlock()
+	return loc, nil
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func parse2Digits(s string, i int) (int, bool) {
+	d0, d1 := s[i]-'0', s[i+1]-'0'
+	if d0 > 9 || d1 > 9 {
+		return 0, false
+	}
+	return int(d0)*10 + int(d1), true
+}
+
+func parse4Digits(s string, i int) (int, bool) {
+	hi, ok1 := parse2Digits(s, i)
+	lo, ok2 := parse2Digits(s, i+2)
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return hi*100 + lo, true
+}
+
+func daysInMonth(year, month int) int {
+	switch month {
+	case 2:
+		if (year%4 == 0 && year%100 != 0) || year%400 == 0 {
+			return 29
+		}
+		return 28
+	case 4, 6, 9, 11:
+		return 30
+	default:
+		return 31
+	}
+}
+
+// parseFastISO8601 parses common ISO8601/RFC3339 and SQL timestamps without allocations:
+// YYYY-MM-DD(T| )HH:MM:SS[(.|,)f{1,9}][Z|z|[ ](+|-)HH[:]MM].
+func parseFastISO8601(s string, loc *time.Location) (int64, bool) {
+	n := len(s)
+	if n < 19 || s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != ' ') || s[13] != ':' || s[16] != ':' {
+		return 0, false
+	}
+
+	year, ok := parse4Digits(s, 0)
+	if !ok || year < 1678 || year > 2261 {
+		return 0, false
+	}
+	month, ok := parse2Digits(s, 5)
+	if !ok || month < 1 || month > 12 {
+		return 0, false
+	}
+	day, ok := parse2Digits(s, 8)
+	if !ok || day < 1 || day > daysInMonth(year, month) {
+		return 0, false
+	}
+	hour, ok := parse2Digits(s, 11)
+	if !ok || hour > 23 {
+		return 0, false
+	}
+	min, ok := parse2Digits(s, 14)
+	if !ok || min > 59 {
+		return 0, false
+	}
+	sec, ok := parse2Digits(s, 17)
+	if !ok || sec > 59 {
+		return 0, false
+	}
+
+	pos := 19
+	nsec := 0
+	if pos < n && (s[pos] == '.' || s[pos] == ',') {
+		pos++
+		start := pos
+		scale := 100_000_000
+		for pos < n && isASCIIDigit(s[pos]) {
+			if scale == 0 {
+				return 0, false
+			}
+			nsec += int(s[pos]-'0') * scale
+			scale /= 10
+			pos++
+		}
+		if pos == start {
+			return 0, false
 		}
 	}
-	return 0, fmt.Errorf("no match")
+
+	if pos == n {
+		if loc == nil {
+			loc = time.Local
+		}
+		return time.Date(year, time.Month(month), day, hour, min, sec, nsec, loc).UnixNano(), true
+	}
+
+	rest := s[pos:]
+	if len(rest) == 1 && (rest[0] == 'Z' || rest[0] == 'z') {
+		return time.Date(year, time.Month(month), day, hour, min, sec, nsec, time.UTC).UnixNano(), true
+	}
+
+	if s[10] == ' ' && len(rest) >= 6 && rest[0] == ' ' {
+		rest = rest[1:]
+	}
+
+	if len(rest) == 5 || len(rest) == 6 {
+		sign := rest[0]
+		if sign != '+' && sign != '-' {
+			return 0, false
+		}
+		tzH, ok1 := parse2Digits(rest, 1)
+		if !ok1 || tzH > 23 {
+			return 0, false
+		}
+		var tzM int
+		var ok2 bool
+		if len(rest) == 6 {
+			if rest[3] != ':' {
+				return 0, false
+			}
+			tzM, ok2 = parse2Digits(rest, 4)
+		} else {
+			tzM, ok2 = parse2Digits(rest, 3)
+		}
+		if !ok2 || tzM > 59 {
+			return 0, false
+		}
+		offsetSec := int64(tzH*3600 + tzM*60)
+		if sign == '-' {
+			offsetSec = -offsetSec
+		}
+		return time.Date(year, time.Month(month), day, hour, min, sec, nsec, time.UTC).UnixNano() - offsetSec*int64(time.Second), true
+	}
+
+	return 0, false
+}
+
+func parseDatePattern(value string, loc *time.Location) (int64, error) {
+	n := len(value)
+	if n < 15 {
+		return 0, errDateNoMatch
+	}
+
+	c0 := value[0]
+	if isASCIILetter(c0) {
+		// Pattern 5: apache, "Tue May 18 06:25:05.176170 2021"
+		if n >= 30 && value[3] == ' ' && value[n-5] == ' ' && value[n-12] == '.' {
+			if tm, err := time.ParseInLocation("Mon Jan 2 15:04:05.000000 2006", value, loc); err == nil {
+				return tm.UnixNano(), nil
+			}
+		}
+		return 0, errDateNoMatch
+	}
+
+	if !isASCIIDigit(c0) {
+		return 0, errDateNoMatch
+	}
+
+	// Pattern 0: nginx, "02/Jan/2006:15:04:05 -0700"
+	if n >= 26 && value[2] == '/' && value[6] == '/' && value[11] == ':' && value[14] == ':' && value[17] == ':' && value[20] == ' ' {
+		if tm, err := time.ParseInLocation("02/Jan/2006:15:04:05 -0700", value, loc); err == nil {
+			return tm.UnixNano(), nil
+		}
+	}
+
+	// Pattern 1 & 2: redis, "14 May 2019 19:11:40.164" or "14 May 19:11:40.164"
+	if value[2] == ' ' && isASCIIDigit(value[1]) && value[n-4] == '.' && value[n-7] == ':' && value[n-10] == ':' {
+		if n >= 24 {
+			if tm, err := time.ParseInLocation("02 Jan 2006 15:04:05.000", value, loc); err == nil {
+				return tm.UnixNano(), nil
+			}
+		}
+		if n >= 19 {
+			var buf [48]byte
+			b := append(buf[:0], value...)
+			b = append(b, ' ')
+			b = strconv.AppendInt(b, int64(time.Now().Year()), 10)
+			if tm, err := time.ParseInLocation("02 Jan 15:04:05.000 2006", string(b), loc); err == nil {
+				return tm.UnixNano(), nil
+			}
+		}
+	}
+
+	// Pattern 3: mysql, "171113 14:14:20"
+	if value[6] == ' ' && value[n-3] == ':' && value[n-6] == ':' &&
+		isASCIIDigit(value[1]) && isASCIIDigit(value[2]) && isASCIIDigit(value[3]) && isASCIIDigit(value[4]) && isASCIIDigit(value[5]) {
+		if tm, err := time.ParseInLocation("060102 15:04:05", value, loc); err == nil {
+			return tm.UnixNano(), nil
+		}
+	}
+
+	// Pattern 4: gin, "2021/02/27 - 14:14:20"
+	if n >= 21 && value[4] == '/' && value[7] == '/' && value[10] == ' ' && value[n-3] == ':' && value[n-6] == ':' {
+		if tm, err := time.ParseInLocation("2006/01/02 - 15:04:05", value, loc); err == nil {
+			return tm.UnixNano(), nil
+		}
+	}
+
+	// Pattern 6: postgresql, "2021-05-27 06:54:14.760 UTC"
+	if n >= 27 && value[4] == '-' && value[7] == '-' && value[10] == ' ' && value[n-8] == '.' && strings.HasSuffix(value, " UTC") {
+		if tm, err := time.ParseInLocation("2006-01-02 15:04:05.000 UTC", value, loc); err == nil {
+			return tm.UnixNano(), nil
+		}
+	}
+
+	return 0, errDateNoMatch
 }
 
 func TimestampHandle(value, tz string) (int64, error) {
-	var t time.Time
-	var err error
-	timezone := time.Local
+	timezone, err := loadLocationCached(tz)
+	if err != nil {
+		return 0, err
+	}
 
-	if tz != "" {
-		// parse timezone as +x or -x
-		if tz[0] == '+' || tz[0] == '-' {
-			if _, has := timezoneList[tz]; !has {
-				return 0, fmt.Errorf("fail to parse timezone %s", tz)
-			}
-			tz = timezoneList[tz]
-		}
-		if timezone, err = time.LoadLocation(tz); err != nil {
-			return 0, err
-		}
+	if unixTime, ok := parseFastISO8601(value, timezone); ok {
+		return unixTime, nil
 	}
 
 	// pattern match first
 	unixTime, err := parseDatePattern(value, timezone)
 
-	if unixTime > 0 && err == nil {
+	if err == nil {
 		return unixTime, nil
 	}
 
-	if t, err = dateparse.ParseIn(value, timezone); err != nil {
+	t, err := dateparse.ParseIn(value, timezone)
+	if err != nil {
 		return 0, err
 	}
 
@@ -343,46 +493,47 @@ var monthMaps = map[string]time.Month{
 	"dec": time.December,
 }
 
-var timezoneList = map[string]string{
-	"-11":    "Pacific/Midway",
-	"-10":    "Pacific/Honolulu",
-	"-9:30":  "Pacific/Marquesas",
-	"-9":     "America/Anchorage",
-	"-8":     "America/Los_Angeles",
-	"-7":     "America/Phoenix",
-	"-6":     "America/Chicago",
-	"-5":     "America/New_York",
-	"-4":     "America/Santiago",
-	"-3:30":  "America/St_Johns",
-	"-3":     "America/Sao_Paulo",
-	"-2":     "America/Noronha",
-	"-1":     "America/Scoresbysund",
-	"+0":     "Europe/London",
-	"+1":     "Europe/Vatican",
-	"+2":     "Europe/Kiev",
-	"+3":     "Europe/Moscow",
-	"+3:30":  "Asia/Tehran",
-	"+4":     "Asia/Dubai",
-	"+4:30":  "Asia/Kabul",
-	"+5":     "Asia/Samarkand",
-	"+5:30":  "Asia/Kolkata",
-	"+5:45":  "Asia/Kathmandu",
-	"+6":     "Asia/Almaty",
-	"+6:30":  "Asia/Yangon",
-	"+7":     "Asia/Jakarta",
-	"+8":     "Asia/Shanghai",
-	"+8:45":  "Australia/Eucla",
-	"+9":     "Asia/Tokyo",
-	"+9:30":  "Australia/Darwin",
-	"+10":    "Australia/Sydney",
-	"+10:30": "Australia/Lord_Howe",
-	"+11":    "Pacific/Guadalcanal",
-	"+12":    "Pacific/Auckland",
-	"+12:45": "Pacific/Chatham",
-	"+13":    "Pacific/Apia",
-	"+14":    "Pacific/Kiritimati",
+var fixedTimezoneLocations = map[string]*time.Location{
+	"-12":    time.FixedZone("UTC-12", -12*3600),
+	"-11":    time.FixedZone("UTC-11", -11*3600),
+	"-10":    time.FixedZone("UTC-10", -10*3600),
+	"-9:30":  time.FixedZone("UTC-9:30", -(9*3600 + 30*60)),
+	"-9":     time.FixedZone("UTC-9", -9*3600),
+	"-8":     time.FixedZone("UTC-8", -8*3600),
+	"-7":     time.FixedZone("UTC-7", -7*3600),
+	"-6":     time.FixedZone("UTC-6", -6*3600),
+	"-5":     time.FixedZone("UTC-5", -5*3600),
+	"-4":     time.FixedZone("UTC-4", -4*3600),
+	"-3:30":  time.FixedZone("UTC-3:30", -(3*3600 + 30*60)),
+	"-3":     time.FixedZone("UTC-3", -3*3600),
+	"-2":     time.FixedZone("UTC-2", -2*3600),
+	"-1":     time.FixedZone("UTC-1", -1*3600),
+	"-0":     time.UTC,
+	"+0":     time.UTC,
+	"+1":     time.FixedZone("UTC+1", 1*3600),
+	"+2":     time.FixedZone("UTC+2", 2*3600),
+	"+3":     time.FixedZone("UTC+3", 3*3600),
+	"+3:30":  time.FixedZone("UTC+3:30", 3*3600+30*60),
+	"+4":     time.FixedZone("UTC+4", 4*3600),
+	"+4:30":  time.FixedZone("UTC+4:30", 4*3600+30*60),
+	"+5":     time.FixedZone("UTC+5", 5*3600),
+	"+5:30":  time.FixedZone("UTC+5:30", 5*3600+30*60),
+	"+5:45":  time.FixedZone("UTC+5:45", 5*3600+45*60),
+	"+6":     time.FixedZone("UTC+6", 6*3600),
+	"+6:30":  time.FixedZone("UTC+6:30", 6*3600+30*60),
+	"+7":     time.FixedZone("UTC+7", 7*3600),
+	"+8":     time.FixedZone("CST", 8*3600),
+	"+8:45":  time.FixedZone("UTC+8:45", 8*3600+45*60),
+	"+9":     time.FixedZone("UTC+9", 9*3600),
+	"+9:30":  time.FixedZone("UTC+9:30", 9*3600+30*60),
+	"+10":    time.FixedZone("UTC+10", 10*3600),
+	"+10:30": time.FixedZone("UTC+10:30", 10*3600+30*60),
+	"+11":    time.FixedZone("UTC+11", 11*3600),
+	"+12":    time.FixedZone("UTC+12", 12*3600),
+	"+12:45": time.FixedZone("UTC+12:45", 12*3600+45*60),
+	"+13":    time.FixedZone("UTC+13", 13*3600),
+	"+14":    time.FixedZone("UTC+14", 14*3600),
 
-	"CST": "Asia/Shanghai",
-	"UTC": "Europe/London",
-	// TODO: add more...
+	"CST": time.FixedZone("CST", 8*3600),
+	"UTC": time.UTC,
 }

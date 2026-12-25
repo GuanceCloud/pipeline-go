@@ -22,6 +22,41 @@ type RecMetric struct {
 	labeslNames []string
 }
 
+type MetricHandle struct {
+	pts  prometheus.Counter
+	drop prometheus.Counter
+	err  prometheus.Counter
+	cost prometheus.Observer
+}
+
+func (h *MetricHandle) Write(pt, ptDrop, ptError float64, cost time.Duration) {
+	if h == nil {
+		return
+	}
+	if pt > 0 && h.pts != nil {
+		h.pts.Add(pt)
+	}
+	if ptDrop > 0 && h.drop != nil {
+		h.drop.Add(ptDrop)
+	}
+	if ptError > 0 && h.err != nil {
+		h.err.Add(ptError)
+	}
+	if cost > 0 && h.cost != nil {
+		h.cost.Observe(float64(cost) / float64(time.Second))
+	}
+}
+
+func (rec *RecMetric) BindMetric(tags map[string]string) *MetricHandle {
+	lbVals := selectLabels(tags, rec.labeslNames)
+	return &MetricHandle{
+		pts:  rec.plPtsVec.WithLabelValues(lbVals...),
+		drop: rec.plDropVec.WithLabelValues(lbVals...),
+		err:  rec.plErrPtsVec.WithLabelValues(lbVals...),
+		cost: rec.plCostVec.WithLabelValues(lbVals...),
+	}
+}
+
 func (rec *RecMetric) WriteMetric(tags map[string]string, pt, ptDrop, ptError float64, cost time.Duration) {
 	lbVals := selectLabels(tags, rec.labeslNames)
 

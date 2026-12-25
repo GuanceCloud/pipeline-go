@@ -57,6 +57,10 @@ func B64enc(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		l.Debugf("key `%s` has value not of type string, ignored", key)
 		return nil
 	}
+	const maxBase64OutputBytes = 16 << 20
+	if base64.StdEncoding.EncodedLen(len(cont)) > maxBase64OutputBytes {
+		return runtime.NewRunError(ctx, fmt.Sprintf("b64enc output exceeds max size %d bytes", maxBase64OutputBytes), funcExpr.NamePos)
+	}
 	res := base64.StdEncoding.EncodeToString([]byte(cont))
 	_ = addKey2PtWithVal(ctx.InData(), key, res, ast.String, ptinput.KindPtDefault)
 	return nil

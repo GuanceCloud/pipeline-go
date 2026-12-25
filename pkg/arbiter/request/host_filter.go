@@ -17,6 +17,7 @@ type HostFilter struct {
 	blockedHosts map[string]bool
 	allowedHosts map[string]bool
 	dnsCache     *TTLCache
+	lookup       func(context.Context, string, string) ([]net.IP, error)
 	mu           sync.RWMutex
 }
 
@@ -31,7 +32,7 @@ type TTLCache struct {
 	lruList  *list.List
 	capacity int
 	ttl      time.Duration
-	mu       sync.RWMutex
+	mu       sync.Mutex
 }
 
 func NewTTLCache(capacity int, ttl time.Duration) *TTLCache {
@@ -44,8 +45,8 @@ func NewTTLCache(capacity int, ttl time.Duration) *TTLCache {
 }
 
 func (c *TTLCache) Get(key string) (any, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	element, exists := c.cache[key]
 	if !exists {
@@ -54,6 +55,8 @@ func (c *TTLCache) Get(key string) (any, bool) {
 
 	record := element.Value.(*DNSRecord)
 	if time.Now().After(record.expiresAt) {
+		c.lruList.Remove(element)
+		delete(c.cache, key)
 		return nil, false
 	}
 
@@ -62,8 +65,20 @@ func (c *TTLCache) Get(key string) (any, bool) {
 }
 
 func (c *TTLCache) Set(key string, value []net.IP) {
+	if c.capacity <= 0 || c.ttl <= 0 {
+		return
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if element, exists := c.cache[key]; exists {
+		record := element.Value.(*DNSRecord)
+		record.ips = value
+		record.expiresAt = time.Now().Add(c.ttl)
+		c.lruList.MoveToFront(element)
+		return
+	}
 
 	if len(c.cache) >= c.capacity {
 		c.removeOldest()
@@ -89,6 +104,12 @@ func (c *TTLCache) removeOldest() {
 
 func PrivateCIDRs() []string {
 	return []string{
+		"::/128",
+		"::1/128",
+		"fc00::/7",
+		"fe80::/10",
+		"0.0.0.0/8",
+		"100.64.0.0/10",
 		"10.0.0.0/8",
 		"172.16.0.0/12",
 		"192.168.0.0/16",
@@ -98,66 +119,117 @@ func PrivateCIDRs() []string {
 }
 
 func NewHostFilter(blockedCIDRs, allowedCIDRs, blockedHosts, allowedHosts []string, cacheCap int, cacheTTL time.Duration) *HostFilter {
-	blockedH := map[string]bool{}
-	for _, host := range blockedHosts {
-		blockedH[host] = true
-	}
-	allowedH := map[string]bool{}
-	for _, host := range allowedHosts {
-		allowedH[host] = true
-	}
-
-	return &HostFilter{
+	f := &HostFilter{
 		blockedCIDRs: parseCIDRs(blockedCIDRs),
 		allowedCIDRs: parseCIDRs(allowedCIDRs),
-		blockedHosts: blockedH,
-		allowedHosts: allowedH,
-		dnsCache:     NewTTLCache(cacheCap, cacheTTL)}
+		blockedHosts: make(map[string]bool),
+		allowedHosts: make(map[string]bool),
+		dnsCache:     NewTTLCache(cacheCap, cacheTTL),
+		lookup:       net.DefaultResolver.LookupIP,
+	}
+	f.AddBlockedHost(blockedHosts)
+	f.AddAllowedHost(allowedHosts)
+	return f
+}
+
+// SetLookupIP replaces the resolver and discards old DNS entries.
+// A nil lookup restores the default resolver.
+func (f *HostFilter) SetLookupIP(lookup func(context.Context, string, string) ([]net.IP, error)) {
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIP
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookup = lookup
+	f.dnsCache = NewTTLCache(f.dnsCache.capacity, f.dnsCache.ttl)
+}
+
+func normalizeHost(host string) string {
+	return strings.TrimRight(strings.ToLower(host), ".")
 }
 
 func (f *HostFilter) AddBlockedCIDR(cidrs []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.blockedCIDRs = append(f.blockedCIDRs, parseCIDRs(cidrs)...)
 }
 
 func (f *HostFilter) AddAllowedCIDR(cidrs []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.allowedCIDRs = append(f.allowedCIDRs, parseCIDRs(cidrs)...)
 }
 
 func (f *HostFilter) AddBlockedHost(hosts []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, h := range hosts {
-		f.blockedHosts[strings.ToLower(h)] = true
+		f.blockedHosts[normalizeHost(h)] = true
 	}
 }
 
 func (f *HostFilter) AddAllowedHost(hosts []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, h := range hosts {
-		f.allowedHosts[strings.ToLower(h)] = true
+		f.allowedHosts[normalizeHost(h)] = true
 	}
 }
 
 func (f *HostFilter) IsBlocked(host string) (bool, error) {
-	host = strings.ToLower(host)
+	_, err := f.resolve(context.Background(), host)
+	return err != nil, err
+}
 
+// checkHost and isIPBlocked require f.mu to be held for reading.
+func (f *HostFilter) checkHost(host string) error {
 	if f.blockedHosts[host] {
-		return true, errors.New("host is blocked")
+		return errors.New("host is blocked")
 	}
-
 	if len(f.allowedHosts) > 0 && !f.allowedHosts[host] {
-		return true, errors.New("host is not in allowed list")
+		return errors.New("host is not in allowed list")
 	}
+	return nil
+}
 
-	ips, err := f.lookupIP(host)
+func (f *HostFilter) resolve(ctx context.Context, host string) ([]net.IP, error) {
+	host = normalizeHost(host)
+	f.mu.RLock()
+	err := f.checkHost(host)
+	lookup, cache := f.lookup, f.dnsCache
+	f.mu.RUnlock()
 	if err != nil {
-		return true, fmt.Errorf("failed to resolve host: %v", err)
+		return nil, err
 	}
 
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else if cached, ok := cache.Get(host); ok {
+		ips = cached.([]net.IP)
+	} else {
+		ips, err = lookup(ctx, "ip", host)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve host: %w", err)
+		}
+		if len(ips) == 0 {
+			return nil, errors.New("host resolved to no addresses")
+		}
+		cache.Set(host, ips)
+	}
+
+	// Rules may have changed while DNS was in progress.
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if err := f.checkHost(host); err != nil {
+		return nil, err
+	}
 	for _, ip := range ips {
-		if f.isIPBlocked(ip) {
-			return true, fmt.Errorf("resolved IP %s is blocked", ip)
+		if ip.To16() == nil || f.isIPBlocked(ip) {
+			return nil, fmt.Errorf("resolved IP %s is blocked", ip)
 		}
 	}
-
-	return false, nil
+	return ips, nil
 }
 
 func (f *HostFilter) isIPBlocked(ip net.IP) bool {
@@ -178,30 +250,6 @@ func (f *HostFilter) isIPBlocked(ip net.IP) bool {
 	return false
 }
 
-func (f *HostFilter) lookupIP(host string) ([]net.IP, error) {
-	f.mu.RLock()
-	if cached, ok := f.dnsCache.Get(host); ok {
-		f.mu.RUnlock()
-		return cached.([]net.IP), nil
-	}
-	f.mu.RUnlock()
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if cached, ok := f.dnsCache.Get(host); ok {
-		return cached.([]net.IP), nil
-	}
-
-	ips, err := net.LookupIP(host)
-	if err != nil {
-		return nil, err
-	}
-
-	f.dnsCache.Set(host, ips)
-	return ips, nil
-}
-
 func parseCIDRs(cidrs []string) []*net.IPNet {
 	var result []*net.IPNet
 	for _, cidr := range cidrs {
@@ -215,28 +263,41 @@ func parseCIDRs(cidrs []string) []*net.IPNet {
 
 type FilteringDialer struct {
 	hostFilter *HostFilter
-	dialer     *net.Dialer
+	dial       func(context.Context, string, string) (net.Conn, error)
 }
 
 func NewFilteringDialer(filter *HostFilter) *FilteringDialer {
 	return &FilteringDialer{
 		hostFilter: filter,
-		dialer: &net.Dialer{
-			Timeout:   30 * time.Second,
+		dial: (&net.Dialer{
 			KeepAlive: 30 * time.Second,
-		},
+		}).DialContext,
 	}
 }
 
 func (d *FilteringDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, _, err := net.SplitHostPort(addr)
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
 
-	if blocked, err := d.hostFilter.IsBlocked(host); blocked {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ips, err := d.hostFilter.resolve(ctx, host)
+	if err != nil {
 		return nil, err
 	}
 
-	return d.dialer.DialContext(ctx, network, addr)
+	// Dial only validated literals. A second DNS lookup could return a different address.
+	for _, ip := range ips {
+		var conn net.Conn
+		conn, err = d.dial(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, err
 }

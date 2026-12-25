@@ -1,9 +1,11 @@
 package funcs
 
 import (
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 )
 
 var FnDQLSeriesGetDesc = runtimev2.FnDesc{
@@ -70,7 +72,28 @@ func FnDQLSeriesGet(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	ctx.Regs.ReturnAppend(runtimev2.V{T: ast.List, V: dqlSeriesValues(dqlResult, name)})
+	var result []any
+	if view := attachedView(ctx, dqlResult); view != nil {
+		result = make([]any, len(view.Series))
+		for i, series := range view.Series {
+			col, tag := series.Field(name)
+			var values []any
+			if series.NumRows > 0 {
+				values = make([]any, series.NumRows)
+			}
+			for j := range values {
+				if col != nil {
+					values[j] = col.Value(j)
+				} else {
+					values[j] = tag
+				}
+			}
+			result[i] = values
+		}
+	} else {
+		result = dqlSeriesValues(dqlResult, name)
+	}
+	ctx.Regs.ReturnAppend(runtimev2.V{T: ast.List, V: result})
 
 	return nil
 }
@@ -85,7 +108,23 @@ func FnDQLSeriesFirst(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError
 		return err
 	}
 
-	v := dqlSeriesFirstValue(dqlResult, name)
+	var v any
+	if view := attachedView(ctx, dqlResult); view != nil {
+		for _, series := range view.Series {
+			if series.NumRows == 0 {
+				continue
+			}
+			col, tag := series.Field(name)
+			if col != nil {
+				v = col.Value(0)
+			} else {
+				v = tag
+			}
+			break
+		}
+	} else {
+		v = dqlSeriesFirstValue(dqlResult, name)
+	}
 	v, typ := ast.DectDataType(v)
 	if typ == ast.Invalid {
 		v, typ = nil, ast.Nil
@@ -98,12 +137,10 @@ func FnDQLSeriesFirst(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError
 func dqlSeriesValues(dqlResult map[string]any, name string) []any {
 	vecVec := []any{}
 
-	tagOrCol := -1
-
-	series, ok := dqlResult["series"]
-	_ = ok
+	series := dqlResult["series"]
 
 	for _, v := range getList(series) {
+		tagOrCol := -1
 		s0 := getList(v)
 
 		var vec []any
@@ -192,4 +229,143 @@ func getList(v any) []any {
 		return v
 	}
 	return nil
+}
+
+const viewHandle = "\x00arbiter.queryView"
+
+func attachedView(ctx *runtimev2.Task, result map[string]any) *dql.QueryView {
+	if v, ok := result["series"].(*dql.QueryView); ok {
+		return v
+	}
+	if host, ok := ctx.Host().(*vm.VM); ok {
+		if ref, ok := result[viewHandle].(int64); ok {
+			return vmView(host, ref)
+		}
+	}
+	return nil
+}
+
+func vmView(host *vm.VM, ref int64) *dql.QueryView {
+	obj, _ := host.Objects.GetExternal(uint32(ref))
+	view, _ := obj.(*dql.QueryView)
+	return view
+}
+
+func vmCell(v *vm.VM, col *dql.Column, i int) vm.Value {
+	if !col.IsValid(i) {
+		return vm.NilValue()
+	}
+	switch col.Kind {
+	case dql.ColInt64:
+		return vm.IntValue(col.Ints[i])
+	case dql.ColFloat64:
+		return vm.FloatValue(col.Floats[i])
+	case dql.ColBool:
+		return vm.BoolValue(col.Bools[i])
+	case dql.ColString:
+		return vm.StringValue(col.Strs[i])
+	default:
+		return v.Objects.FromAny(ast.DectDataType(col.Value(i)))
+	}
+}
+
+func vmSeries(v *vm.VM, input vm.Value, name string, first bool) vm.Value {
+	m, _ := v.Objects.GetMap(input.Ref)
+	var groups []vm.Value
+	var empty []int
+	if view := vmView(v, m[viewHandle].Int()); view != nil {
+		for _, series := range view.Series {
+			col, tag := series.Field(name)
+			value := v.Objects.FromAny(ast.DectDataType(tag))
+			if first {
+				if series.NumRows == 0 {
+					continue
+				}
+				if col != nil {
+					return vmCell(v, col, 0)
+				}
+				return value
+			}
+			row := make([]vm.Value, series.NumRows)
+			for i := range row {
+				if col != nil {
+					row[i] = vmCell(v, col, i)
+				} else {
+					row[i] = value
+				}
+			}
+			group := vm.ListRefValue(v.Objects.PutList(row))
+			if len(row) == 0 {
+				empty = append(empty, len(groups))
+				group = typedNil(v, group)
+			}
+			groups = append(groups, group)
+		}
+	} else {
+		// Hand-built results and clients with only Query are ordinary VM
+		// containers. Retain the legacy first matching source per series.
+		if m["series"].Kind != vm.KindList {
+			if first {
+				return vm.NilValue()
+			}
+			return vm.ListRefValue(v.Objects.PutList(nil))
+		}
+		series, _ := v.Objects.ListSlice(m["series"])
+		for _, s := range series {
+			var rows []vm.Value
+			if s.Kind == vm.KindList {
+				rows, _ = v.Objects.ListSlice(s)
+			}
+			var values []vm.Value
+			if !first {
+				values = make([]vm.Value, len(rows))
+			}
+			source := ""
+			for i, row := range rows {
+				var point map[string]vm.Value
+				if row.Kind == vm.KindMap {
+					point, _ = v.Objects.GetMap(row.Ref)
+				}
+				value := vm.NilValue()
+				for _, key := range []string{"columns", "tags"} {
+					if source != "" && source != key {
+						continue
+					}
+					if point[key].Kind != vm.KindMap {
+						continue
+					}
+					fields, _ := v.Objects.GetMap(point[key].Ref)
+					if field, exists := fields[name]; exists {
+						source = key
+						value = field
+						break
+					}
+				}
+				if first {
+					return value
+				}
+				values[i] = value
+			}
+			if !first {
+				group := vm.ListRefValue(v.Objects.PutList(values))
+				if len(values) == 0 {
+					empty = append(empty, len(groups))
+					group = typedNil(v, group)
+				}
+				groups = append(groups, group)
+			}
+		}
+	}
+	if first {
+		return vm.NilValue()
+	}
+	result := vm.ListRefValue(v.Objects.PutList(groups))
+	if len(empty) > 0 {
+		state := shapes(v, true)
+		if state.emptyGroups == nil {
+			state.emptyGroups = map[uint32][]int{}
+		}
+		state.emptyGroups[result.Ref] = empty
+	}
+	return result
 }

@@ -22,7 +22,7 @@ var FnDumpJSONDesc = runtimev2.FnDesc{
 		{
 			Name: "v",
 			Desc: "Object to encode.",
-			Typs: []ast.DType{ast.String},
+			Typs: ast.AllTyp(),
 		},
 		{
 			Name: "indent",
@@ -60,23 +60,19 @@ func FnDumpJSON(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	b := bytes.NewBuffer([]byte{})
-	enc := json.NewEncoder(b)
+	data, ok := dumpJSON(val, indent)
+	ctx.Regs.ReturnAppend(runtimev2.V{V: data, T: ast.String}, runtimev2.V{V: ok, T: ast.Bool})
+	return nil
+}
+
+func dumpJSON(val any, indent string) (string, bool) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
 	if indent != "" {
 		enc.SetIndent("", indent)
 	}
 	if err := enc.Encode(val); err != nil {
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: "", T: ast.String},
-			runtimev2.V{V: false, T: ast.Bool},
-		)
-	} else {
-		cxx := b.String()
-		_ = cxx
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: b.String(), T: ast.String},
-			runtimev2.V{V: true, T: ast.Bool},
-		)
+		return "", false
 	}
-	return nil
+	return b.String(), true
 }

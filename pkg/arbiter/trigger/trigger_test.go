@@ -1,7 +1,10 @@
 package trigger
 
 import (
+	"encoding/json"
+	"math"
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -46,5 +49,59 @@ func TestDimensionTagValueToStringFallsBackWhenJSONUnsupported(t *testing.T) {
 	got := dimensionTagValueToString(func() {})
 	if got == "" {
 		t.Fatal("expected fallback string for unsupported JSON value")
+	}
+}
+
+func TestConcurrentTriggerSnapshots(t *testing.T) {
+	tr := NewTr()
+	data := map[string]any{"id": 1}
+	tr.Trigger(0, "first", nil, data, "")
+	data["id"] = 2
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			tr.Trigger(1, "next", nil, nil, "")
+		}
+	})
+	for range 100 {
+		got := tr.Result()
+		if got[0].Status != "first" || got[0].RelatedData["id"] != 1 {
+			t.Fatal("trigger snapshot was mutated")
+		}
+		got[0].Status = "changed"
+		got[0].RelatedData["id"] = 3
+	}
+	wg.Wait()
+}
+
+func TestDimensionTagValueToStringFloatParityWithJSON(t *testing.T) {
+	floats := []float64{
+		0,
+		math.Copysign(0, -1),
+		1.25,
+		-42.5,
+		1e-5,
+		1e-6,
+		1e-7,
+		1e6,
+		1e20,
+		1e21,
+	}
+	for _, f := range floats {
+		wantB, err := json.Marshal(f)
+		if err != nil {
+			t.Fatalf("json.Marshal(%v) failed: %v", f, err)
+		}
+		got := dimensionTagValueToString(f)
+		if got != string(wantB) {
+			t.Fatalf("mismatch for %v: got %q, want %q", f, got, string(wantB))
+		}
+	}
+
+	if got := dimensionTagValueToString(math.NaN()); got != "NaN" {
+		t.Fatalf("expected NaN, got %q", got)
+	}
+	if got := dimensionTagValueToString(math.Inf(1)); got != "+Inf" {
+		t.Fatalf("expected +Inf, got %q", got)
 	}
 }

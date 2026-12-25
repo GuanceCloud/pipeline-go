@@ -33,8 +33,8 @@ func FnDQLTimerangeGet(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlErro
 			"missing context data named %s", PDQLCli), expr.NamePos)
 	}
 	dqlCli, ok := v.(dql.DQL)
-	if !ok {
-		return runtimev2.NewRunError(ctx, fmt.Sprintf("context data %s type is expected", PDQLCli), expr.NamePos)
+	if !ok || isNilContextValue(dqlCli) {
+		return runtimev2.NewRunError(ctx, fmt.Sprintf("context data %s type is unexpected", PDQLCli), expr.NamePos)
 	}
 	r := dqlCli.TimeRange()
 	if len(r) != 2 {

@@ -2,12 +2,92 @@ package funcs
 
 import (
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+const maxCacheCloneDepth = 64
+
+type cacheCloneKey struct {
+	ptr    uintptr
+	length int
+	isMap  bool
+}
+
+// cloneCacheValue deep-copies mutable composite values (map[string]any, []any)
+// so concurrent scripts sharing a PlCache never race on shared containers.
+func cloneCacheValue(v any, dtype ast.DType) any {
+	if dtype != ast.Map && dtype != ast.List {
+		return v
+	}
+	return cloneCacheValueRec(v, 0, nil)
+}
+
+func cloneCacheValueRec(v any, depth int, seen map[cacheCloneKey]any) any {
+	switch c := v.(type) {
+	case map[string]any:
+		if depth >= maxCacheCloneDepth {
+			return nil
+		}
+		var key cacheCloneKey
+		if ptr := reflect.ValueOf(c).Pointer(); ptr != 0 {
+			key = cacheCloneKey{ptr: ptr, isMap: true}
+			if seen != nil {
+				if existing, ok := seen[key]; ok {
+					return existing
+				}
+			}
+		}
+		out := make(map[string]any, len(c))
+		if key.ptr != 0 {
+			if seen == nil {
+				seen = make(map[cacheCloneKey]any, 4)
+			}
+			seen[key] = out
+		}
+		for k, elem := range c {
+			out[k] = cloneCacheValueRec(elem, depth+1, seen)
+		}
+		return out
+	case []any:
+		if depth >= maxCacheCloneDepth {
+			return nil
+		}
+		var key cacheCloneKey
+		if len(c) > 0 {
+			if ptr := reflect.ValueOf(c).Pointer(); ptr != 0 {
+				key = cacheCloneKey{ptr: ptr, length: len(c)}
+				if seen != nil {
+					if existing, ok := seen[key]; ok {
+						return existing
+					}
+				}
+			}
+		}
+		out := make([]any, len(c))
+		if key.ptr != 0 {
+			if seen == nil {
+				seen = make(map[cacheCloneKey]any, 4)
+			}
+			seen[key] = out
+		}
+		for i, elem := range c {
+			out[i] = cloneCacheValueRec(elem, depth+1, seen)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+type cachedValue struct {
+	val   any
+	dtype ast.DType
+}
 
 func CacheGetChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if len(funcExpr.Param) != 1 {
@@ -46,7 +126,17 @@ func CacheGet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
-	ctx.Regs.ReturnAppend(v, ast.String)
+	if cv, ok := v.(cachedValue); ok {
+		ctx.Regs.ReturnAppend(cloneCacheValue(cv.val, cv.dtype), cv.dtype)
+		return nil
+	}
+
+	vtype := getValDtype(v)
+	if vtype == ast.Invalid {
+		ctx.Regs.ReturnAppend(nil, ast.Nil)
+		return nil
+	}
+	ctx.Regs.ReturnAppend(cloneCacheValue(v, vtype), vtype)
 
 	return nil
 }
@@ -71,7 +161,7 @@ func CacheSet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			funcExpr.Param[0].StartPos())
 	}
 
-	value, _, err := runtime.RunStmt(ctx, funcExpr.Param[1])
+	value, valType, err := runtime.RunStmt(ctx, funcExpr.Param[1])
 	if err != nil {
 		return err
 	}
@@ -98,7 +188,7 @@ func CacheSet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if c == nil {
 		return nil
 	}
-	_ = c.Set(key.(string), value, time.Second*time.Duration(expiration))
+	_ = c.Set(key.(string), cachedValue{val: cloneCacheValue(value, valType), dtype: valType}, time.Second*time.Duration(expiration))
 
 	return nil
 }

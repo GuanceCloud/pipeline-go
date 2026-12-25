@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 )
@@ -37,12 +38,33 @@ func DoRequestWithRetry(
 	transport *http.Transport,
 ) (*http.Response, error) {
 	client := &http.Client{
-		Transport: transport,
-		Timeout:   time.Minute,
+		Timeout: time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if req == nil || req.URL == nil {
+				return fmt.Errorf("invalid redirect target")
+			}
+			if _, err := checkURL(req.URL.String()); err != nil {
+				return fmt.Errorf("redirect target rejected: %w", err)
+			}
+			return nil
+		},
+	}
+	if transport != nil {
+		client.Transport = transport
 	}
 
-	if retryConfig.RetryCondition == nil {
-		retryConfig.RetryCondition = func(err error, resp *http.Response) bool {
+	cfg := DefaultRetryConfig
+	if retryConfig != nil {
+		cfg = *retryConfig
+	}
+	if cfg.MaxRetry < 0 {
+		cfg.MaxRetry = 0
+	}
+	if cfg.RetryCondition == nil {
+		cfg.RetryCondition = func(err error, resp *http.Response) bool {
 			if err != nil {
 				return true
 			}
@@ -51,7 +73,11 @@ func DoRequestWithRetry(
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewBuffer(body))
+	var baseBody io.Reader
+	if len(body) > 0 {
+		baseBody = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, baseBody)
 	if err != nil {
 		return nil, fmt.Errorf("create request failed: %w", err)
 	}
@@ -61,46 +87,68 @@ func DoRequestWithRetry(
 	}
 
 	// 5. 初始化指数退避延迟
-	delay := retryConfig.InitialDelay
+	delay := cfg.InitialDelay
 
 	// 6. 重试循环
-	for attempt := 0; attempt <= retryConfig.MaxRetry; attempt++ {
+	for attempt := 0; attempt <= cfg.MaxRetry; attempt++ {
 		// 检查上下文是否取消/超时
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("request canceled or timed out: %w", ctx.Err())
 		}
 
-		// 发起请求（每次重试克隆请求，避免body被消费）
+		// 发起请求（每次重试克隆请求并重置 body，避免 body 被消费）
 		cloneReq := req.Clone(ctx)
+		if len(body) > 0 {
+			cloneReq.Body = io.NopCloser(bytes.NewReader(body))
+			cloneReq.ContentLength = int64(len(body))
+			cloneReq.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(body)), nil
+			}
+		}
 		resp, err := client.Do(cloneReq)
 
 		// 请求成功且无需重试，直接返回
-		if err == nil && !retryConfig.RetryCondition(err, resp) {
+		if err == nil && !cfg.RetryCondition(err, resp) {
 			return resp, nil
 		}
 
+		var (
+			statusCode int
+			status     string
+		)
 		// 关闭响应体（避免内存/连接泄漏）
 		if resp != nil {
+			statusCode = resp.StatusCode
+			status = resp.Status
 			_ = resp.Body.Close()
 		}
 
 		// 最后一次重试失败，返回最终错误
-		if attempt == retryConfig.MaxRetry {
-			return nil, fmt.Errorf("the last retry failed: %w", err)
+		if attempt == cfg.MaxRetry {
+			if err != nil {
+				return nil, fmt.Errorf("the last retry failed: %w", err)
+			}
+			return nil, fmt.Errorf("the last retry failed: unexpected HTTP status %d (%s)", statusCode, status)
 		}
 
-		select {
-		case <-ctx.Done():
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		} else if ctx.Err() != nil {
 			return nil, ctx.Err()
-		case <-time.After(delay):
 		}
 
 		// 指数退避：延迟翻倍，不超过最大延迟
 		delay *= 2
-		if delay > retryConfig.MaxDelay {
-			delay = retryConfig.MaxDelay
+		if cfg.MaxDelay > 0 && delay > cfg.MaxDelay {
+			delay = cfg.MaxDelay
 		}
 	}
 
-	return nil, fmt.Errorf("failed to make request after %d attempts", retryConfig.MaxRetry)
+	return nil, fmt.Errorf("failed to make request after %d attempts", cfg.MaxRetry)
 }

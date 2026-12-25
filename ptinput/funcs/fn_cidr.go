@@ -8,12 +8,16 @@ package funcs
 import (
 	"fmt"
 	"net/netip"
-	"reflect"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+type compiledCIDRPrefix struct {
+	prefix netip.Prefix
+	valid  bool
+}
 
 func CIDRChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if len(funcExpr.Param) != 2 {
@@ -35,6 +39,14 @@ func CIDRChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			param1.NodeType), param1.StartPos())
 	}
 
+	if param1.NodeType == ast.TypeStringLiteral {
+		if network, err := netip.ParsePrefix(param1.StringLiteral().Val); err == nil {
+			funcExpr.PrivateData = &compiledCIDRPrefix{prefix: network, valid: true}
+		} else {
+			funcExpr.PrivateData = &compiledCIDRPrefix{valid: false}
+		}
+	}
+
 	return nil
 }
 
@@ -50,6 +62,21 @@ func CIDR(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if err != nil {
 		l.Debug(err)
 		ctx.Regs.ReturnAppend(false, ast.Bool)
+		return nil
+	}
+
+	if compiled, ok := funcExpr.PrivateData.(*compiledCIDRPrefix); ok && compiled != nil {
+		if !compiled.valid {
+			ctx.Regs.ReturnAppend(false, ast.Bool)
+			return nil
+		}
+		ip, err := netip.ParseAddr(ipAddr)
+		if err != nil {
+			l.Debug(err)
+			ctx.Regs.ReturnAppend(false, ast.Bool)
+			return nil
+		}
+		ctx.Regs.ReturnAppend(compiled.prefix.Contains(ip), ast.Bool)
 		return nil
 	}
 
@@ -84,8 +111,25 @@ func CIDRContains(ipAddr, prefix string) (bool, error) {
 }
 
 func getStr(ctx *runtime.Task, node *ast.Node) (string, error) {
-	if node.NodeType == ast.TypeStringLiteral {
+	if node == nil {
+		return "", fmt.Errorf("nil node")
+	}
+
+	switch node.NodeType { //nolint:exhaustive
+	case ast.TypeStringLiteral:
 		return node.StringLiteral().Val, nil
+	case ast.TypeCallExpr:
+		val, dtype, errP := runtime.RunStmt(ctx, node)
+		if errP != nil {
+			return "", errP
+		}
+		if dtype != ast.String {
+			return "", fmt.Errorf("expect string, got %s", dtype)
+		}
+		if s, ok := val.(string); ok {
+			return s, nil
+		}
+		return "", fmt.Errorf("type: %T", val)
 	}
 
 	keyName, err := getKeyName(node)
@@ -97,12 +141,12 @@ func getStr(ctx *runtime.Task, node *ast.Node) (string, error) {
 		return "", err
 	}
 	if v.DType != ast.String {
-		return "", err
+		return "", fmt.Errorf("expect string, got %s", v.DType)
 	}
 
 	if addr, ok := v.Value.(string); ok {
 		return addr, nil
 	} else {
-		return "", fmt.Errorf("type: %s", reflect.TypeOf(v.Value).String())
+		return "", fmt.Errorf("type: %T", v.Value)
 	}
 }

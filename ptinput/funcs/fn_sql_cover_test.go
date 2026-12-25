@@ -6,12 +6,15 @@
 package funcs
 
 import (
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/point"
 	tu "github.com/GuanceCloud/cliutils/testutil"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSqlCover(t *testing.T) {
@@ -112,4 +115,51 @@ select abc from def where x > 3 and y < 5`,
 			}
 		})
 	}
+}
+
+func TestSQLCoverNoEscapeStateLeak(t *testing.T) {
+	runner, err := NewTestingRunner(`sql_cover(_)`)
+	require.NoError(t, err)
+
+	run := func(sql string) string {
+		pt := ptinput.NewPlPt(
+			point.Logging, "test", nil, map[string]any{"message": sql}, time.Now())
+		errR := runScript(runner, pt)
+		require.Nil(t, errR)
+		v, _, err := pt.Get("message")
+		require.NoError(t, err)
+		s, ok := v.(string)
+		require.True(t, ok)
+		return s
+	}
+
+	// Query 1 forces obfuscate.Obfuscator to retry with literalEscapes=true
+	// (which flips the unexported sqlLiteralEscapes state on the Obfuscator).
+	literalBackslashSQL := `SELECT * FROM foo WHERE name = 'backslash\' AND id ='1234'`
+	// Query 2 uses a standard backslash-escaped quote followed by a SQL comment.
+	// If sqlLiteralEscapes leaked as true from Query 1, the tokenizer would close
+	// the string at \' and leak the literal "secret" into the obfuscated SQL.
+	escapedQuoteSQL := `SELECT * FROM t WHERE a = 'a\' secret ' -- '`
+	escapedQuoteSQL2 := `SELECT * FROM t WHERE a = 'a\' secret -- '`
+
+	for i := 0; i < 32; i++ {
+		assert.Equal(t, "SELECT * FROM foo WHERE name = ? AND id = ?", run(literalBackslashSQL))
+		assert.Equal(t, "SELECT * FROM t WHERE a = ?", run(escapedQuoteSQL))
+		assert.Equal(t, "SELECT * FROM t WHERE a = ?", run(escapedQuoteSQL2))
+		assert.Equal(t, "SELECT * FROM t WHERE x = ?", run(`SELECT * FROM t WHERE x = 'plain'`))
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				assert.Equal(t, "SELECT * FROM foo WHERE name = ? AND id = ?", run(literalBackslashSQL))
+				assert.Equal(t, "SELECT * FROM t WHERE a = ?", run(escapedQuoteSQL))
+				assert.Equal(t, "SELECT * FROM t WHERE x = ?", run(`SELECT * FROM t WHERE x = 'plain'`))
+			}
+		}()
+	}
+	wg.Wait()
 }

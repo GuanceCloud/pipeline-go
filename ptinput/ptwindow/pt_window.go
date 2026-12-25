@@ -11,7 +11,7 @@ import (
 func PutbackPoints(pts ...*point.Point) {
 	if ptPool := point.GetPointPool(); ptPool != nil {
 		for _, pt := range pts {
-			if pt.HasFlag(point.Ppooled) {
+			if pt != nil && pt.HasFlag(point.Ppooled) {
 				ptPool.Put(pt)
 			}
 		}
@@ -39,14 +39,29 @@ func (w *PtRing) put(pt *point.Point) {
 }
 
 func (w *PtRing) clean() []*point.Point {
-	var r []*point.Point
+	if w == nil || len(w.ring) == 0 {
+		return nil
+	}
 
-	for i := 0; i < len(w.ring); i++ {
+	var r []*point.Point
+	pos := w.pos
+	if pos < 0 || pos > len(w.ring) {
+		pos = 0
+	}
+
+	for i := pos; i < len(w.ring); i++ {
 		if w.ring[i] != nil {
 			r = append(r, w.ring[i])
 			w.ring[i] = nil
 		}
 	}
+	for i := 0; i < pos; i++ {
+		if w.ring[i] != nil {
+			r = append(r, w.ring[i])
+			w.ring[i] = nil
+		}
+	}
+	w.pos = 0
 	return r
 }
 
@@ -78,8 +93,10 @@ func (w *PtWindow) deprecated() {
 	defer w.Unlock()
 	w.disableInsert = true
 
-	pts := w.ringBefore.clean()
-	PutbackPoints(pts...)
+	if w.ringBefore != nil {
+		pts := w.ringBefore.clean()
+		PutbackPoints(pts...)
+	}
 }
 
 func (w *PtWindow) Move(pt *point.Point) []*point.Point {
@@ -112,6 +129,12 @@ func (w *PtWindow) Hit() {
 }
 
 func NewWindow(before int, after int) *PtWindow {
+	if before < 0 {
+		before = 0
+	}
+	if after < 0 {
+		after = 0
+	}
 	w := &PtWindow{
 		ringBefore: nil,
 		before:     before,

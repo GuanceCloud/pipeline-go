@@ -431,3 +431,94 @@ func newBenchmarkPt(tagCount, fieldCount int) *Pt {
 	}
 	return NewPlPt(point.Logging, "bench", tags, fields, time.Now()).(*Pt)
 }
+
+func TestPtSetInPlaceScalarOverwrite(t *testing.T) {
+	pt := NewPlPt(point.Logging, "t",
+		map[string]string{"env": "prod"},
+		map[string]any{
+			"s": "v1",
+			"i": int64(1),
+			"f": float64(1.5),
+			"b": true,
+		},
+		time.Now(),
+	).(*Pt)
+
+	origTag := pt.Point().KVs().Get("env")
+	origS := pt.Point().KVs().Get("s")
+	origI := pt.Point().KVs().Get("i")
+	origF := pt.Point().KVs().Get("f")
+	origB := pt.Point().KVs().Get("b")
+
+	pt.SetTag("env", "staging", ast.String)
+	pt.Set("s", "v2", ast.String)
+	pt.Set("i", int64(42), ast.Int)
+	pt.Set("f", float64(3.25), ast.Float)
+	pt.Set("b", false, ast.Bool)
+
+	assert.Same(t, origTag, pt.Point().KVs().Get("env"))
+	assert.Same(t, origS, pt.Point().KVs().Get("s"))
+	assert.Same(t, origI, pt.Point().KVs().Get("i"))
+	assert.Same(t, origF, pt.Point().KVs().Get("f"))
+	assert.Same(t, origB, pt.Point().KVs().Get("b"))
+
+	assert.Equal(t, "staging", pt.Tags()["env"])
+	assert.Equal(t, "v2", pt.Fields()["s"])
+	assert.Equal(t, int64(42), pt.Fields()["i"])
+	assert.Equal(t, float64(3.25), pt.Fields()["f"])
+	assert.Equal(t, false, pt.Fields()["b"])
+
+	// Type change replaces field cleanly.
+	pt.Set("s", int64(99), ast.Int)
+	assert.Equal(t, int64(99), pt.Fields()["s"])
+
+	// Tag promotion replaces field cleanly.
+	pt.SetTag("s", "promoted", ast.String)
+	assert.Equal(t, "promoted", pt.Tags()["s"])
+	_, inFields := pt.Fields()["s"]
+	assert.False(t, inFields)
+
+	// NewPlPt: tag overrides duplicate field key.
+	pt2 := NewPlPt(point.Logging, "t2",
+		map[string]string{"dup": "tagval"},
+		map[string]any{"dup": "fieldval", "other": int64(7)},
+		time.Now(),
+	)
+	assert.Equal(t, "tagval", pt2.Tags()["dup"])
+	_, dupInFields := pt2.Fields()["dup"]
+	assert.False(t, dupInFields)
+	assert.Equal(t, int64(7), pt2.Fields()["other"])
+}
+
+func TestConv2StringFastPath(t *testing.T) {
+	cases := []struct {
+		v     any
+		dtype ast.DType
+		want  string
+	}{
+		{"hello", ast.String, "hello"},
+		{int64(-1234567890), ast.Int, "-1234567890"},
+		{float64(3.14159), ast.Float, "3.14159"},
+		{true, ast.Bool, "true"},
+		{false, ast.Bool, "false"},
+		{nil, ast.Nil, ""},
+		{[]any{int64(1), "a"}, ast.List, `[1,"a"]`},
+		{map[string]any{"k": "v"}, ast.Map, `{"k":"v"}`},
+	}
+	for _, tc := range cases {
+		got, err := Conv2String(tc.v, tc.dtype)
+		assert.NoError(t, err)
+		assert.Equal(t, tc.want, got)
+	}
+}
+
+func BenchmarkPtSetOverwrite(b *testing.B) {
+	pt := newBenchmarkPt(4, 16)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		pt.Set(Originkey, "updated message", ast.String)
+		pt.Set("field_0", int64(i), ast.Int)
+		pt.SetTag("tag_0", "updated_tag", ast.String)
+	}
+}

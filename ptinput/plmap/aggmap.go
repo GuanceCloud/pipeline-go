@@ -8,15 +8,39 @@ package plmap
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/logger"
-	"github.com/GuanceCloud/cliutils/pkg/hash"
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/ptinput/utils"
 	"github.com/spf13/cast"
 )
+
+// hashStringTuple computes an allocation-free length-delimited FNV-1a 64-bit
+// hash so tuples like ["ab", "c"] and ["a", "bc"] never share a hash encoding.
+func hashStringTuple(elems []string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, s := range elems {
+		n := uint64(len(s))
+		for shift := 0; shift < 64; shift += 8 {
+			h ^= (n >> shift) & 0xff
+			h *= prime64
+		}
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= prime64
+		}
+		h ^= 0xff
+		h *= prime64
+	}
+	return h
+}
 
 var l = logger.DefaultSLogger("pl-map")
 
@@ -38,16 +62,25 @@ func NewAggBkt(upFn UploadFunc, globalTags [][2]string) *AggBuckets {
 	return &AggBuckets{
 		uploadDataFn: upFn,
 		data:         map[point.Category]map[string]*bucket{},
-		gTags:        globalTags,
+		gTags:        append([][2]string(nil), globalTags...),
 	}
 }
 
 func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time.Duration,
 	count int, keepValue bool, constTags map[string]string,
 ) {
-	a.Lock()
-	defer a.Unlock()
+	a.RLock()
+	var buk *bucket
+	if catBuk, ok := a.data[cat]; ok {
+		buk = catBuk[name]
+	}
+	a.RUnlock()
+	if buk != nil {
+		buk.setExtraTag(constTags)
+		return
+	}
 
+	a.Lock()
 	if a.data == nil {
 		a.data = map[point.Category]map[string]*bucket{}
 	}
@@ -58,7 +91,7 @@ func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time
 		a.data[cat] = catBuk
 	}
 
-	buk, ok := catBuk[name]
+	buk, ok = catBuk[name]
 	if !ok {
 		buk = newBucket(cat, name, interval, count,
 			keepValue, a.uploadDataFn, a.gTags)
@@ -66,6 +99,7 @@ func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time
 
 		buk.startScan()
 	}
+	a.Unlock()
 
 	buk.setExtraTag(constTags)
 }
@@ -78,13 +112,17 @@ func (a *AggBuckets) SetUploadFunc(fn UploadFunc) {
 
 func (a *AggBuckets) StopAllBukScanner() {
 	a.Lock()
-	defer a.Unlock()
-
+	var buckets []*bucket
 	for _, catBuk := range a.data {
 		for name, b := range catBuk {
-			b.stopScan()
+			buckets = append(buckets, b)
 			delete(catBuk, name)
 		}
+	}
+	a.Unlock()
+
+	for _, b := range buckets {
+		b.stopScan()
 	}
 }
 
@@ -109,25 +147,36 @@ type aggFields struct {
 }
 
 type ptsGroup struct {
-	timeline map[uint64]*aggFields
+	timeline map[uint64][]*aggFields
 
 	countLimit int
 }
 
 func (g *ptsGroup) addMetric(tagsValue []string, name, action string, value any) bool {
+	if !isValidAggAction(action) {
+		return false
+	}
 	if g.timeline == nil {
-		g.timeline = map[uint64]*aggFields{}
+		g.timeline = map[uint64][]*aggFields{}
 	}
 
-	tagsHash := hash.Fnv1aHash(tagsValue)
+	tagsHash := hashStringTuple(tagsValue)
 
-	agg, ok := g.timeline[tagsHash]
-	if !ok {
+	var agg *aggFields
+	for _, cand := range g.timeline[tagsHash] {
+		if slices.Equal(cand.tags, tagsValue) {
+			agg = cand
+			break
+		}
+	}
+	if agg == nil {
+		clonedTags := make([]string, len(tagsValue))
+		copy(clonedTags, tagsValue)
 		agg = &aggFields{
-			tags:   tagsValue,
+			tags:   clonedTags,
 			fields: map[string]aggMetric{},
 		}
-		g.timeline[tagsHash] = agg
+		g.timeline[tagsHash] = append(g.timeline[tagsHash], agg)
 	}
 
 	m, ok := agg.fields[name]
@@ -143,6 +192,11 @@ func (g *ptsGroup) addMetric(tagsValue []string, name, action string, value any)
 	return true
 }
 
+type tagNameGroup struct {
+	tagsName []string
+	group    *ptsGroup
+}
+
 type bucket struct {
 	bukName string
 
@@ -153,15 +207,14 @@ type bucket struct {
 	countLimit int
 	curCount   int
 
-	// tagsNameHash: tagsName
-	by map[uint64][]string
-	// tagsNameHash: pts
-	group map[uint64]*ptsGroup
+	// tagsNameHash -> collision-safe entries (tagsName + ptsGroup)
+	groups map[uint64][]*tagNameGroup
 
 	extraTags  map[string]string
 	globalTags [][2]string
 
-	stop chan struct{}
+	stop    chan struct{}
+	stopped bool
 
 	uploadFn UploadFunc
 
@@ -188,7 +241,7 @@ func (buk *bucket) startScan() {
 				if e, ok := r.(error); ok {
 					buf = append([]byte(fmt.Sprintf("%s\n", e.Error())), buf...)
 				}
-				l.Error("%s", buf)
+				l.Errorf("%s", buf)
 			}
 		}()
 
@@ -197,10 +250,13 @@ func (buk *bucket) startScan() {
 			case <-ticker.C:
 				buk.Lock()
 				pts := endAgg(buk)
-				if len(pts) > 0 && buk.uploadFn != nil {
-					_ = buk.uploadFn(buk.category, buk.bukName, pts)
-				}
+				uploadFn := buk.uploadFn
+				cat := buk.category
+				bukName := buk.bukName
 				buk.Unlock()
+				if len(pts) > 0 && uploadFn != nil {
+					_ = uploadFn(cat, bukName, pts)
+				}
 			case <-stop:
 				return
 			}
@@ -210,72 +266,107 @@ func (buk *bucket) startScan() {
 
 func (buk *bucket) stopScan() {
 	buk.Lock()
-	defer buk.Unlock()
-
-	if buk.stop == nil {
+	if buk.stopped {
+		buk.Unlock()
 		return
 	}
-	close(buk.stop)
-	buk.stop = nil
+	buk.stopped = true
+	if buk.stop != nil {
+		close(buk.stop)
+		buk.stop = nil
+	}
 
-	if buk.uploadFn != nil {
-		pts := endAgg(buk)
-		_ = buk.uploadFn(buk.category, buk.bukName, pts)
+	var pts []*point.Point
+	uploadFn := buk.uploadFn
+	cat := buk.category
+	bukName := buk.bukName
+	if uploadFn != nil {
+		pts = endAgg(buk)
+	}
+	buk.curCount = 0
+	buk.Unlock()
+
+	if len(pts) > 0 && uploadFn != nil {
+		_ = uploadFn(cat, bukName, pts)
 	}
 }
 
 func (buk *bucket) setExtraTag(extra map[string]string) {
+	var cloned map[string]string
+	if len(extra) > 0 {
+		cloned = make(map[string]string, len(extra))
+		for k, v := range extra {
+			cloned[k] = v
+		}
+	}
+
 	buk.Lock()
 	defer buk.Unlock()
 
-	buk.extraTags = extra
+	buk.extraTags = cloned
 }
 
 func (buk *bucket) AddMetric(fieldName, action string, tagsName,
 	tagsValue []string, aggField any,
 ) bool {
-	tagNameHash := hash.Fnv1aHash(tagsName)
+	if len(tagsName) != len(tagsValue) || !isValidAggAction(action) {
+		return false
+	}
+	tagNameHash := hashStringTuple(tagsName)
+
+	var (
+		pts      []*point.Point
+		uploadFn UploadFunc
+		cat      point.Category
+		bukName  string
+	)
 
 	buk.Lock()
-	defer buk.Unlock()
 
-	if buk.by == nil {
-		buk.by = map[uint64][]string{}
+	if buk.groups == nil {
+		buk.groups = map[uint64][]*tagNameGroup{}
 	}
 
-	if buk.group == nil {
-		buk.group = map[uint64]*ptsGroup{}
+	var group *ptsGroup
+	for _, entry := range buk.groups[tagNameHash] {
+		if slices.Equal(entry.tagsName, tagsName) {
+			group = entry.group
+			break
+		}
 	}
-
-	if _, ok := buk.by[tagNameHash]; !ok {
-		t := make([]string, len(tagsValue))
+	if group == nil {
+		t := make([]string, len(tagsName))
 		copy(t, tagsName)
-		buk.by[tagNameHash] = t
-	}
-
-	group, ok := buk.group[tagNameHash]
-	if !ok {
 		group = &ptsGroup{
 			countLimit: buk.countLimit,
 		}
-		buk.group[tagNameHash] = group
+		buk.groups[tagNameHash] = append(buk.groups[tagNameHash], &tagNameGroup{
+			tagsName: t,
+			group:    group,
+		})
 	}
 
-	if ok := group.addMetric(tagsValue, fieldName, action, aggField); ok {
-		if buk.countLimit > 0 {
-			buk.curCount++
-			if buk.curCount >= buk.countLimit {
-				if buk.uploadFn != nil {
-					pts := endAgg(buk)
-					_ = buk.uploadFn(buk.category, buk.bukName, pts)
-				}
-				buk.curCount = 0
+	added := group.addMetric(tagsValue, fieldName, action, aggField)
+	if added && buk.countLimit > 0 {
+		buk.curCount++
+		if buk.curCount >= buk.countLimit {
+			if buk.uploadFn != nil {
+				pts = endAgg(buk)
+				uploadFn = buk.uploadFn
+				cat = buk.category
+				bukName = buk.bukName
 			}
+			buk.curCount = 0
 		}
-		return true
 	}
 
-	return false
+	buk.Unlock()
+
+	if len(pts) > 0 && uploadFn != nil {
+		_ = uploadFn(cat, bukName, pts)
+	}
+
+	return added
 }
 
 func newBucket(cat point.Category, name string, interval time.Duration,
@@ -286,8 +377,7 @@ func newBucket(cat point.Category, name string, interval time.Duration,
 		interval:   interval,
 		keepValue:  keepValue,
 		countLimit: count,
-		by:         map[uint64][]string{},
-		group:      map[uint64]*ptsGroup{},
+		groups:     map[uint64][]*tagNameGroup{},
 		uploadFn:   uploadFn,
 		category:   cat,
 		globalTags: gTags,
@@ -332,27 +422,36 @@ func conv2Pt(b *bucket, tagsName []string, aggTF *aggFields) (*point.Point, bool
 func endAgg(b *bucket) []*point.Point {
 	pts := []*point.Point{}
 
-	for tagNameHash, group := range b.group {
-		if group == nil {
-			continue
-		}
-		tagsName, ok := b.by[tagNameHash]
-		if !ok {
-			continue
-		}
-		for _, tl := range group.timeline {
-			if pt, ok := conv2Pt(b, tagsName, tl); ok {
-				pts = append(pts, pt)
+	for _, entries := range b.groups {
+		for _, entry := range entries {
+			if entry == nil || entry.group == nil {
+				continue
+			}
+			for _, bucketList := range entry.group.timeline {
+				for _, tl := range bucketList {
+					if pt, ok := conv2Pt(b, entry.tagsName, tl); ok {
+						pts = append(pts, pt)
+					}
+				}
 			}
 		}
 	}
 
 	if !b.keepValue {
-		b.by = map[uint64][]string{}
-		b.group = map[uint64]*ptsGroup{}
+		b.groups = map[uint64][]*tagNameGroup{}
+		b.curCount = 0
 	}
 
 	return pts
+}
+
+func isValidAggAction(action string) bool {
+	switch action {
+	case "avg", "sum", "min", "max", "set":
+		return true
+	default:
+		return false
+	}
 }
 
 type aggMetric interface {

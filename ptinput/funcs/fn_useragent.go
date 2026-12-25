@@ -8,10 +8,10 @@ package funcs
 import (
 	"fmt"
 
-	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
+	"github.com/mssola/user_agent"
 )
 
 func UserAgentChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
@@ -60,12 +60,33 @@ func UserAgent(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil //nolint:nilerr
 	}
 
-	dic, dicT := UserAgentHandle(cont)
+	pt, err := getPoint(ctx.InData())
+	if err != nil {
+		return nil
+	}
 
-	for k, val := range dic {
-		if dtype, ok := dicT[k]; ok {
-			_ = addKey2PtWithVal(ctx.InData(), prefix+k, val, dtype, ptinput.KindPtDefault)
-		}
+	ua := user_agent.New(cont)
+	browserName, browserVer := ua.Browser()
+	engineName, engineVer := ua.Engine()
+
+	if prefix == "" {
+		pt.Set("isMobile", ua.Mobile(), ast.Bool)
+		pt.Set("isBot", ua.Bot(), ast.Bool)
+		pt.Set("os", ua.OS(), ast.String)
+		pt.Set("browser", browserName, ast.String)
+		pt.Set("browserVer", browserVer, ast.String)
+		pt.Set("engine", engineName, ast.String)
+		pt.Set("engineVer", engineVer, ast.String)
+		pt.Set("ua", ua.Platform(), ast.String)
+	} else {
+		pt.Set(prefix+"isMobile", ua.Mobile(), ast.Bool)
+		pt.Set(prefix+"isBot", ua.Bot(), ast.Bool)
+		pt.Set(prefix+"os", ua.OS(), ast.String)
+		pt.Set(prefix+"browser", browserName, ast.String)
+		pt.Set(prefix+"browserVer", browserVer, ast.String)
+		pt.Set(prefix+"engine", engineName, ast.String)
+		pt.Set(prefix+"engineVer", engineVer, ast.String)
+		pt.Set(prefix+"ua", ua.Platform(), ast.String)
 	}
 
 	return nil

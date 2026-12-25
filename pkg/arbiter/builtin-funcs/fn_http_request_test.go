@@ -2,11 +2,12 @@ package funcs
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp/testserver"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/request"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 )
@@ -19,8 +20,7 @@ func mockHTTPResp(w http.ResponseWriter, r *http.Request) {
 
 func TestHTTPRequest(t *testing.T) {
 	cases := []ProgCase{}
-	server := httptest.NewServer(http.HandlerFunc(mockHTTPResp))
-	defer server.Close()
+	defer request.SetTransport(nil)
 
 	cases = append(cases, cHTTPRequest.Progs...)
 	for _, tc := range cases {
@@ -29,8 +29,7 @@ func TestHTTPRequest(t *testing.T) {
 		if v, ok := tc.privateData["blockedCIDRs"]; ok {
 			blockedCIDRs = v.([]string)
 		}
-		tc.Script = strings.Replace(tc.Script, replaceStr, server.URL, -1)
-		tc.Stdout = strings.Replace(tc.Stdout, replaceStr, server.URL, -1)
+
 		request.SetTransport(request.NewFilteringDialer(request.NewHostFilter(
 			blockedCIDRs,
 			nil,
@@ -39,6 +38,12 @@ func TestHTTPRequest(t *testing.T) {
 			100, time.Second*5,
 		)))
 
+		url := "http://127.0.0.1:80"
+		if len(blockedCIDRs) == 0 {
+			url = testserver.Serve(t, arbiterhttp.RequestTransport.Load(), http.HandlerFunc(mockHTTPResp))
+		}
+		tc.Script = strings.ReplaceAll(tc.Script, replaceStr, url)
+		tc.Stdout = strings.ReplaceAll(tc.Stdout, replaceStr, url)
 		runCase(t, tc, map[runtimev2.TaskP]any{
 			PHTTPClient: request.NewHTTPClient(0),
 		})

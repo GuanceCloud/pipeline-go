@@ -18,7 +18,7 @@ var FnValueTypeDesc = runtimev2.FnDesc{
 		{
 			Name: "val",
 			Desc: "The value to get the type of.",
-			Typs: []ast.DType{ast.String},
+			Typs: ast.AllTyp(),
 		},
 	},
 	Returns: []*runtimev2.Param{

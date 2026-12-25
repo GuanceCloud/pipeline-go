@@ -8,12 +8,29 @@ import (
 	"github.com/GuanceCloud/pipeline-go/ptinput/plmap"
 	"github.com/GuanceCloud/pipeline-go/ptinput/ptwindow"
 	plruntime "github.com/GuanceCloud/platypus/pkg/engine/runtime"
+	"github.com/GuanceCloud/platypus/pkg/parser"
+)
+
+// EngineBackend selects the execution engine used by compiled Platypus scripts.
+type EngineBackend uint8
+
+const (
+	// BackendAuto executes scripts on the Register Bytecode VM by default
+	// (falling back to Legacy AST only when opaque runtime.Opt closures are passed).
+	BackendAuto EngineBackend = iota
+	// BackendVM forces compilation and execution on the Register Bytecode VM.
+	BackendVM
+	// BackendLegacy forces execution on the reference AST interpreter (runtime v1).
+	BackendLegacy
+	// BackendShadowOracle executes both VM and Legacy AST and tracks any divergence.
+	BackendShadowOracle
 )
 
 type Opt struct {
-	Bucket   func() *plmap.AggBuckets
-	PtWindow func() *ptwindow.WindowPool
-	Cache    func() *plcache.Cache
+	Bucket       func() *plmap.AggBuckets
+	BucketShared bool
+	PtWindow     func() *ptwindow.WindowPool
+	Cache        func() *plcache.Cache
 
 	CustomFnSet bool
 	FnCall      map[string]plruntime.FuncCall
@@ -23,16 +40,20 @@ type Opt struct {
 
 	Cat       point.Category
 	Namespace string
+
+	Backend     EngineBackend
+	LanguageABI parser.LanguageABI
 }
 
 type Option func(*Opt)
 
-// WithAggBkt set agg bucket
+// WithAggBktUser sets a caller-owned agg bucket shared across scripts.
 func WithAggBktUser(bkt *plmap.AggBuckets) Option {
 	return func(o *Opt) {
 		o.Bucket = func() *plmap.AggBuckets {
 			return bkt
 		}
+		o.BucketShared = true
 	}
 }
 
@@ -41,6 +62,7 @@ func WithAggBkt(upFn plmap.UploadFunc, globalTags [][2]string) Option {
 		o.Bucket = func() *plmap.AggBuckets {
 			return plmap.NewAggBkt(upFn, globalTags)
 		}
+		o.BucketShared = false
 	}
 }
 
@@ -91,5 +113,21 @@ func WithFn(call map[string]plruntime.FuncCall,
 		o.CustomFnSet = true
 		o.FnCall = call
 		o.FnCheck = check
+	}
+}
+
+// WithBackend selects the Platypus execution backend (BackendAuto, BackendVM,
+// BackendLegacy, or BackendShadowOracle).
+func WithBackend(b EngineBackend) Option {
+	return func(o *Opt) {
+		o.Backend = b
+	}
+}
+
+// WithLanguageABI selects the Platypus parser/compiler language ABI
+// (e.g. parser.LanguageABILegacy or parser.LanguageABIWave1).
+func WithLanguageABI(abi parser.LanguageABI) Option {
+	return func(o *Opt) {
+		o.LanguageABI = abi
 	}
 }

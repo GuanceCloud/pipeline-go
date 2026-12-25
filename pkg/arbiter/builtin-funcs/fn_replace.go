@@ -6,10 +6,22 @@
 package funcs
 
 import (
+	"fmt"
+	"regexp"
+
+	"github.com/GuanceCloud/pipeline-go/internal/saferegexp"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+const maxReplaceOutputBytes = saferegexp.DefaultMaxReplaceOutputBytes
+
+// boundedReplaceAllString applies re.ReplaceAllString while rejecting outputs
+// that would exceed maxReplaceOutputBytes before allocating unbounded memory.
+func boundedReplaceAllString(re *regexp.Regexp, src, repl string) (string, bool) {
+	return saferegexp.BoundedReplaceAllString(re, src, repl, maxReplaceOutputBytes)
+}
 
 var FnReplaceDesc = runtimev2.FnDesc{
 	Name: "replace",
@@ -61,16 +73,21 @@ func FnReplace(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	if re, err := regexpCache.Get(pattern); err != nil {
+	re, reErr := regexpCache.Get(pattern)
+	if reErr != nil {
 		ctx.Regs.ReturnAppend(
 			runtimev2.V{V: val, T: ast.String},
 			runtimev2.V{V: false, T: ast.Bool},
 		)
-	} else {
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: re.ReplaceAllString(val, replacement), T: ast.String},
-			runtimev2.V{V: true, T: ast.Bool},
-		)
+		return nil
 	}
+	replaced, ok := boundedReplaceAllString(re, val, replacement)
+	if !ok {
+		return runtimev2.NewRunError(ctx, fmt.Sprintf("replace output exceeds max size %d bytes", maxReplaceOutputBytes), funcExpr.NamePos)
+	}
+	ctx.Regs.ReturnAppend(
+		runtimev2.V{V: replaced, T: ast.String},
+		runtimev2.V{V: true, T: ast.Bool},
+	)
 	return nil
 }

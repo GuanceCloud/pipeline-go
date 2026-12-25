@@ -6,11 +6,10 @@
 package funcs
 
 import (
-	"encoding/json"
-
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
+	"github.com/tidwall/gjson"
 )
 
 var FnValidJSONDesc = runtimev2.FnDesc{
@@ -41,7 +40,7 @@ func FnValidJSON(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError 
 		return err
 	}
 
-	valid := json.Valid([]byte(val))
+	valid := gjson.Valid(val)
 	ctx.Regs.ReturnAppend(
 		runtimev2.V{V: valid, T: ast.Bool},
 	)

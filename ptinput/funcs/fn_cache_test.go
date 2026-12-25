@@ -35,6 +35,52 @@ func TestCache(t *testing.T) {
 			expected: "123",
 			outkey:   "abc",
 		},
+		{
+			name: "test_set_get_int_dtype",
+			pl: `cache_set("n", 41, 5)
+			v = cache_get("n") + 1
+			add_key(abc, v)`,
+			in:       `[]`,
+			expected: int64(42),
+			outkey:   "abc",
+		},
+		{
+			name: "test_set_get_float_dtype",
+			pl: `cache_set("f", 1.5, 5)
+			v = cache_get("f") + 2.0
+			add_key(abc, v)`,
+			in:       `[]`,
+			expected: float64(3.5),
+			outkey:   "abc",
+		},
+		{
+			name: "test_set_get_bool_dtype",
+			pl: `cache_set("b", true, 5)
+			if cache_get("b") {
+				add_key(abc, true)
+			}`,
+			in:       `[]`,
+			expected: true,
+			outkey:   "abc",
+		},
+		{
+			name: "test_set_get_list_dtype",
+			pl: `cache_set("l", [1, 2, 3], 5)
+			v = cache_get("l")
+			add_key(abc, len(v))`,
+			in:       `[]`,
+			expected: int64(3),
+			outkey:   "abc",
+		},
+		{
+			name: "test_set_get_map_dtype",
+			pl: `cache_set("m", {"k": "val"}, 5)
+			v = cache_get("m")
+			add_key(abc, v["k"])`,
+			in:       `[]`,
+			expected: "val",
+			outkey:   "abc",
+		},
 	}
 
 	for idx, tc := range cases {

@@ -109,6 +109,64 @@ func (stats *RecStats) WriteUpdateTime(tags map[string]string) {
 	stats.metric.WriteUpdateTime(tags)
 }
 
+type MetricBinder interface {
+	BindMetric(tags map[string]string) *MetricHandle
+}
+
+type boundMetricState struct {
+	holder *statsHolder
+	handle *MetricHandle
+}
+
+// BoundMetric caches a pre-resolved Prometheus MetricHandle for a fixed script
+// tag set and automatically refreshes if SetStats swaps the global Stats instance.
+type BoundMetric struct {
+	tags  map[string]string
+	state atomic.Pointer[boundMetricState]
+}
+
+func NewBoundMetric(tags map[string]string) *BoundMetric {
+	return &BoundMetric{tags: tags}
+}
+
+func (b *BoundMetric) Write(pt, ptDrop, ptError float64, cost time.Duration) {
+	holder := statsState.Load()
+	if holder == nil || holder.value == nil {
+		return
+	}
+	if b == nil {
+		holder.value.WriteMetric(nil, pt, ptDrop, ptError, cost)
+		return
+	}
+
+	if st := b.state.Load(); st != nil && st.holder == holder {
+		if st.handle != nil {
+			st.handle.Write(pt, ptDrop, ptError, cost)
+			return
+		}
+		holder.value.WriteMetric(b.tags, pt, ptDrop, ptError, cost)
+		return
+	}
+
+	var handle *MetricHandle
+	if binder, ok := holder.value.(MetricBinder); ok {
+		handle = binder.BindMetric(b.tags)
+	}
+	b.state.Store(&boundMetricState{
+		holder: holder,
+		handle: handle,
+	})
+	if handle != nil {
+		handle.Write(pt, ptDrop, ptError, cost)
+		return
+	}
+	holder.value.WriteMetric(b.tags, pt, ptDrop, ptError, cost)
+}
+
+func (stats *RecStats) BindMetric(tags map[string]string) *MetricHandle {
+	return stats.metric.BindMetric(tags)
+}
+
 func (stats *RecStats) WriteMetric(tags map[string]string, pt, ptDrop, ptError float64, cost time.Duration) {
 	stats.metric.WriteMetric(tags, pt, ptDrop, ptError, cost)
 }

@@ -28,7 +28,7 @@ func NewDecoder(enc string) (*Decoder, error) {
 	var decoder *encoding.Decoder
 
 	switch enc {
-	case "'utf-8'":
+	case "utf-8", "'utf-8'":
 		decoder = unicode.UTF8.NewDecoder()
 	case "utf-16le", "'utf-16le'":
 		decoder = unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM).NewDecoder()

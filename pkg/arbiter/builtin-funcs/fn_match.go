@@ -11,7 +11,6 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
-	"github.com/dgraph-io/ristretto"
 )
 
 var FnMatchDesc = runtimev2.FnDesc{
@@ -52,38 +51,21 @@ func FnMatchCheck(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError
 }
 
 type RegexpCache struct {
-	c *ristretto.Cache
+	c *shardedLRU[*regexp.Regexp]
 }
 
 func (rc *RegexpCache) Get(pattern string) (*regexp.Regexp, error) {
-	var re *regexp.Regexp
-	if rc.c != nil {
-		if r, ok := rc.c.Get(pattern); ok && r != nil {
-			re = r.(*regexp.Regexp)
-			return re, nil
-		} else {
-			re, err := regexp.Compile(pattern)
-			if err != nil {
-				return nil, err
-			}
-			rc.c.Set(pattern, re, 1)
-			rc.c.Wait()
-			return re, nil
-		}
-	} else {
-		return regexp.Compile(pattern)
+	if rc != nil && rc.c != nil {
+		return rc.c.GetOrLoad(pattern, func() (*regexp.Regexp, error) {
+			return regexp.Compile(pattern)
+		})
 	}
+	return regexp.Compile(pattern)
 }
 
-var regexpCache = func() *RegexpCache {
-	v, _ := ristretto.NewCache(&ristretto.Config{
-		NumCounters: 1e7, // number of keys to track frequency of (10M).
-		MaxCost:     1e7, // maximum cost of cache (10M * ~260B = 260M).
-		BufferItems: 64,  // number of keys per Get buffer.
-	})
-
-	return &RegexpCache{c: v}
-}()
+var regexpCache = &RegexpCache{
+	c: newShardedLRU[*regexp.Regexp](patternCacheCapacity),
+}
 
 func FnMatch(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	val, err := runtimev2.GetParamString(ctx, funcExpr, FnMatchDesc.Params, 0)

@@ -6,6 +6,7 @@
 package funcs
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -13,6 +14,30 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/antchfx/xmlquery"
 )
+
+const (
+	maxXMLInputBytes  = 4 << 20 // 4 MiB input budget
+	maxXMLOutputBytes = 4 << 20 // 4 MiB output budget
+)
+
+func xmlQueryBounded(input, xpathExpr string) (string, bool, error) {
+	if len(input) > maxXMLInputBytes {
+		return "", false, fmt.Errorf("xml_query input exceeds max size %d bytes", maxXMLInputBytes)
+	}
+	doc, errParse := xmlquery.Parse(strings.NewReader(input))
+	if errParse != nil {
+		return "", false, nil
+	}
+	dest, qErr := xmlquery.Query(doc, xpathExpr)
+	if qErr != nil || dest == nil {
+		return "", false, nil
+	}
+	text := dest.InnerText()
+	if len(text) > maxXMLOutputBytes {
+		return "", false, fmt.Errorf("xml_query output exceeds max size %d bytes", maxXMLOutputBytes)
+	}
+	return text, true, nil
+}
 
 var FnXMLDesc = runtimev2.FnDesc{
 	Name: "xml_query",
@@ -56,23 +81,12 @@ func FnXML(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	doc, errParse := xmlquery.Parse(strings.NewReader(input))
-	if errParse != nil {
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: "", T: ast.String},
-			runtimev2.V{V: false, T: ast.Bool})
-		return nil
+	text, ok, capErr := xmlQueryBounded(input, xpathExpr)
+	if capErr != nil {
+		return runtimev2.NewRunError(ctx, capErr.Error(), funcExpr.NamePos)
 	}
-
-	if dest, err := xmlquery.Query(doc, xpathExpr); err != nil {
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: "", T: ast.String},
-			runtimev2.V{V: false, T: ast.Bool})
-		return nil
-	} else {
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: dest.InnerText(), T: ast.String},
-			runtimev2.V{V: true, T: ast.Bool})
-	}
+	ctx.Regs.ReturnAppend(
+		runtimev2.V{V: text, T: ast.String},
+		runtimev2.V{V: ok, T: ast.Bool})
 	return nil
 }

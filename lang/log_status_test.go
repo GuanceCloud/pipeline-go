@@ -158,3 +158,24 @@ func TestGetSetStatus(t *testing.T) {
 		"status": "notice",
 	}, pt.Tags())
 }
+
+func TestFilterByStatusCaseInsensitive(t *testing.T) {
+	// Normalized status for "ok"/"o"/"s" is uppercase "OK".
+	for _, inputStatus := range []string{"ok", "OK", "o", "s"} {
+		for _, ignore := range [][]string{{"ok"}, {"OK"}, {"Ok"}} {
+			pt := ptinput.NewPlPt(point.Logging, "", nil, map[string]any{
+				constants.FieldStatus: inputStatus,
+			}, time.Now())
+			ProcLoggingStatus(pt, false, ignore)
+			assert.Equal(t, "OK", pt.Fields()[constants.FieldStatus])
+			assert.True(t, pt.Dropped(), "status=%q ignore=%v should drop", inputStatus, ignore)
+		}
+	}
+
+	// Mixed-case statuses when normalization is disabled should also match case-insensitively.
+	pt := ptinput.NewPlPt(point.Logging, "", nil, map[string]any{
+		constants.FieldStatus: "INFO",
+	}, time.Now())
+	ProcLoggingStatus(pt, true, []string{"info"})
+	assert.True(t, pt.Dropped())
+}

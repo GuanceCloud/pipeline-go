@@ -157,7 +157,7 @@ func QueryReferTable(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErro
 			case float64:
 				dtype = ast.Float
 			default:
-				return nil
+				continue
 			}
 			_ = addKey2PtWithVal(ctx.InData(), k, v, dtype, ptinput.KindPtDefault)
 		}

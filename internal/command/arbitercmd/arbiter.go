@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter"
 	funcs "github.com/GuanceCloud/pipeline-go/pkg/arbiter/builtin-funcs"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/opt"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/request"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
@@ -109,6 +112,9 @@ func run(cfg *config, stdout io.Writer, args []string) error {
 		return err
 	}
 
+	if d < 0 {
+		return fmt.Errorf("--duration cannot be negative")
+	}
 	timeRange := []int64{
 		int64(ts-d.Milliseconds()/1e3) * 1e3,
 		ts * 1e3,
@@ -118,6 +124,7 @@ func run(cfg *config, stdout io.Writer, args []string) error {
 	if err := arbiter.Run(name, script,
 		arbiter.WithDQLOpenAPI(cfg.openapiEndpoint, cfg.openapiKey, timeRange),
 		arbiter.WithFuncs(funcs.Funcs),
+		arbiter.WithOptions(opt.NewOption()),
 		arbiter.WithStdout(runStdout),
 		arbiter.WithTrigger(tr),
 		arbiter.WithHTTPClient(request.NewHTTPClient(0)),
@@ -140,10 +147,12 @@ func fn(cfg *config, stdout io.Writer) {
 		return
 	}
 
+	names := slices.Sorted(maps.Keys(funcs.Funcs))
 	switch cfg.outFnFormat {
 	case "json":
 		var fnLi []runtimev2.Desc
-		for _, fn := range funcs.Funcs {
+		for _, name := range names {
+			fn := funcs.Funcs[name]
 			fnLi = append(fnLi, fn.Desc.OStruct())
 		}
 		b := bytes.NewBuffer([]byte{})
@@ -152,11 +161,13 @@ func fn(cfg *config, stdout io.Writer) {
 		_ = enc.Encode(fnLi)
 		fmt.Fprintln(stdout, b.String())
 	case "wide":
-		for _, fn := range funcs.Funcs {
+		for _, name := range names {
+			fn := funcs.Funcs[name]
 			fmt.Fprintln(stdout, fn.Desc.OMarkdown("    "))
 		}
 	default:
-		for _, fn := range funcs.Funcs {
+		for _, name := range names {
+			fn := funcs.Funcs[name]
 			fmt.Fprintln(stdout, fn.Desc.String())
 		}
 	}

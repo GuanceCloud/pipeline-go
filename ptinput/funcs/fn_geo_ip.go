@@ -8,7 +8,6 @@ package funcs
 import (
 	"fmt"
 
-	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
@@ -84,13 +83,27 @@ func GeoIP(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
-	if dic, err := GeoIPHandle(pt.GetIPDB(), ipStr); err != nil {
+	db := pt.GetIPDB()
+	if db == nil {
+		return nil
+	}
+
+	record, err := db.Geo(ipStr)
+	if err != nil {
 		l.Debugf("GeoIPHandle: %s, ignored", err)
 		return nil
+	}
+
+	if prefix == "" {
+		pt.Set("city", record.City, ast.String)
+		pt.Set("province", record.Region, ast.String)
+		pt.Set("country", record.Country, ast.String)
+		pt.Set("isp", record.Isp, ast.String)
 	} else {
-		for k, v := range dic {
-			_ = addKey2PtWithVal(ctx.InData(), prefix+k, v, ast.String, ptinput.KindPtDefault)
-		}
+		pt.Set(prefix+"city", record.City, ast.String)
+		pt.Set(prefix+"province", record.Region, ast.String)
+		pt.Set(prefix+"country", record.Country, ast.String)
+		pt.Set(prefix+"isp", record.Isp, ast.String)
 	}
 
 	return nil

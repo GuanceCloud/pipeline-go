@@ -61,9 +61,7 @@ var (
 
 func hashFn(ctx *runtime.Task, funcExpr *ast.CallExpr, vals ...any) *errchain.PlError {
 	text := vals[0].(string)
-	txt := *(*[]byte)(unsafe.Pointer(&text))
-	// todo: go1.20+
-	// textSlice := unsafe.Slice(unsafe.StringData(text), len(text))
+	txt := unsafe.Slice(unsafe.StringData(text), len(text))
 	method := vals[1].(string)
 
 	var sum string
