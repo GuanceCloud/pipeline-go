@@ -300,6 +300,25 @@ type LegacyPipelineBackend struct{}
 func (LegacyPipelineBackend) Name() string { return "legacy-ast-v1" }
 
 func (LegacyPipelineBackend) RunPipeline(_ context.Context, tc PipelineCase) PipelineResult {
+	return runPipelineWithBackend(tc, lang.BackendLegacy)
+}
+
+// VMPipelineBackend executes Pipeline scripts using the Register Bytecode VM (single-point Run).
+type VMPipelineBackend struct{}
+
+func (VMPipelineBackend) Name() string { return "register-vm-v1" }
+
+func (VMPipelineBackend) RunPipeline(_ context.Context, tc PipelineCase) PipelineResult {
+	return runPipelineWithBackend(tc, lang.BackendVM)
+}
+
+// VMBatchPipelineBackend executes Pipeline scripts using PlScript.RunBatch
+// (pooled *vm.VM + pooled *ptinput.PointView).
+type VMBatchPipelineBackend struct{}
+
+func (VMBatchPipelineBackend) Name() string { return "register-vm-batch-v1" }
+
+func (VMBatchPipelineBackend) RunPipeline(_ context.Context, tc PipelineCase) PipelineResult {
 	cat := tc.Category
 	if cat == point.UnknownCategory {
 		cat = point.Logging
@@ -311,7 +330,73 @@ func (LegacyPipelineBackend) RunPipeline(_ context.Context, tc PipelineCase) Pip
 			entry = k
 		}
 	}
-	compiled, errs := platypus.NewScripts(scripts, lang.WithCat(cat), lang.WithCache())
+	compiled, errs := platypus.NewScripts(scripts,
+		lang.WithCat(cat),
+		lang.WithCache(),
+		lang.WithBackend(lang.BackendVM),
+	)
+	if err, bad := errs[entry]; bad && err != nil {
+		for _, sc := range compiled {
+			sc.Cleanup()
+		}
+		return PipelineResult{CompileErr: err.Error()}
+	}
+	defer func() {
+		for _, sc := range compiled {
+			sc.Cleanup()
+		}
+	}()
+	sc := compiled[entry]
+	if sc == nil {
+		return PipelineResult{CompileErr: fmt.Sprintf("script %q not compiled", entry)}
+	}
+
+	ptTime := tc.Time
+	if ptTime.IsZero() {
+		ptTime = time.Unix(1700000000, 0).UTC()
+	}
+	fieldsCopy := make(map[string]any, len(tc.Fields))
+	for k, v := range tc.Fields {
+		fieldsCopy[k] = v
+	}
+	tagsCopy := make(map[string]string, len(tc.Tags))
+	for k, v := range tc.Tags {
+		tagsCopy[k] = v
+	}
+
+	plpt := ptinput.NewPlPt(cat, tc.Measurement, tagsCopy, fieldsCopy, ptTime)
+	rawPt := plpt.Point()
+	batchRes := sc.RunBatch([]*point.Point{rawPt}, nil, tc.LogOption)
+
+	wrapped := ptinput.PtWrap(cat, rawPt)
+	wrapped.MarkDrop(batchRes.Dropped > 0)
+	for _, sub := range batchRes.SubPlPts {
+		wrapped.AppendSubPoint(sub)
+	}
+	res := extractPipelineResult(wrapped)
+	if batchRes.Errors > 0 {
+		res.RuntimeErr = "batch runtime error"
+	}
+	return res
+}
+
+func runPipelineWithBackend(tc PipelineCase, backend lang.EngineBackend) PipelineResult {
+	cat := tc.Category
+	if cat == point.UnknownCategory {
+		cat = point.Logging
+	}
+	scripts := tc.Scripts
+	entry := tc.EntryScript
+	if entry == "" && len(scripts) == 1 {
+		for k := range scripts {
+			entry = k
+		}
+	}
+	compiled, errs := platypus.NewScripts(scripts,
+		lang.WithCat(cat),
+		lang.WithCache(),
+		lang.WithBackend(backend),
+	)
 	if err, bad := errs[entry]; bad && err != nil {
 		for _, sc := range compiled {
 			sc.Cleanup()

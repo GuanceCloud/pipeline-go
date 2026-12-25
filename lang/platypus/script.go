@@ -8,14 +8,19 @@ package platypus
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	plengine "github.com/GuanceCloud/platypus/pkg/engine"
 	plruntime "github.com/GuanceCloud/platypus/pkg/engine/runtime"
+	"github.com/GuanceCloud/platypus/pkg/parser"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 
+	"github.com/GuanceCloud/pipeline-go/constants"
 	"github.com/GuanceCloud/pipeline-go/lang"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/GuanceCloud/pipeline-go/ptinput/funcs"
@@ -35,15 +40,33 @@ type Opt struct {
 	Cache    *plcache.Cache
 }
 
+// BatchRunResult summarizes a PlScript.RunBatch execution.
+type BatchRunResult struct {
+	Kept      []*point.Point
+	SubPoints []*point.Point
+	SubPlPts  []ptinput.PlInputPt
+	Processed int
+	Dropped   int
+	Errors    int
+}
+
 type PlScript struct {
 	name    string
 	content string
 	proc    *plruntime.Script
 
+	vmProg        *vm.Program
+	schema        *ptinput.FieldSchema
+	legacyV1Funcs map[string]plruntime.FuncCall
+	backend       lang.EngineBackend
+	languageABI   parser.LanguageABI
+
 	opt        Opt
 	ownsBucket bool
 
 	metric *stats.BoundMetric
+
+	shadowMismatches atomic.Uint64
 
 	updateTS int64
 }
@@ -64,17 +87,49 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 		opt.Cat = point.Metric
 	}
 
+	var (
+		reg           *vm.FunctionRegistry
+		legacyV1Funcs map[string]plruntime.FuncCall
+	)
 	if !opt.CustomFnSet {
 		opt.FnCall = funcs.FuncsMap
 		opt.FnCheck = funcs.FuncsCheckMap
+		reg = funcs.DefaultPipelineVMRegistry()
+		legacyV1Funcs = funcs.DefaultPipelineLegacyV1Dispatch()
+	} else {
+		reg = funcs.BuildPipelineVMRegistry(opt.FnCall, opt.FnCheck)
+		legacyV1Funcs = funcs.BuildPipelineLegacyV1Dispatch(reg, opt.FnCall)
 	}
 
-	ret, retErr := plengine.ParseScript(scripts,
-		opt.FnCall, opt.FnCheck)
+	var (
+		ret     map[string]*plruntime.Script
+		retErr  map[string]error
+		vmProgs map[string]*vm.Program
+		vmErrs  map[string]error
+	)
 
-	retScipt := map[string]*PlScript{}
+	compileOpts := vm.CompileOptions{
+		Profile:     vm.ProfilePipelineV1,
+		Registry:    reg,
+		LanguageABI: opt.LanguageABI,
+	}
 
-	for name, ng := range ret {
+	if opt.LanguageABI >= parser.LanguageABIWave1 {
+		vmProgs, vmErrs = vm.CompileBundle(scripts, compileOpts)
+		retErr = vmErrs
+	} else {
+		ret, retErr = plengine.ParseScript(scripts, opt.FnCall, opt.FnCheck)
+		if opt.Backend != lang.BackendLegacy {
+			vmProgs, vmErrs = vm.CompileBundle(scripts, compileOpts)
+		}
+		if opt.Backend == lang.BackendVM {
+			retErr = vmErrs
+		}
+	}
+
+	retScript := map[string]*PlScript{}
+
+	buildScript := func(name string, ng *plruntime.Script, prog *vm.Program) *PlScript {
 		tags := map[string]string{
 			"category":  opt.Cat.String(),
 			"name":      name,
@@ -89,12 +144,20 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 			}
 		}
 
+		schema := buildScriptSchema(prog, opt.Cat)
+		funcs.BindVMProgramSchema(prog, schema)
+
 		s := &PlScript{
-			name:     name,
-			content:  scripts[name],
-			proc:     ng,
-			updateTS: time.Now().UnixNano(),
-			metric:   stats.NewBoundMetric(tags),
+			name:          name,
+			content:       scripts[name],
+			proc:          ng,
+			vmProg:        prog,
+			schema:        schema,
+			legacyV1Funcs: legacyV1Funcs,
+			backend:       opt.Backend,
+			languageABI:   opt.LanguageABI,
+			updateTS:      time.Now().UnixNano(),
+			metric:        stats.NewBoundMetric(tags),
 			opt: Opt{
 				Meta:      tags,
 				Cat:       opt.Cat,
@@ -109,18 +172,93 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 		if opt.PtWindow != nil {
 			s.opt.PtWindow = opt.PtWindow()
 		}
-		if opt.Cache != nil && scriptUsesCache(ng) {
+		if opt.Cache != nil && (scriptUsesCache(ng) || (prog != nil && prog.Effects&vm.EffectCache != 0)) {
 			s.opt.Cache = opt.Cache()
 		}
-
-		retScipt[name] = s
+		return s
 	}
 
-	return retScipt, retErr
+	if opt.LanguageABI >= parser.LanguageABIWave1 || opt.Backend == lang.BackendVM {
+		for name, prog := range vmProgs {
+			var ng *plruntime.Script
+			if ret != nil {
+				ng = ret[name]
+			}
+			retScript[name] = buildScript(name, ng, prog)
+		}
+	} else {
+		for name, ng := range ret {
+			var prog *vm.Program
+			if vmProgs != nil {
+				prog = vmProgs[name]
+			}
+			retScript[name] = buildScript(name, ng, prog)
+		}
+	}
+
+	return retScript, retErr
+}
+
+func buildScriptSchema(prog *vm.Program, cat point.Category) *ptinput.FieldSchema {
+	if prog == nil {
+		return nil
+	}
+	// prog.Keys MUST appear first at exact indices 0..len(prog.Keys)-1 so
+	// vm.SlotInput.GetSlot(keyIdx) aligns 1-to-1 with FieldSlot(keyIdx).
+	keys := make([]string, 0, len(prog.Keys)+len(prog.OutputKeys)+4)
+	keys = append(keys, prog.Keys...)
+	keys = append(keys, prog.OutputKeys...)
+
+	if len(prog.Refs) > 0 {
+		visited := make(map[*vm.Program]struct{}, len(prog.Refs)+1)
+		visited[prog] = struct{}{}
+		var collectRefs func(p *vm.Program)
+		collectRefs = func(p *vm.Program) {
+			for _, child := range p.Refs {
+				if child == nil {
+					continue
+				}
+				if _, seen := visited[child]; seen {
+					continue
+				}
+				visited[child] = struct{}{}
+				keys = append(keys, child.Keys...)
+				keys = append(keys, child.OutputKeys...)
+				collectRefs(child)
+			}
+		}
+		collectRefs(prog)
+	}
+
+	keys = append(keys, "time")
+	if cat == point.Logging {
+		keys = append(keys, constants.FieldStatus)
+	}
+	return ptinput.NewFieldSchema(keys...)
 }
 
 func (script *PlScript) Engine() *plruntime.Script {
 	return script.proc
+}
+
+// VMProgram returns the compiled Register Bytecode VM program, if available.
+func (script *PlScript) VMProgram() *vm.Program {
+	return script.vmProg
+}
+
+// FieldSchema returns the static PointView FieldSchema derived from VMProgram.
+func (script *PlScript) FieldSchema() *ptinput.FieldSchema {
+	return script.schema
+}
+
+// Backend returns the configured EngineBackend for this script.
+func (script *PlScript) Backend() lang.EngineBackend {
+	return script.backend
+}
+
+// ShadowMismatches returns the number of discrepancies observed under BackendShadowOracle.
+func (script *PlScript) ShadowMismatches() uint64 {
+	return script.shadowMismatches.Load()
 }
 
 func (script *PlScript) Run(plpt ptinput.PlInputPt, signal plruntime.Signal, opt *lang.LogOption,
@@ -135,7 +273,7 @@ func (script *PlScript) RunWithRuntimeOpts(
 	runtimeOpts ...plruntime.Opt,
 ) error {
 	startTime := time.Now()
-	if script.proc == nil {
+	if script.proc == nil && script.vmProg == nil {
 		return fmt.Errorf("no script")
 	}
 
@@ -147,12 +285,31 @@ func (script *PlScript) RunWithRuntimeOpts(
 	plpt.SetCache(script.opt.Cache)
 	plpt.SetPtWinPool(script.opt.PtWindow)
 
-	err := script.proc.Run(plpt, signal, runtimeOpts...)
-	if err != nil {
-		script.writeMetric(1, 0, 1, time.Since(startTime))
-		return err
+	useLegacy := script.backend == lang.BackendLegacy ||
+		script.vmProg == nil ||
+		(len(runtimeOpts) > 0 && script.proc != nil)
+
+	if useLegacy {
+		if script.proc == nil {
+			return fmt.Errorf("no legacy script")
+		}
+		err := script.proc.Run(plpt, signal, runtimeOpts...)
+		if err != nil {
+			script.writeMetric(1, 0, 1, time.Since(startTime))
+			return err
+		}
+		script.finishSinglePoint(plpt, opt, startTime)
+		return nil
 	}
 
+	if script.backend == lang.BackendShadowOracle && script.proc != nil {
+		return script.runShadowOracle(plpt, signal, opt, startTime)
+	}
+
+	return script.runVMSingle(plpt, signal, opt, startTime)
+}
+
+func (script *PlScript) finishSinglePoint(plpt ptinput.PlInputPt, opt *lang.LogOption, startTime time.Time) {
 	if script.opt.Cat == point.Logging {
 		var disable bool
 		var ignore []string
@@ -178,8 +335,305 @@ func (script *PlScript) RunWithRuntimeOpts(
 	for _, v := range plpt.GetSubPoint() {
 		v.KeyTime2Time()
 	}
+}
 
+func (script *PlScript) runVMSingle(
+	plpt ptinput.PlInputPt,
+	signal plruntime.Signal,
+	opt *lang.LogOption,
+	startTime time.Time,
+) error {
+	v := vm.Acquire()
+	defer vm.Release(v)
+
+	if ptWrap, ok := plpt.(*ptinput.Pt); ok && ptWrap.Point() != nil && script.schema != nil {
+		pv := ptinput.AcquirePointView()
+		defer ptinput.ReleasePointView(pv)
+
+		pv.BindPt(ptWrap, script.schema)
+
+		err := v.Execute(script.vmProg, vm.ExecOptions{
+			Input:         pv,
+			SlotInput:     pv.SlotInput(),
+			HostPoint:     pv,
+			Signal:        signal,
+			LegacyV1Funcs: script.legacyV1Funcs,
+		})
+		if err != nil {
+			pv.CommitPt() // preserve CommitPrefixError semantics
+			script.writeMetric(1, 0, 1, time.Since(startTime))
+			return err
+		}
+
+		if script.opt.Cat == point.Logging {
+			var disable bool
+			var ignore []string
+			if opt != nil {
+				disable = opt.DisableAddStatusField
+				ignore = opt.IgnoreStatus
+			}
+			if pv.GetStatusMapping() {
+				lang.ProcLoggingStatus(pv, disable, ignore)
+			}
+		}
+
+		dropped := pv.Dropped()
+		pv.KeyTime2Time()
+		pv.CommitPt()
+
+		if dropped {
+			script.writeMetric(1, 1, 0, time.Since(startTime))
+		} else {
+			script.writeMetric(1, 0, 0, time.Since(startTime))
+		}
+
+		for _, sub := range ptWrap.GetSubPoint() {
+			sub.KeyTime2Time()
+		}
+		return nil
+	}
+
+	err := v.Execute(script.vmProg, vm.ExecOptions{
+		Input:         plpt,
+		HostPoint:     plpt,
+		Signal:        signal,
+		LegacyV1Funcs: script.legacyV1Funcs,
+	})
+	if err != nil {
+		script.writeMetric(1, 0, 1, time.Since(startTime))
+		return err
+	}
+
+	script.finishSinglePoint(plpt, opt, startTime)
 	return nil
+}
+
+func (script *PlScript) runShadowOracle(
+	plpt ptinput.PlInputPt,
+	signal plruntime.Signal,
+	opt *lang.LogOption,
+	startTime time.Time,
+) error {
+	var shadow *ptinput.Pt
+	if ptWrap, ok := plpt.(*ptinput.Pt); ok && ptWrap.Point() != nil {
+		shadowPt := clonePointForShadow(ptWrap.Point(), ptWrap.Category())
+		shadow = ptinput.PtWrap(ptWrap.Category(), shadowPt)
+		shadow.SetAggBuckets(script.opt.Bucket)
+		shadow.SetCache(script.opt.Cache)
+		shadow.SetPtWinPool(script.opt.PtWindow)
+		shadow.SetIPDB(ptWrap.GetIPDB())
+		shadow.SetPlReferTables(ptWrap.GetPlReferTables())
+		shadow.SetStatusMapping(ptWrap.GetStatusMapping())
+		shadow.MarkDrop(ptWrap.Dropped())
+	}
+
+	vmErr := script.runVMSingle(plpt, signal, opt, startTime)
+
+	if shadow != nil {
+		legErr := script.proc.Run(shadow, signal)
+		if legErr == nil {
+			if script.opt.Cat == point.Logging {
+				var disable bool
+				var ignore []string
+				if opt != nil {
+					disable = opt.DisableAddStatusField
+					ignore = opt.IgnoreStatus
+				}
+				if shadow.GetStatusMapping() {
+					lang.ProcLoggingStatus(shadow, disable, ignore)
+				}
+			}
+			shadow.KeyTime2Time()
+		}
+		if (vmErr != nil) != (legErr != nil) || !shadowPointsEqual(plpt, shadow) {
+			script.shadowMismatches.Add(1)
+		}
+	}
+
+	return vmErr
+}
+
+func clonePointForShadow(src *point.Point, cat point.Category) *point.Point {
+	kvs := src.KVs()
+	cloned := make(point.KVs, 0, len(kvs))
+	for _, kv := range kvs {
+		if kv == nil {
+			continue
+		}
+		cp := *kv
+		switch v := kv.Val.(type) {
+		case *point.Field_S:
+			sv := *v
+			cp.Val = &sv
+		case *point.Field_I:
+			iv := *v
+			cp.Val = &iv
+		case *point.Field_U:
+			uv := *v
+			cp.Val = &uv
+		case *point.Field_F:
+			fv := *v
+			cp.Val = &fv
+		case *point.Field_B:
+			bv := *v
+			cp.Val = &bv
+		case *point.Field_D:
+			b := make([]byte, len(v.D))
+			copy(b, v.D)
+			cp.Val = &point.Field_D{D: b}
+		case *point.Field_A:
+			if v.A != nil {
+				av := *v.A
+				b := make([]byte, len(v.A.Value))
+				copy(b, v.A.Value)
+				av.Value = b
+				cp.Val = &point.Field_A{A: &av}
+			}
+		}
+		cloned = append(cloned, &cp)
+	}
+	var opts []point.Option
+	if !src.Time().IsZero() {
+		opts = append(opts, point.WithTime(src.Time()))
+	}
+	_ = cat
+	return point.NewPoint(src.Name(), cloned, opts...)
+}
+
+func shadowPointsEqual(a, b ptinput.PlInputPt) bool {
+	if a.Dropped() != b.Dropped() ||
+		a.GetPtName() != b.GetPtName() ||
+		a.PtTime().UnixNano() != b.PtTime().UnixNano() {
+		return false
+	}
+	if !reflect.DeepEqual(a.Tags(), b.Tags()) {
+		return false
+	}
+	return reflect.DeepEqual(a.Fields(), b.Fields())
+}
+
+// RunBatch executes the script across a batch of points reusing a single
+// pooled *vm.VM and pooled *ptinput.PointView, with one batched metric write.
+// Partial mutations prior to a runtime error are committed (CommitPrefixError).
+func (script *PlScript) RunBatch(
+	pts []*point.Point,
+	signal plruntime.Signal,
+	opt *lang.LogOption,
+) BatchRunResult {
+	res := BatchRunResult{
+		Kept: make([]*point.Point, 0, len(pts)),
+	}
+	if len(pts) == 0 {
+		return res
+	}
+
+	startTime := time.Now()
+	if script.proc == nil && script.vmProg == nil {
+		res.Processed = len(pts)
+		res.Errors = len(pts)
+		res.Kept = append(res.Kept, pts...)
+		return res
+	}
+
+	isLogging := script.opt.Cat == point.Logging
+	var disableStatus bool
+	var ignoreStatus []string
+	if opt != nil {
+		disableStatus = opt.DisableAddStatusField
+		ignoreStatus = opt.IgnoreStatus
+	}
+
+	if script.backend == lang.BackendLegacy || script.vmProg == nil {
+		for _, pt := range pts {
+			if pt == nil {
+				continue
+			}
+			res.Processed++
+			plpt := ptinput.PtWrap(script.opt.Cat, pt)
+			plpt.SetAggBuckets(script.opt.Bucket)
+			plpt.SetCache(script.opt.Cache)
+			plpt.SetPtWinPool(script.opt.PtWindow)
+			if err := script.proc.Run(plpt, signal); err != nil {
+				res.Errors++
+				res.Kept = append(res.Kept, pt)
+				continue
+			}
+			if isLogging && plpt.GetStatusMapping() {
+				lang.ProcLoggingStatus(plpt, disableStatus, ignoreStatus)
+			}
+			plpt.KeyTime2Time()
+			for _, sub := range plpt.GetSubPoint() {
+				sub.KeyTime2Time()
+				res.SubPlPts = append(res.SubPlPts, sub)
+				if sp := sub.Point(); sp != nil {
+					res.SubPoints = append(res.SubPoints, sp)
+				}
+			}
+			if plpt.Dropped() {
+				res.Dropped++
+				continue
+			}
+			res.Kept = append(res.Kept, pt)
+		}
+		script.writeMetric(float64(res.Processed), float64(res.Dropped), float64(res.Errors), time.Since(startTime))
+		return res
+	}
+
+	v := vm.Acquire()
+	defer vm.Release(v)
+
+	pv := ptinput.AcquirePointView()
+	defer ptinput.ReleasePointView(pv)
+
+	execOpts := vm.ExecOptions{
+		Input:         pv,
+		SlotInput:     pv.SlotInput(),
+		HostPoint:     pv,
+		Signal:        signal,
+		LegacyV1Funcs: script.legacyV1Funcs,
+	}
+
+	for _, pt := range pts {
+		if pt == nil {
+			continue
+		}
+		res.Processed++
+		pv.BindBatch(pt, script.opt.Cat, script.schema, script.opt.Bucket, script.opt.Cache, script.opt.PtWindow)
+		if err := v.Execute(script.vmProg, execOpts); err != nil {
+			pv.Commit() // CommitPrefixError invariant
+			res.Errors++
+			res.Kept = append(res.Kept, pt)
+			for _, sub := range pv.GetSubPoint() {
+				sub.KeyTime2Time()
+				res.SubPlPts = append(res.SubPlPts, sub)
+				if sp := sub.Point(); sp != nil {
+					res.SubPoints = append(res.SubPoints, sp)
+				}
+			}
+			continue
+		}
+		if isLogging && pv.GetStatusMapping() {
+			lang.ProcLoggingStatus(pv, disableStatus, ignoreStatus)
+		}
+		dropped := pv.Dropped()
+		pv.KeyTime2Time()
+		pv.Commit()
+		for _, sub := range pv.GetSubPoint() {
+			sub.KeyTime2Time()
+			res.SubPlPts = append(res.SubPlPts, sub)
+			if sp := sub.Point(); sp != nil {
+				res.SubPoints = append(res.SubPoints, sp)
+			}
+		}
+		if dropped {
+			res.Dropped++
+			continue
+		}
+		res.Kept = append(res.Kept, pt)
+	}
+
+	script.writeMetric(float64(res.Processed), float64(res.Dropped), float64(res.Errors), time.Since(startTime))
+	return res
 }
 
 func (script *PlScript) Name() string {

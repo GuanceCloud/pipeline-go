@@ -6,6 +6,7 @@ import (
 	"github.com/GuanceCloud/pipeline-go/constants"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
 	plast "github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 )
 
 type LogOption struct {
@@ -63,6 +64,36 @@ func filterByStatus(stats string, filterRule []string) bool {
 
 func ProcLoggingStatus(plpt ptinput.PlInputPt, disable bool, ignore []string) {
 	status := constants.DefaultStatus
+
+	if pv, ok := plpt.(*ptinput.PointView); ok {
+		if slot, hasSlot := pv.StatusSlot(); hasSlot {
+			if v, exists := pv.GetSlotValue(slot); exists && v.Kind == vm.KindString {
+				status = v.Str
+			}
+			if !disable {
+				status = normalizeStatus(status)
+				pv.SetSlotValue(slot, vm.StringValue(status), false)
+			}
+			if filterByStatus(status, ignore) {
+				pv.MarkDrop(true)
+			}
+			return
+		}
+	}
+
+	if fpt, ok := plpt.(ptinput.FastVMPoint); ok {
+		if v, exists := fpt.GetVMValue(constants.FieldStatus); exists && v.Kind == vm.KindString {
+			status = v.Str
+		}
+		if !disable {
+			status = normalizeStatus(status)
+			fpt.SetVMValue(constants.FieldStatus, vm.StringValue(status), false)
+		}
+		if filterByStatus(status, ignore) {
+			plpt.MarkDrop(true)
+		}
+		return
+	}
 
 	if s, _, err := plpt.Get(constants.FieldStatus); err == nil {
 		if s, ok := s.(string); ok {

@@ -19,9 +19,24 @@ import (
 	"github.com/GuanceCloud/pipeline-go/ptinput/refertable"
 	"github.com/GuanceCloud/pipeline-go/ptinput/utils"
 	"github.com/GuanceCloud/platypus/pkg/ast"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 	"github.com/goccy/go-json"
 	"github.com/spf13/cast"
 )
+
+// FastVMPoint is an optional zero-boxing extension implemented by *PointView
+// and *Pt so Tier 1 Register VM builtins read and write scalar fields without
+// boxing values into any.
+// Callers must pass scalar vm.Value kinds (Nil/Bool/Int/Float/String) to SetVMValue;
+// container values (List/Map) should be normalized or passed via PlInputPt.Set/SetTag.
+type FastVMPoint interface {
+	PlInputPt
+	GetVMValue(key string) (vm.Value, bool)
+	SetVMValue(key string, val vm.Value, asTag bool) bool
+	DeleteKey(key string)
+}
+
+var _ FastVMPoint = (*Pt)(nil)
 
 func pointAnyRaw(x any) (any, error) {
 	anyVal, ok := x.(*point.Field_A)
@@ -353,6 +368,209 @@ func (pp *Pt) _set(k string, v any, asTag bool, asField bool) {
 
 func (pp *Pt) Delete(k string) {
 	pp.pt.Del(k)
+}
+
+func (pp *Pt) DeleteKey(k string) {
+	pp.pt.Del(k)
+}
+
+func (pp *Pt) GetVMValue(k string) (vm.Value, bool) {
+	kv := pp.pt.KVs().Get(k)
+	if kv == nil {
+		return vm.Value{}, false
+	}
+	return kvToVMValue(kv), true
+}
+
+func (pp *Pt) SetVMValue(k string, v vm.Value, asTag bool) bool {
+	kvs := pp.pt.KVs()
+	idx := -1
+	existAsTag := false
+	for i, kv := range kvs {
+		if kv.Key == k {
+			idx = i
+			existAsTag = kv.IsTag
+			break
+		}
+	}
+	if existAsTag {
+		asTag = true
+	}
+	if asTag && v.Kind != vm.KindString {
+		v = vm.StringValue(vmValueToTagString(v))
+	}
+	if idx >= 0 {
+		if updatePointFieldVM(kvs[idx], v, asTag) {
+			return true
+		}
+		kvs[idx] = newPointFieldVM(k, v, asTag)
+		return true
+	}
+	kvs = append(kvs, newPointFieldVM(k, v, asTag))
+	pp.pt.PBPoint().Fields = kvs
+	return true
+}
+
+func kvToVMValue(kv *point.Field) vm.Value {
+	if kv == nil {
+		return vm.NilValue()
+	}
+	switch kv.Val.(type) {
+	case *point.Field_S:
+		return vm.StringValue(kv.GetS())
+	case *point.Field_I:
+		return vm.IntValue(kv.GetI())
+	case *point.Field_U:
+		return vm.IntValue(int64(kv.GetU()))
+	case *point.Field_F:
+		return vm.FloatValue(kv.GetF())
+	case *point.Field_B:
+		return vm.BoolValue(kv.GetB())
+	case *point.Field_D:
+		return vm.StringValue(string(kv.GetD()))
+	case *point.Field_A:
+		v, dt := getVal(kv, false)
+		if dt == ast.String {
+			if s, ok := v.(string); ok {
+				return vm.StringValue(s)
+			}
+		}
+		return vm.NilValue()
+	default:
+		return vm.NilValue()
+	}
+}
+
+func vmValueToTagString(v vm.Value) string {
+	switch v.Kind {
+	case vm.KindString:
+		return v.Str
+	case vm.KindInt:
+		return strconv.FormatInt(v.Int(), 10)
+	case vm.KindFloat:
+		return strconv.FormatFloat(v.Float(), 'f', -1, 64)
+	case vm.KindBool:
+		return strconv.FormatBool(v.Bool())
+	default:
+		return ""
+	}
+}
+
+func vmValueToAny(v vm.Value) (any, ast.DType) {
+	switch v.Kind {
+	case vm.KindString:
+		return v.Str, ast.String
+	case vm.KindInt:
+		return v.Int(), ast.Int
+	case vm.KindFloat:
+		return v.Float(), ast.Float
+	case vm.KindBool:
+		return v.Bool(), ast.Bool
+	case vm.KindNil, vm.KindUnbound:
+		return nil, ast.Nil
+	case vm.KindVoid:
+		return nil, ast.Void
+	default:
+		return nil, ast.Nil
+	}
+}
+
+func updatePointFieldVM(existing *point.Field, v vm.Value, asTag bool) bool {
+	if existing == nil || existing.IsTag != asTag {
+		return false
+	}
+	switch v.Kind {
+	case vm.KindString:
+		if f, ok := existing.Val.(*point.Field_S); ok {
+			f.S = v.Str
+			existing.Type = point.UNSPECIFIED
+			existing.Unit = ""
+			existing.Description = ""
+			return true
+		}
+	case vm.KindInt:
+		if f, ok := existing.Val.(*point.Field_I); ok {
+			f.I = v.Int()
+			existing.Type = point.UNSPECIFIED
+			existing.Unit = ""
+			existing.Description = ""
+			return true
+		}
+	case vm.KindFloat:
+		if f, ok := existing.Val.(*point.Field_F); ok {
+			f.F = v.Float()
+			existing.Type = point.UNSPECIFIED
+			existing.Unit = ""
+			existing.Description = ""
+			return true
+		}
+	case vm.KindBool:
+		if f, ok := existing.Val.(*point.Field_B); ok {
+			f.B = v.Bool()
+			existing.Type = point.UNSPECIFIED
+			existing.Unit = ""
+			existing.Description = ""
+			return true
+		}
+	}
+	return false
+}
+
+func newPointFieldVM(k string, v vm.Value, asTag bool) *point.Field {
+	if asTag && v.Kind != vm.KindString {
+		v = vm.StringValue(vmValueToTagString(v))
+	}
+	if point.GetPointPool() == nil {
+		switch v.Kind {
+		case vm.KindString:
+			w := &fieldWithS{
+				f: point.Field{Key: k, IsTag: asTag},
+				v: point.Field_S{S: v.Str},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case vm.KindInt:
+			w := &fieldWithI{
+				f: point.Field{Key: k},
+				v: point.Field_I{I: v.Int()},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case vm.KindFloat:
+			w := &fieldWithF{
+				f: point.Field{Key: k},
+				v: point.Field_F{F: v.Float()},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case vm.KindBool:
+			w := &fieldWithB{
+				f: point.Field{Key: k},
+				v: point.Field_B{B: v.Bool()},
+			}
+			w.f.Val = &w.v
+			return &w.f
+		case vm.KindNil, vm.KindVoid, vm.KindUnbound:
+			return point.NewKV(k, nil)
+		}
+	}
+
+	switch v.Kind {
+	case vm.KindString:
+		kv := point.NewKV(k, v.Str)
+		if asTag {
+			kv.IsTag = true
+		}
+		return kv
+	case vm.KindInt:
+		return point.NewKV(k, v.Int())
+	case vm.KindFloat:
+		return point.NewKV(k, v.Float())
+	case vm.KindBool:
+		return point.NewKV(k, v.Bool())
+	default:
+		return point.NewKV(k, nil)
+	}
 }
 
 func (pp *Pt) RenameKey(from, to string) error {

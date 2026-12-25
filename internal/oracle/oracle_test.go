@@ -81,8 +81,13 @@ drop()
 		},
 	}
 
-	// Self-differential baseline must have 0 mismatches.
-	rep := RunPipelineCorpus(context.Background(), LegacyPipelineBackend{}, []PipelineBackend{LegacyPipelineBackend{}}, cases)
+	// Differential parity between Legacy AST and Register VM (single + RunBatch) must have 0 mismatches.
+	rep := RunPipelineCorpus(
+		context.Background(),
+		LegacyPipelineBackend{},
+		[]PipelineBackend{VMPipelineBackend{}, VMBatchPipelineBackend{}},
+		cases,
+	)
 	require.Equal(t, len(cases), rep.Total)
 	require.Equal(t, len(cases), rep.Passed)
 	require.Equal(t, 0, rep.Failed)
