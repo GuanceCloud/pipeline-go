@@ -1,6 +1,7 @@
 package plcache
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -141,4 +142,57 @@ func TestCache(t *testing.T) {
 		go fnGet()
 	}
 	wg.Wait()
+	cache.Stop()
+}
+
+func TestCache_MaxEntriesBound(t *testing.T) {
+	cache, err := NewCache(50*time.Millisecond, 10)
+	assert.NoError(t, err)
+	defer cache.Stop()
+
+	cache.SetMaxEntries(50)
+	for i := 0; i < 200; i++ {
+		assert.NoError(t, cache.Set(fmt.Sprintf("k-%d", i), i, time.Minute))
+	}
+	assert.LessOrEqual(t, cache.Len(), 50)
+
+	// Shrinking max entries evicts excess immediately.
+	cache.SetMaxEntries(10)
+	assert.LessOrEqual(t, cache.Len(), 10)
+}
+
+func TestCache_ConcurrentSetGetTickStopRace(t *testing.T) {
+	cache, err := NewCache(2*time.Millisecond, 4)
+	assert.NoError(t, err)
+	cache.SetMaxEntries(100)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 1000; i++ {
+				k := fmt.Sprintf("k-%d-%d", id, i%150)
+				_ = cache.Set(k, i, 5*time.Millisecond)
+				_, _, _ = cache.Get(k)
+			}
+		}(g)
+	}
+	time.Sleep(15 * time.Millisecond)
+	cache.Stop()
+	wg.Wait()
+}
+
+func BenchmarkCacheSet(b *testing.B) {
+	cache, err := NewCache(time.Second, 100)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer cache.Stop()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = cache.Set("bench-key", "bench-val", 10*time.Second)
+	}
 }

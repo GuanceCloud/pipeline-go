@@ -4,16 +4,18 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
+	"sync"
 	"testing"
 
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp/testserver"
 	"github.com/GuanceCloud/platypus/pkg/token"
 	"github.com/stretchr/testify/require"
 )
 
 func TestDQLCliKodoAlignTime(t *testing.T) {
 	var bodies []map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testserver.Start(t, arbiterhttp.DQL, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
 		var got map[string]any
@@ -23,9 +25,8 @@ func TestDQLCliKodoAlignTime(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"message":"","error_code":"","content":[{"Series":[],"query_progress":{"scanned_compressed_bytes":0,"scanned_rows":0}}]}`))
 	}))
-	defer srv.Close()
 
-	cli := NewDQLKodo(srv.URL, "wksp", nil)
+	cli := NewDQLKodo(srv, "wksp", nil)
 	_, err := cli.Query(token.LnColPos{}, "M::cpu", "dql", 10, 0, 0, nil, true, true)
 	require.NoError(t, err)
 	_, err = cli.Query(token.LnColPos{}, "M::cpu", "dql", 10, 0, 0, nil, false, false)
@@ -42,7 +43,7 @@ func TestDQLCliKodoAlignTime(t *testing.T) {
 
 func TestDQLCliOpenAPIAlignTime(t *testing.T) {
 	var bodies []map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testserver.Start(t, arbiterhttp.DQL, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
 		var got map[string]any
@@ -52,9 +53,8 @@ func TestDQLCliOpenAPIAlignTime(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"content":{"data":[{"series":[]}]},"errorCode":"","message":"","success":true}`))
 	}))
-	defer srv.Close()
 
-	cli := NewDQLOpenAPI(srv.URL, OpenAPIPath, "key", nil)
+	cli := NewDQLOpenAPI(srv, OpenAPIPath, "key", nil)
 	_, err := cli.Query(token.LnColPos{}, "M::cpu", "dql", 10, 0, 0, nil, true, true)
 	require.NoError(t, err)
 	_, err = cli.Query(token.LnColPos{}, "M::cpu", "dql", 10, 0, 0, nil, false, false)
@@ -87,4 +87,42 @@ func openAPIQuery(t *testing.T, body map[string]any) map[string]any {
 	query, ok := queryWrap["query"].(map[string]any)
 	require.True(t, ok)
 	return query
+}
+
+func TestKodoProgress(t *testing.T) {
+	server := testserver.Start(t, client, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"content":[{"query_progress":{"scanned_rows":3,"scanned_compressed_bytes":5}}]}`)
+	}))
+	cli := NewDQLKodo(server, "test", nil)
+	query := func() {
+		if _, err := cli.Query(token.LnColPos{}, "q", "dql", 10, 0, 0, nil, true, true); err != nil {
+			t.Error(err)
+		}
+	}
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(query)
+	}
+	wg.Wait()
+	require.Equal(t, ProgressMetric{ScannedRows: 36, ScannedCompressedBytes: 60, Count: 12}, *cli.MetricTotal)
+	cli.MetricTotal = nil
+	query()
+	resp := &QueryResultKodo{Content: []*QueryContent{{}}}
+	require.Empty(t, cli.GetSeries(resp, &ProgressMetric{}))
+	require.Empty(t, cli.GetSeries(resp, nil))
+}
+
+func TestOpenAPIMessageAndTags(t *testing.T) {
+	server := testserver.Start(t, client, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"message":"warning","errorCode":"","content":{"data":[{"series":[{"tags":{"a":"x"},"columns":["c"],"values":[[1],[2]]}]}]}}`)
+	}))
+	cli := NewDQLOpenAPI(server, OpenAPIPath, "", nil)
+	res, err := cli.Query(token.LnColPos{}, "q", "dql", 10, 0, 0, nil, true, true)
+	require.NoError(t, err)
+	require.Equal(t, "warning", res["message"])
+	rows := res["series"].([]any)[0].([]any)
+	rows[0].(map[string]any)["tags"].(map[string]any)["a"] = "changed"
+	require.Equal(t, "x", rows[1].(map[string]any)["tags"].(map[string]any)["a"])
 }

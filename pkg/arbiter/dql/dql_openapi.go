@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
 
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/errcode"
 	"github.com/GuanceCloud/platypus/pkg/token"
 )
@@ -97,7 +99,7 @@ func (cli *DQLCliOpenAPI) Query(pos token.LnColPos, q, qTyp string, limit, offse
 
 	contentType := resp.Header.Get("Content-Type")
 	if strings.Contains(contentType, "application/json") {
-		buf, err := io.ReadAll(resp.Body)
+		buf, err := arbiterhttp.ReadBody(resp.Body)
 		if err != nil {
 			return nil, err
 		}
@@ -107,18 +109,15 @@ func (cli *DQLCliOpenAPI) Query(pos token.LnColPos, q, qTyp string, limit, offse
 			return nil, err
 		}
 
-		// result["body"] = mp
-		if v, ok := mp["errorCode"]; ok {
-			if v, ok := v.(string); ok && v != "" {
-				result["error_code"] = v
-			}
-		} else if v, ok := mp["message"]; ok {
-			if v, ok := v.(string); ok && v != "" {
-				result["message"] = v
-			}
+		if code, _ := mp["errorCode"].(string); code != "" {
+			result["error_code"] = code
+		}
+		if message, _ := mp["message"].(string); message != "" {
+			result["message"] = message
 		}
 		result["series"] = cli.GetSeries(mp)
 	} else {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		result["error_code"] = errcode.ArbiterFnErr
 		result["message"] = fmt.Sprintf(
 			"expected Content-Type of the request response was `%s`, but it was actually `%s`",
@@ -199,20 +198,8 @@ func getSeries(series []any) []any {
 			continue
 		}
 
-		var tags map[string]any
-		if v, ok := elem["tags"]; ok {
-			if v, ok := v.(map[string]any); ok {
-				tags = v
-			}
-		}
-		if v, ok := elem["name"]; ok {
-			if v, ok := v.(string); ok {
-				if tags == nil {
-					tags = map[string]any{}
-				}
-				tags["name"] = v
-			}
-		}
+		tags, _ := elem["tags"].(map[string]any)
+		name, hasName := elem["name"].(string)
 
 		pts := []any{}
 
@@ -230,8 +217,15 @@ func getSeries(series []any) []any {
 					cols[n] = c[i]
 				}
 			}
+			rowTags := maps.Clone(tags)
+			if hasName {
+				if rowTags == nil {
+					rowTags = map[string]any{}
+				}
+				rowTags["name"] = name
+			}
 			pts = append(pts, map[string]any{
-				"tags":    tags,
+				"tags":    rowTags,
 				"columns": cols,
 			})
 

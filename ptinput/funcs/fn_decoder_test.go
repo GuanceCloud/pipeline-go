@@ -80,3 +80,21 @@ func TestDecode(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeUTF8Unquoted(t *testing.T) {
+	dec, err := NewDecoder("utf-8")
+	tu.Equals(t, nil, err)
+	tu.Assert(t, dec != nil, "expected non-nil utf-8 decoder")
+
+	runner, err := NewTestingRunner(`decode(_, "utf-8")`)
+	tu.Equals(t, nil, err)
+
+	pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": "你好 utf-8"}, time.Now())
+	errR := runScript(runner, pt)
+	if errR != nil {
+		t.Fatal(errR)
+	}
+	v, _, err := pt.Get("message")
+	tu.Equals(t, nil, err)
+	tu.Equals(t, "你好 utf-8", v)
+}

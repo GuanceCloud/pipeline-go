@@ -8,6 +8,7 @@ package offload
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/logger"
@@ -78,6 +79,8 @@ func newDataChan() *dataChan {
 type OffloadWorker struct {
 	ch       *dataChan
 	stopChan chan struct{}
+	stopOnce sync.Once
+	sendMu   sync.RWMutex
 
 	sender Receiver
 }
@@ -108,6 +111,7 @@ func NewOffloader(cfg *OffloadConfig) (*OffloadWorker, error) {
 
 func (offload *OffloadWorker) Customer(ctx context.Context, cat point.Category) error {
 	flushTicker := time.NewTicker(flushInterval)
+	defer flushTicker.Stop()
 	var ch chan []*point.Point
 
 	switch cat { //nolint:exhaustive
@@ -121,32 +125,46 @@ func (offload *OffloadWorker) Customer(ctx context.Context, cat point.Category) 
 
 	var lbID uint64 = 0 // taking modulus to achieve load balancing
 
+	flush := func() {
+		if len(ptsCache) == 0 {
+			return
+		}
+		if err := offload.sender.Send(lbID, cat, ptsCache); err != nil {
+			l.Errorf("offload send failed: %v", err)
+		}
+		ptsCache = make([]*point.Point, 0, ptsBuf)
+		lbID++
+	}
+
+loop:
 	for {
 		select {
 		case pts := <-ch:
 			ptsCache, lbID = offload.sendOrCache(lbID, cat, ptsCache, pts)
-
 		case <-flushTicker.C:
-			if len(ptsCache) > 0 {
-				if err := offload.sender.Send(lbID, cat, ptsCache); err != nil {
-					l.Errorf("offload send failed: %w", err)
-				}
-				ptsCache = make([]*point.Point, 0, ptsBuf)
-				lbID++
-			}
+			flush()
 		case <-offload.stopChan:
-			if err := offload.sender.Send(lbID, cat, ptsCache); err != nil {
-				l.Errorf("offload send failed: %w", err)
-			}
-			return nil
-
+			// Wait for sends already in flight to finish before draining.
+			offload.sendMu.Lock()
+			offload.sendMu.Unlock()
+			break loop
 		case <-ctx.Done():
-			if err := offload.sender.Send(lbID, cat, ptsCache); err != nil {
-				l.Errorf("offload send failed: %w", err)
-			}
-			return nil
+			break loop
 		}
 	}
+
+	// Other consumers may also be draining this queue.
+drain:
+	for range len(ch) {
+		select {
+		case pts := <-ch:
+			ptsCache, lbID = offload.sendOrCache(lbID, cat, ptsCache, pts)
+		default:
+			break drain
+		}
+	}
+	flush()
+	return nil
 }
 
 func (offload *OffloadWorker) sendOrCache(s uint64, cat point.Category, cache []*point.Point, ptsInput []*point.Point) ([]*point.Point, uint64) {
@@ -157,33 +175,40 @@ func (offload *OffloadWorker) sendOrCache(s uint64, cat point.Category, cache []
 		cache = append(cache, ptsInput...)
 
 	case diff == len(ptsInput):
-		// append and send
-		cache = append(cache, ptsInput...)
-		if err := offload.sender.Send(s, cat, cache); err != nil {
-			l.Errorf("offload send failed: %w", err)
+		if len(cache) == 0 {
+			if err := offload.sender.Send(s, cat, ptsInput[:ptsBuf:ptsBuf]); err != nil {
+				l.Errorf("offload send failed: %v", err)
+			}
+		} else {
+			// append and send
+			cache = append(cache, ptsInput...)
+			if err := offload.sender.Send(s, cat, cache); err != nil {
+				l.Errorf("offload send failed: %v", err)
+			}
+			// new slice
+			cache = make([]*point.Point, 0, ptsBuf)
 		}
-		// new slice
-		cache = make([]*point.Point, 0, ptsBuf)
 		s++
 
 	case diff < len(ptsInput):
-		cache = append(cache, ptsInput[:diff]...)
-		if err := offload.sender.Send(s, cat, cache); err != nil {
-			l.Errorf("offload send failed: %w", err)
-		}
-		cache = make([]*point.Point, 0, ptsBuf)
-
-		ptsInput = ptsInput[diff:]
-		for i := 0; i < len(ptsInput)/ptsBuf; i++ {
-			cache = append(cache, ptsInput[i*ptsBuf:(i+1)*ptsBuf]...)
+		if len(cache) > 0 {
+			cache = append(cache, ptsInput[:diff]...)
 			if err := offload.sender.Send(s, cat, cache); err != nil {
-				l.Errorf("offload send failed: %w", err)
+				l.Errorf("offload send failed: %v", err)
 			}
 			cache = make([]*point.Point, 0, ptsBuf)
+			ptsInput = ptsInput[diff:]
 		}
 
-		if i := len(ptsInput) % ptsBuf; i > 0 {
-			cache = append(cache, ptsInput[len(ptsInput)-i:]...)
+		for len(ptsInput) >= ptsBuf {
+			if err := offload.sender.Send(s, cat, ptsInput[:ptsBuf:ptsBuf]); err != nil {
+				l.Errorf("offload send failed: %v", err)
+			}
+			ptsInput = ptsInput[ptsBuf:]
+		}
+
+		if len(ptsInput) > 0 {
+			cache = append(cache, ptsInput...)
 		}
 		s++
 	}
@@ -199,17 +224,23 @@ func (offload *OffloadWorker) Send(cat point.Category, pts []*point.Point) error
 		return fmt.Errorf("logging data chan not ready")
 	}
 
-	switch cat { //nolint:exhaustive
-	case point.Logging:
-		offload.ch.logging <- pts
+	offload.sendMu.RLock()
+	defer offload.sendMu.RUnlock()
+	select {
+	case <-offload.stopChan:
+		return fmt.Errorf("offload worker stopped")
 	default:
 	}
-
-	return nil
+	select {
+	case <-offload.stopChan:
+		return fmt.Errorf("offload worker stopped")
+	case offload.ch.logging <- pts:
+		return nil
+	}
 }
 
 func (offload *OffloadWorker) Stop() {
 	if offload.stopChan != nil {
-		close(offload.stopChan)
+		offload.stopOnce.Do(func() { close(offload.stopChan) })
 	}
 }

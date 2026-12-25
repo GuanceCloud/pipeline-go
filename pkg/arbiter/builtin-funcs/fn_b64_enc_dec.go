@@ -45,10 +45,6 @@ var FnB64EncDesc = runtimev2.FnDesc{
 			Desc: "The encoded string.",
 			Typs: []ast.DType{ast.String},
 		},
-		{
-			Desc: "Whether encoding is successful.",
-			Typs: []ast.DType{ast.Bool},
-		},
 	},
 }
 
@@ -75,11 +71,10 @@ func FnB64Dec(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 func FnB64EncCheck(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	return runtimev2.CheckPassParam(ctx, expr, FnB64EncDesc.Params)
-
 }
 
 func FnB64Enc(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
-	data, err := runtimev2.GetParamString(ctx, funcExpr, FnB64DecDesc.Params, 0)
+	data, err := runtimev2.GetParamString(ctx, funcExpr, FnB64EncDesc.Params, 0)
 	if err != nil {
 		return err
 	}

@@ -98,7 +98,7 @@
 
 ## `b64enc` {#fn-b64enc}
 
-函数原型： `fn b64enc(data: str) -> (str, bool)`
+函数原型： `fn b64enc(data: str) -> str`
 
 函数描述： Base64 encoding.
 
@@ -110,7 +110,6 @@
 函数返回值：
 
 - `str`: The encoded string.
-- `bool`: Whether encoding is successful.
 
 
 函数示例：
@@ -185,7 +184,7 @@
     标准输出：
 
     ```txt
-    {"detail":{"exeception":"TypeError(\"echo() missing 1 required positional argument: 'arg_1'\")"},"error":"call function failed, api status code 599","message":"Func task failed","ok":false,"reason":"EFuncFailed"}
+    {"detail":{"exception":"TypeError(\"echo() missing 1 required positional argument: 'arg_1'\")"},"error":"call function failed, api status code 599","message":"Func task failed","ok":false,"reason":"EFuncFailed"}
     ```
 
     
@@ -629,7 +628,7 @@
 
 ## `dump_json` {#fn-dump_json}
 
-函数原型： `fn dump_json(v: str, indent: str = "") -> (str, bool)`
+函数原型： `fn dump_json(v: bool|int|float|str|list|map, indent: str = "") -> (str, bool)`
 
 函数描述： Returns the JSON encoding of v.
 
@@ -2378,7 +2377,7 @@
 
 ## `value_type` {#fn-value_type}
 
-函数原型： `fn value_type(val: str) -> str`
+函数原型： `fn value_type(val: bool|int|float|str|list|map) -> str`
 
 函数描述： Returns the type of the value.
 

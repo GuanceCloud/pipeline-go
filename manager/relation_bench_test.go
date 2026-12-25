@@ -204,3 +204,43 @@ func cloneRelationMap(rel map[string]string, suffix string) map[string]string {
 	}
 	return cloned
 }
+
+func BenchmarkRelationQueryExactOnlyMiss(b *testing.B) {
+	rel := make(map[string]string, 1000)
+	for i := 0; i < 1000; i++ {
+		rel[fmt.Sprintf("exact-service-%04d", i)] = fmt.Sprintf("service-%04d.p", i)
+	}
+	rl := NewPipelineRelation()
+	rl.UpdateRelation(1, map[point.Category]map[string]string{
+		point.Logging: rel,
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = rl.Query(point.Logging, "unmatched-source-name")
+	}
+}
+
+func BenchmarkRelationQueryHighCardinality(b *testing.B) {
+	bc := buildPrefixHeavyBenchmarkCase()
+	rl := NewPipelineRelation()
+	rl.UpdateRelation(1, map[point.Category]map[string]string{
+		point.Logging: bc.rel,
+	})
+
+	// Prime past 4096 entries, then query a rolling hot set of 64 new sources.
+	for i := 0; i < 5000; i++ {
+		_, _ = rl.Query(point.Logging, fmt.Sprintf("svc-prod-cold-%05d", i))
+	}
+	hotSources := make([]string, 64)
+	for i := range hotSources {
+		hotSources[i] = fmt.Sprintf("svc-prod-hot-%02d", i)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = rl.Query(point.Logging, hotSources[i&63])
+	}
+}

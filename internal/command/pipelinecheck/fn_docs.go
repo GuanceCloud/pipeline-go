@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/GuanceCloud/pipeline-go/ptinput/funcs"
 )
@@ -293,34 +294,23 @@ func compactFunctionDocs(docs []functionDoc) []functionDoc {
 }
 
 func makeSnippet(markdown, query string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
 	plain := collapseSpace(stripMarkdownFences(markdown))
 	lower := strings.ToLower(plain)
-	idx := strings.Index(lower, strings.ToLower(query))
-	if idx < 0 {
-		if len(plain) <= maxLen {
-			return plain
-		}
-		return strings.TrimSpace(plain[:maxLen]) + "..."
-	}
+	idx := max(0, strings.Index(lower, strings.ToLower(query)))
+	match := utf8.RuneCountInString(lower[:idx])
+	runes := []rune(plain)
+	start := max(0, match-maxLen/3)
+	end := min(len(runes), start+maxLen)
+	start = max(0, end-maxLen)
 
-	start := idx - maxLen/3
-	if start < 0 {
-		start = 0
-	}
-	end := start + maxLen
-	if end > len(plain) {
-		end = len(plain)
-		start = end - maxLen
-		if start < 0 {
-			start = 0
-		}
-	}
-
-	snippet := strings.TrimSpace(plain[start:end])
+	snippet := strings.TrimSpace(string(runes[start:end]))
 	if start > 0 {
 		snippet = "..." + snippet
 	}
-	if end < len(plain) {
+	if end < len(runes) {
 		snippet += "..."
 	}
 	return snippet

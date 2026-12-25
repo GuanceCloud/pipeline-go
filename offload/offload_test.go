@@ -7,6 +7,7 @@ package offload
 
 import (
 	"context"
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
@@ -113,5 +114,17 @@ func TestDataKitHTTP(t *testing.T) {
 		t.Fatal("err == nil")
 	} else {
 		t.Log(err)
+	}
+
+	rcv, err := NewDKRecver([]string{"http://127.0.0.1:9529"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := rcv.httpCli.Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("expected *http.Transport")
+	}
+	if tr.MaxIdleConnsPerHost != 64 {
+		t.Fatalf("expected MaxIdleConnsPerHost=64, got %d", tr.MaxIdleConnsPerHost)
 	}
 }

@@ -148,3 +148,46 @@ func TestDz(t *testing.T) {
 		})
 	}
 }
+
+func TestCoverUnicodeAndNegativeRanges(t *testing.T) {
+	cases := []struct {
+		name string
+		pl   string
+		in   string
+		want string
+	}{
+		{
+			name: "negative-tail-ascii",
+			pl:   "json(_, `str`); cover(`str`, [-4, -1])",
+			in:   `{"str": "13838130517"}`,
+			want: "1383813****",
+		},
+		{
+			name: "mixed-han-and-nonhan-utf8",
+			pl:   "json(_, `str`); cover(`str`, [2, 5])",
+			in:   `{"str": "a刘é波z"}`,
+			want: "a＊*＊*",
+		},
+		{
+			name: "start-zero-noop",
+			pl:   "json(_, `str`); cover(`str`, [0, 3])",
+			in:   `{"str": "abcdef"}`,
+			want: "abcdef",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, err := NewTestingRunner(tc.pl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": tc.in}, time.Now())
+			if errR := runScript(runner, pt); errR != nil {
+				t.Fatal(errR)
+			}
+			v, _, _ := pt.Get("str")
+			tu.Equals(t, tc.want, v)
+		})
+	}
+}

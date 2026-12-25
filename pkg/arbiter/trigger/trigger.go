@@ -3,6 +3,10 @@ package trigger
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math"
+	"slices"
+	"strconv"
 	"sync"
 )
 
@@ -27,7 +31,7 @@ func (tr *Trigger) Trigger(result any, status string, dimTags, relatedData map[s
 	tr.rwMutex.Lock()
 	defer tr.rwMutex.Unlock()
 
-	tags := map[string]string{}
+	tags := make(map[string]string, len(dimTags))
 
 	for k, v := range dimTags {
 		tags[k] = dimensionTagValueToString(v)
@@ -37,7 +41,7 @@ func (tr *Trigger) Trigger(result any, status string, dimTags, relatedData map[s
 		Result:        result,
 		Status:        status,
 		DimensionTags: tags,
-		RelatedData:   relatedData,
+		RelatedData:   maps.Clone(relatedData),
 	}
 	if check_workspace_uuid != "" {
 		data.CheckWorkspaceUUID = check_workspace_uuid
@@ -47,8 +51,28 @@ func (tr *Trigger) Trigger(result any, status string, dimTags, relatedData map[s
 }
 
 func dimensionTagValueToString(v any) string {
-	if v, ok := v.(string); ok {
-		return v
+	switch x := v.(type) {
+	case string:
+		return x
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case int:
+		return strconv.Itoa(x)
+	case float64:
+		if x == 0 {
+			if math.Signbit(x) {
+				return "-0"
+			}
+			return "0"
+		}
+		abs := math.Abs(x)
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && abs >= 1e-6 && abs < 1e21 {
+			return strconv.FormatFloat(x, 'f', -1, 64)
+		}
+	case bool:
+		return strconv.FormatBool(x)
+	case nil:
+		return "null"
 	}
 
 	b, err := json.Marshal(v)
@@ -62,5 +86,10 @@ func (tr *Trigger) Result() []Data {
 	tr.rwMutex.RLock()
 	defer tr.rwMutex.RUnlock()
 
-	return tr.vals
+	result := slices.Clone(tr.vals)
+	for i := range result {
+		result[i].RelatedData = maps.Clone(result[i].RelatedData)
+		result[i].DimensionTags = maps.Clone(result[i].DimensionTags)
+	}
+	return result
 }

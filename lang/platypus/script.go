@@ -40,7 +40,8 @@ type PlScript struct {
 	content string
 	proc    *plruntime.Script
 
-	opt Opt
+	opt        Opt
+	ownsBucket bool
 
 	metric *stats.BoundMetric
 
@@ -103,6 +104,7 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 
 		if opt.Bucket != nil {
 			s.opt.Bucket = opt.Bucket()
+			s.ownsBucket = !opt.BucketShared
 		}
 		if opt.PtWindow != nil {
 			s.opt.PtWindow = opt.PtWindow()
@@ -202,7 +204,7 @@ func (script *PlScript) Content() string {
 
 // Cleanup is used to clean up resources
 func (script *PlScript) Cleanup() {
-	if script.opt.Bucket != nil {
+	if script.opt.Bucket != nil && script.ownsBucket {
 		script.opt.Bucket.StopAllBukScanner()
 	}
 	if script.opt.Cache != nil {

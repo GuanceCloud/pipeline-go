@@ -484,3 +484,25 @@ func parseScipt(s string, funcs []*Function) (*runtime.Script, error) {
 
 	return nil, fmt.Errorf("parser func error")
 }
+
+func TestRunZeroParamFunc(t *testing.T) {
+	called := false
+	fn := NewFunc("noop_fn", nil, nil, [2]*PLDoc{nil, nil},
+		func(ctx *runtime.Task, funcExpr *ast.CallExpr, vals ...any) *errchain.PlError {
+			called = true
+			return nil
+		})
+
+	script, err := parseScipt(`noop_fn()`, []*Function{fn})
+	assert.NoError(t, err)
+	assert.NotNil(t, script)
+
+	pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": "x"}, time.Now())
+	errR := script.Run(pt, nil)
+	assert.Nil(t, errR)
+	assert.True(t, called)
+
+	// Passing an unexpected arg to a 0-param function must fail check cleanly.
+	_, err = parseScipt(`noop_fn("extra")`, []*Function{fn})
+	assert.Error(t, err)
+}

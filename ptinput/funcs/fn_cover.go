@@ -7,6 +7,7 @@ package funcs
 
 import (
 	"fmt"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 
@@ -111,17 +112,30 @@ func Cover(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
-	if end > utf8.RuneCountInString(cont) {
-		end = utf8.RuneCountInString(cont)
+	ascii := true
+	for i := 0; i < len(cont); i++ {
+		if cont[i] >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
 	}
 
-	// end less than 0  become greater than 0
-	if end < 0 {
-		end += utf8.RuneCountInString(cont) + 1
+	runeCount := len(cont)
+	if !ascii {
+		runeCount = utf8.RuneCountInString(cont)
 	}
-	// start less than 0  become greater than 0
+
+	if end > runeCount {
+		end = runeCount
+	}
+
+	// end less than 0 become greater than 0
+	if end < 0 {
+		end += runeCount + 1
+	}
+	// start less than 0 become greater than 0
 	if start <= 0 {
-		start += utf8.RuneCountInString(cont) + 1
+		start += runeCount + 1
 	}
 
 	// unreasonable subscript
@@ -131,19 +145,57 @@ func Cover(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		// return runtime.NewRunError(ctx, "invalid cover range", funcExpr.Param[1].StartPos())
 	}
 
-	arrCont := []rune(cont)
-
-	for i := 0; i < len(arrCont); i++ {
-		if i+1 >= start && i < end {
-			if unicode.Is(unicode.Han, arrCont[i]) {
-				arrCont[i] = rune('＊')
-			} else {
-				arrCont[i] = rune('*')
-			}
-		}
+	lo := start - 1
+	if lo < 0 {
+		lo = 0
+	}
+	hi := end
+	if hi > runeCount {
+		hi = runeCount
 	}
 
-	_ = addKey2PtWithVal(ctx.InData(), key, string(arrCont),
+	var masked string
+	if lo >= hi {
+		masked = cont
+	} else if ascii {
+		var b strings.Builder
+		b.Grow(len(cont))
+		b.WriteString(cont[:lo])
+		for i := lo; i < hi; i++ {
+			b.WriteByte('*')
+		}
+		b.WriteString(cont[hi:])
+		masked = b.String()
+	} else {
+		var b strings.Builder
+		b.Grow(len(cont))
+		runeIdx := 0
+		bytePos := 0
+		for bytePos < len(cont) && runeIdx < lo {
+			_, size := utf8.DecodeRuneInString(cont[bytePos:])
+			bytePos += size
+			runeIdx++
+		}
+		if bytePos > 0 {
+			b.WriteString(cont[:bytePos])
+		}
+		for bytePos < len(cont) && runeIdx < hi {
+			r, size := utf8.DecodeRuneInString(cont[bytePos:])
+			if r >= utf8.RuneSelf && unicode.Is(unicode.Han, r) {
+				b.WriteString("＊")
+			} else {
+				b.WriteByte('*')
+			}
+			bytePos += size
+			runeIdx++
+		}
+		if bytePos < len(cont) {
+			b.WriteString(cont[bytePos:])
+		}
+		masked = b.String()
+	}
+
+	_ = addKey2PtWithVal(ctx.InData(), key, masked,
 		ast.String, ptinput.KindPtDefault)
 
 	return nil

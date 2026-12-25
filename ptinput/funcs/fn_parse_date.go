@@ -19,8 +19,11 @@ import (
 func ParseDateChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if err := normalizeFuncArgsDeprecated(funcExpr, []string{
 		"key", "yy", "MM", "dd", "hh", "mm", "ss", "ms", "us", "ns", "zone",
-	}, 0); err != nil {
+	}, 1); err != nil {
 		return runtime.NewRunError(ctx, err.Error(), funcExpr.NamePos)
+	}
+	if _, err := getKeyName(funcExpr.Param[0]); err != nil {
+		return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[0].StartPos())
 	}
 	return nil
 }
@@ -34,6 +37,10 @@ func ParseDate(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	var yy int
 	var MM time.Month
 	var dd, hh, mm, ss, ms, us, ns int
+
+	if len(funcExpr.Param) == 0 || funcExpr.Param[0] == nil {
+		return runtime.NewRunError(ctx, "parameter key is required", funcExpr.NamePos)
+	}
 
 	key, err := getKeyName(funcExpr.Param[0])
 	if err != nil {

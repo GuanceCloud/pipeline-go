@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestRunJSONMessage(t *testing.T) {
@@ -146,5 +147,51 @@ func TestFunctionDocShow(t *testing.T) {
 	doc := res.Functions[0]
 	if doc.Name != "grok" || doc.Signature == "" || doc.Markdown == "" {
 		t.Fatalf("unexpected grok doc: %+v", doc)
+	}
+}
+
+func TestSnippetRuneBoundaries(t *testing.T) {
+	for _, tc := range []struct{ query, want string }{
+		{"目标", "...文目标结尾..."},
+		{"missing", "K中文目标..."},
+	} {
+		got := makeSnippet("K中文目标结尾例子", tc.query, 5)
+		if !utf8.ValidString(got) || got != tc.want {
+			t.Errorf("snippet %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestRunWithoutMessage(t *testing.T) {
+	for _, flag := range []string{"--field", "--tag"} {
+		var out, stderr bytes.Buffer
+		code := run([]string{"--cmd", `add_key(result, "ran")`, "--category", "metric", flag, "source=test", "--expect", "result=ran"}, &out, &stderr)
+		if code != 0 {
+			t.Fatalf("%s: %s %s", flag, out.String(), stderr.String())
+		}
+		var res checkResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.Output == nil || res.Output.Fields["result"] != "ran" {
+			t.Fatalf("script did not run with %s", flag)
+		}
+		if _, ok := res.Input.Fields["message"]; ok {
+			t.Fatal("unexpected input message")
+		}
+	}
+}
+
+func TestDroppedMessageStaysDropped(t *testing.T) {
+	var out, stderr bytes.Buffer
+	if run([]string{"--cmd", "drop_key(message)", "--message", "dropped"}, &out, &stderr) != 0 {
+		t.Fatalf("%s %s", out.String(), stderr.String())
+	}
+	var res checkResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := res.Result.ExtractedFields["message"]; ok {
+		t.Fatal("summary restored dropped message")
 	}
 }

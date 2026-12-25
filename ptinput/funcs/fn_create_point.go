@@ -12,6 +12,7 @@ import (
 
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
+	"github.com/GuanceCloud/pipeline-go/ptinput/ptwindow"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
@@ -72,11 +73,11 @@ func CreatePoint(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	} else {
 		return runtime.NewRunError(ctx, fmt.Sprintf(
 			"type of parameter expected to be string, got %s",
-			reflect.TypeOf(v)), funcExpr.Param[0].StartPos())
+			reflect.TypeOf(name)), funcExpr.Param[0].StartPos())
 	}
 
 	if tags, _, err := runtime.RunStmt(ctx, funcExpr.Param[1]); err != nil {
-		return nil
+		return err
 	} else if tags != nil {
 		if tKV, ok := tags.(map[string]any); ok {
 			if len(tKV) > 0 {
@@ -95,7 +96,7 @@ func CreatePoint(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	if fields, _, err := runtime.RunStmt(ctx, funcExpr.Param[2]); err != nil {
-		return nil
+		return err
 	} else if fields != nil {
 		if fKV, ok := fields.(map[string]any); ok {
 			if len(fKV) > 0 {
@@ -124,7 +125,7 @@ func CreatePoint(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	var ptTime time.Time
 	if arg := funcExpr.Param[3]; arg != nil {
 		if pTS, _, err := runtime.RunStmt(ctx, arg); err != nil {
-			return nil
+			return err
 		} else if pTS != nil {
 			if ts, ok := pTS.(int64); ok {
 				if ts > 0 {
@@ -140,7 +141,7 @@ func CreatePoint(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	if arg := funcExpr.Param[4]; arg != nil {
 		if catName, _, err := runtime.RunStmt(ctx, arg); err != nil {
-			return nil
+			return err
 		} else if catName != nil {
 			if catN, ok := catName.(string); ok {
 				ptCat = ptCategory(catN)
@@ -160,6 +161,15 @@ func CreatePoint(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	plpt := ptinput.NewPlPt(ptCat, ptName, ptTags, ptFields, ptTime)
+	if ptIn != nil {
+		plpt.SetIPDB(ptIn.GetIPDB())
+		plpt.SetPlReferTables(ptIn.GetPlReferTables())
+		plpt.SetAggBuckets(ptIn.GetAggBuckets())
+		plpt.SetCache(ptIn.GetCache())
+		if wp, ok := ptIn.(interface{ GetPtWinPool() *ptwindow.WindowPool }); ok {
+			plpt.SetPtWinPool(wp.GetPtWinPool())
+		}
+	}
 	if arg := funcExpr.Param[5]; arg != nil {
 		if refCall, ok := funcExpr.PrivateData.(*ast.CallExpr); ok {
 			if srcipt, ok := refCall.PrivateData.(*runtime.Script); ok {

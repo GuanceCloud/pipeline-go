@@ -10,7 +10,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/GuanceCloud/pipeline-go/ptinput"
@@ -19,6 +18,10 @@ import (
 )
 
 func getKeyName(node *ast.Node) (string, error) {
+	if node == nil {
+		return "", fmt.Errorf("expect StringLiteral or Identifier or AttrExpr, got nil")
+	}
+
 	var key string
 
 	switch node.NodeType { //nolint:exhaustive
@@ -141,37 +144,15 @@ func fixSecond(x int64) (int, error) {
 	return int(x), nil
 }
 
-var locationCache sync.Map // map[string]*time.Location
-
-func loadLocationCached(name string) (*time.Location, error) {
-	if name == "" {
+func tz(s string) (*time.Location, error) {
+	if s == "" {
 		return time.UTC, nil
 	}
-	if v, ok := locationCache.Load(name); ok {
-		return v.(*time.Location), nil
-	}
-	loc, err := time.LoadLocation(name)
+	loc, err := loadLocationCached(s)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("unknown timezone %s", s)
 	}
-	locationCache.Store(name, loc)
 	return loc, nil
-}
-
-func tz(s string) (z *time.Location, err error) {
-	z, err = loadLocationCached(s)
-	if err != nil {
-		if _, ok := timezoneList[s]; !ok {
-			return nil, fmt.Errorf("unknown timezone %s", s)
-		}
-
-		z, err = loadLocationCached(timezoneList[s])
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return z, nil
 }
 
 func doCast(result interface{}, tInfo string) (interface{}, ast.DType) {
@@ -180,16 +161,48 @@ func doCast(result interface{}, tInfo string) (interface{}, ast.DType) {
 		return conv.ToBool(result), ast.Bool
 
 	case "int":
-		return conv.ToInt64(conv.ToFloat64(result)), ast.Int
+		return castToInt64(result), ast.Int
 
 	case "float":
 		return conv.ToFloat64(result), ast.Float
 
-	case "str":
+	case "str", "string":
 		return conv.ToString(result), ast.String
 	}
 
 	return nil, ast.Nil
+}
+
+func castToInt64(result interface{}) int64 {
+	switch v := result.(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case int32:
+		return int64(v)
+	case int16:
+		return int64(v)
+	case int8:
+		return int64(v)
+	case uint64:
+		return int64(v)
+	case uint:
+		return int64(v)
+	case uint32:
+		return int64(v)
+	case uint16:
+		return int64(v)
+	case uint8:
+		return int64(v)
+	case string:
+		if i, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			return i
+		}
+		return conv.ToInt64(conv.ToFloat64(v))
+	default:
+		return conv.ToInt64(conv.ToFloat64(result))
+	}
 }
 
 func getPoint(in any) (ptinput.PlInputPt, error) {

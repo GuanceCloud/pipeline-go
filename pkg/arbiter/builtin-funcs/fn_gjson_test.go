@@ -16,3 +16,16 @@ func TestGJSON(t *testing.T) {
 		})
 	}
 }
+
+func TestGJSONMissingInvalidAndNull(t *testing.T) {
+	runCase(t, ProgCase{
+		Name: "gjson_status",
+		Script: `v, ok = gjson("{}", "missing")
+printf("%s %v ", value_type(v), ok)
+v, ok = gjson('''{"x":1''', "x")
+printf("%s %v ", value_type(v), ok)
+v, ok = gjson('''{"x":null}''', "x")
+printf("%s %v", value_type(v), ok)`,
+		Stdout: "nil false nil false nil true",
+	})
+}

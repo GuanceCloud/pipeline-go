@@ -621,7 +621,7 @@ func ptKvsKeys(ctx *runtime.Task, funcExpr *ast.CallExpr, vals ...any) *errchain
 
 	pt, err := getPoint(ctx.InData())
 	if err != nil {
-		ctx.Regs.ReturnAppend(false, ast.Bool)
+		ctx.Regs.ReturnAppend([]any{}, ast.List)
 		return nil
 	}
 

@@ -9,10 +9,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"unicode/utf8"
+
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp/testserver"
 )
 
 func TestRunTrigger(t *testing.T) {
@@ -134,12 +137,11 @@ trigger(1, "high", {}, {})`,
 }
 
 func TestRunLiveDQL(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testserver.Start(t, arbiterhttp.DQL, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"code":200,"content":{"data":[{"series":[{"columns":["time","cnt"],"values":[[1779172110000,3]],"tags":{"host":"h1"},"name":"default"}]}]},"errorCode":"","message":"","success":true}`))
 	}))
-	defer server.Close()
 
 	var stdout, stderr bytes.Buffer
 
@@ -149,7 +151,7 @@ hosts = dql_series_get(data, "host")
 counts = dql_series_get(data, "cnt")
 trigger(counts[0][0], "high", {"host": hosts[0][0]}, {"count": counts[0][0]})`,
 		"--live-dql",
-		"--guance", server.URL,
+		"--guance", server,
 		"--guance-key", "test-key",
 		"--time-range", "1779171210000,1779172110000",
 		"--require-trigger",
@@ -194,5 +196,24 @@ func TestFunctionDocSearch(t *testing.T) {
 	}
 	if res.Functions[0].Name != "trigger" {
 		t.Fatalf("expected trigger first: %+v", res.Functions)
+	}
+}
+
+func TestSnippetRuneBoundaries(t *testing.T) {
+	for _, tc := range []struct{ query, want string }{
+		{"目标", "...文目标结尾..."},
+		{"missing", "K中文目标..."},
+	} {
+		got := makeSnippet("K中文目标结尾例子", tc.query, 5)
+		if !utf8.ValidString(got) || got != tc.want {
+			t.Errorf("snippet %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestRunSetopt(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if run([]string{"--cmd", "setopt(60)"}, &stdout, &stderr) != 0 {
+		t.Fatalf("%s %s", stdout.String(), stderr.String())
 	}
 }

@@ -64,6 +64,7 @@ func URLParse(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	u, err := ctx.GetKeyConv2Str(key)
 	if err != nil {
 		l.Debug(err)
+		ctx.Regs.ReturnAppend(nil, ast.Nil)
 		return nil
 	}
 

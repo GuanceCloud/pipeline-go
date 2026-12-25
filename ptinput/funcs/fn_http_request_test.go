@@ -1,20 +1,25 @@
 package funcs
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp/testserver"
 	"github.com/goccy/go-json"
 
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFilter(t *testing.T) {
@@ -140,8 +145,19 @@ func TestFilter(t *testing.T) {
 
 	for i, c := range cases {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
-			r := filterURL(
-				c.url, c.disableInternal, c.cidrs, c.hosts,
+			r := filterURLWithLookup(
+				c.url, c.disableInternal, c.cidrs, c.hosts, func(host string) ([]net.IP, error) {
+					switch host {
+					case "guance.com":
+						return []net.IP{net.ParseIP("192.0.2.1")}, nil
+					case "localhost":
+						return []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}, nil
+					}
+					if ip := net.ParseIP(host); ip != nil {
+						return []net.IP{ip}, nil
+					}
+					return nil, fmt.Errorf("unexpected host %q", host)
+				},
 			)
 			if r != c.filterResult {
 				assert.Equal(t, c.filterResult, r)
@@ -205,11 +221,7 @@ func TestBuildBody(t *testing.T) {
 }
 
 func TestHTTPRequest(t *testing.T) {
-	server := HTTPServer()
-	defer server.Close()
-
-	url := `"` + server.URL + "/testResp" + `"`
-	fmt.Println(url)
+	url := strconv.Quote(httpTestServer(t, http.HandlerFunc(serveTestResponse)) + "/testResp")
 
 	cases := []struct {
 		name, pl, in string
@@ -370,36 +382,156 @@ func TestHTTPRequest(t *testing.T) {
 	}
 }
 
-func HTTPServer() *httptest.Server {
-	server := httptest.NewServer(http.HandlerFunc(
-		func(w http.ResponseWriter, r *http.Request) {
-			headers := r.Header
+func httpTestServer(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	old := defaultTransport
+	tr := old.(*http.Transport).Clone()
+	defaultTransport = tr
+	t.Cleanup(func() {
+		tr.CloseIdleConnections()
+		defaultTransport = old
+	})
+	return testserver.Serve(t, tr, handler)
+}
 
-			var respData []byte
-			var err error
-			if headers.Get("extraHeader1") != "" && headers.Get("extraHeader2") != "" {
-				responseData := map[string]string{"a": "hello world"}
-				respData, err = json.Marshal(responseData)
-				if err != nil {
-					http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-				}
-			} else {
-				switch r.Method {
-				case http.MethodGet:
-					responseData := map[string]string{"a": "hello"}
-					respData, err = json.Marshal(responseData)
-					if err != nil {
-						http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-					}
-				default:
-					d, _ := io.ReadAll(r.Body)
-					respData = d
-				}
+func serveTestResponse(w http.ResponseWriter, r *http.Request) {
+	headers := r.Header
+
+	var respData []byte
+	var err error
+	if headers.Get("extraHeader1") != "" && headers.Get("extraHeader2") != "" {
+		responseData := map[string]string{"a": "hello world"}
+		respData, err = json.Marshal(responseData)
+		if err != nil {
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		}
+	} else {
+		switch r.Method {
+		case http.MethodGet:
+			responseData := map[string]string{"a": "hello"}
+			respData, err = json.Marshal(responseData)
+			if err != nil {
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			}
+		default:
+			d, _ := io.ReadAll(r.Body)
+			respData = d
+		}
+	}
 
-			_, _ = w.Write(respData)
+	_, _ = w.Write(respData)
+}
+
+type testCtxSignal struct {
+	ctx context.Context
+}
+
+func (s testCtxSignal) ExitSignal() bool {
+	return s.ctx != nil && s.ctx.Err() != nil
+}
+
+func TestHTTPRequestHardening(t *testing.T) {
+	t.Run("status_code_is_int64_in_script", func(t *testing.T) {
+		srv := httpTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte("created"))
+		}))
+
+		runner, err := NewTestingRunner(fmt.Sprintf(`
+			resp = http_request("GET", %q)
+			if resp["status_code"] == 201 {
+				add_key(matched, true)
+			}
+		`, srv))
+		require.NoError(t, err)
+
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		require.Nil(t, runScript(runner, pt))
+		v, _, err := pt.Get("matched")
+		require.NoError(t, err)
+		assert.Equal(t, true, v)
+	})
+
+	t.Run("redirect_ssrf_blocked", func(t *testing.T) {
+		old := gNetFilterPolicy.Load()
+		defer gNetFilterPolicy.Store(old)
+
+		var redirectHit, secretHit atomic.Bool
+		// Both hosts reach the same in-memory server if the redirect is followed.
+		ReplaceNetFilter(true, nil, []string{"127.0.0.1"})
+		redirectURL := httpTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/secret" {
+				secretHit.Store(true)
+				_, _ = w.Write([]byte("secret"))
+				return
+			}
+			redirectHit.Store(true)
+			http.Redirect(w, r, "http://localhost/secret", http.StatusFound)
+		}))
+
+		runner, err := NewTestingRunner(fmt.Sprintf(`
+			resp = http_request("GET", %q)
+			add_key(res, resp)
+		`, redirectURL))
+		require.NoError(t, err)
+
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		require.Nil(t, runScript(runner, pt))
+		v, _, err := pt.Get("res")
+		require.NoError(t, err)
+		assert.Nil(t, v)
+		assert.True(t, redirectHit.Load(), "initial request should reach redirect handler")
+		assert.False(t, secretHit.Load(), "blocked redirect target should never be requested")
+	})
+
+	t.Run("response_body_capped", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("a"), int(defaultMaxHTTPRespBodySize)+4096)
+		srv := httpTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
-		},
-	))
-	return server
+			_, _ = w.Write(payload)
+		}))
+
+		runner, err := NewTestingRunner(fmt.Sprintf(`
+			resp = http_request("GET", %q)
+			add_key(body_len, len(resp["body"]))
+		`, srv))
+		require.NoError(t, err)
+
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		require.Nil(t, runScript(runner, pt))
+		v, _, err := pt.Get("body_len")
+		require.NoError(t, err)
+		assert.Equal(t, defaultMaxHTTPRespBodySize, v)
+	})
+
+	t.Run("signal_cancels_slow_request", func(t *testing.T) {
+		unblock := make(chan struct{})
+		srv := httpTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		}))
+		defer close(unblock)
+
+		runner, err := NewTestingRunner(fmt.Sprintf(`
+			resp = http_request("GET", %q)
+			add_key(res, resp)
+		`, srv))
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		start := time.Now()
+		errR := runner.Run(pt, testCtxSignal{ctx: ctx})
+		elapsed := time.Since(start)
+		require.Nil(t, errR)
+		assert.Less(t, elapsed, time.Second, "request did not cancel promptly on signal")
+
+		// Script stops on signal exit before running subsequent statements, so res is never set to a response.
+		v, _, _ := pt.Get("res")
+		assert.Nil(t, v)
+	})
 }

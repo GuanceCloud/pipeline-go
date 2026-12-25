@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
+	"sync"
 
 	"github.com/tidwall/gjson"
 
@@ -16,6 +18,20 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
+)
+
+const maxJSONAllPatternCacheSize = 256
+
+var (
+	jsonAllPatternCacheMu sync.RWMutex
+	jsonAllPatternCache   = make(map[string]*regexp.Regexp, 32)
+
+	jsonAllArrayIdxCache = [32]string{
+		"[0]", "[1]", "[2]", "[3]", "[4]", "[5]", "[6]", "[7]",
+		"[8]", "[9]", "[10]", "[11]", "[12]", "[13]", "[14]", "[15]",
+		"[16]", "[17]", "[18]", "[19]", "[20]", "[21]", "[22]", "[23]",
+		"[24]", "[25]", "[26]", "[27]", "[28]", "[29]", "[30]", "[31]",
+	}
 )
 
 type compiledJSONAllCall struct {
@@ -129,13 +145,13 @@ func JSONAll(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
-	state := &jsonAllWalkState{
+	state := jsonAllWalkState{
 		ctx:           ctx,
 		includeKeys:   includeKeys,
 		keyPatterns:   keyPatterns,
 		filterInclude: filterInclude,
 	}
-	state.walkGJSON(gjson.Parse(cont))
+	state.walkRawJSON(cont)
 
 	return nil
 }
@@ -262,6 +278,28 @@ func jsonAllStringSet(keys []string) map[string]struct{} {
 	return set
 }
 
+func compileJSONAllPatternCached(pattern string) (*regexp.Regexp, error) {
+	jsonAllPatternCacheMu.RLock()
+	re, ok := jsonAllPatternCache[pattern]
+	jsonAllPatternCacheMu.RUnlock()
+	if ok {
+		return re, nil
+	}
+
+	compiled, err := regexp.Compile("^" + ptKvsWildcardToRegexp(pattern) + "$")
+	if err != nil {
+		return nil, err
+	}
+
+	jsonAllPatternCacheMu.Lock()
+	if len(jsonAllPatternCache) >= maxJSONAllPatternCacheSize {
+		jsonAllPatternCache = make(map[string]*regexp.Regexp, 32)
+	}
+	jsonAllPatternCache[pattern] = compiled
+	jsonAllPatternCacheMu.Unlock()
+	return compiled, nil
+}
+
 func compileJSONAllKeyPatterns(patterns []string) ([]*regexp.Regexp, error) {
 	if patterns == nil {
 		return nil, nil
@@ -269,7 +307,7 @@ func compileJSONAllKeyPatterns(patterns []string) ([]*regexp.Regexp, error) {
 
 	compiled := make([]*regexp.Regexp, 0, len(patterns))
 	for _, pattern := range patterns {
-		re, err := regexp.Compile("^" + ptKvsWildcardToRegexp(pattern) + "$")
+		re, err := compileJSONAllPatternCached(pattern)
 		if err != nil {
 			return nil, err
 		}
@@ -285,44 +323,134 @@ type jsonAllWalkState struct {
 	filterInclude bool
 }
 
-func (s *jsonAllWalkState) walkGJSON(root gjson.Result) {
-	if root.Type != gjson.JSON {
+func (s *jsonAllWalkState) walkRawJSON(raw string) {
+	i := skipJSONWS(raw, 0)
+	if i >= len(raw) {
 		return
 	}
 
-	rootIsArray := root.IsArray()
-	rootIsObject := root.IsObject()
-	if !rootIsArray && !rootIsObject {
+	pt, err := getPoint(s.ctx.InData())
+	if err != nil {
 		return
 	}
 
-	root.ForEach(func(key, value gjson.Result) bool {
-		path := key.String()
-		if rootIsArray {
-			path = jsonAllArrayIndex(int(key.Int()))
+	switch raw[i] {
+	case '{':
+		i = skipJSONWS(raw, i+1)
+		if i >= len(raw) || raw[i] == '}' {
+			return
 		}
-		return s.add(path, value)
-	})
+		for i < len(raw) {
+			if raw[i] != '"' {
+				return
+			}
+			kStart := i + 1
+			kEndQuote, hasEsc, ok := skipJSONString(raw, i)
+			if !ok {
+				return
+			}
+			kEnd := kEndQuote - 1
+
+			var path string
+			if !hasEsc {
+				path = raw[kStart:kEnd]
+			} else {
+				path = gjson.Parse(raw[i:kEndQuote]).Str
+			}
+
+			i = skipJSONWS(raw, kEndQuote)
+			if i >= len(raw) || raw[i] != ':' {
+				return
+			}
+			i = skipJSONWS(raw, i+1)
+			vStart := i
+			vEnd, ok := skipJSONValue(raw, vStart)
+			if !ok {
+				return
+			}
+
+			if path != "" && (!s.filterInclude || s.match(path)) {
+				s.addRawScalar(pt, path, raw[vStart:vEnd])
+			}
+
+			i = skipJSONWS(raw, vEnd)
+			if i >= len(raw) || raw[i] == '}' {
+				return
+			}
+			if raw[i] != ',' {
+				return
+			}
+			i = skipJSONWS(raw, i+1)
+		}
+	case '[':
+		i = skipJSONWS(raw, i+1)
+		if i >= len(raw) || raw[i] == ']' {
+			return
+		}
+		idx := 0
+		for i < len(raw) {
+			vStart := i
+			vEnd, ok := skipJSONValue(raw, vStart)
+			if !ok {
+				return
+			}
+
+			path := jsonAllArrayIndex(idx)
+			if !s.filterInclude || s.match(path) {
+				s.addRawScalar(pt, path, raw[vStart:vEnd])
+			}
+			idx++
+
+			i = skipJSONWS(raw, vEnd)
+			if i >= len(raw) || raw[i] == ']' {
+				return
+			}
+			if raw[i] != ',' {
+				return
+			}
+			i = skipJSONWS(raw, i+1)
+		}
+	}
 }
 
-func (s *jsonAllWalkState) add(path string, value gjson.Result) bool {
-	if path == "" {
-		return true
+func (s *jsonAllWalkState) addRawScalar(pt ptinput.PlInputPt, path, valRaw string) {
+	if len(valRaw) == 0 {
+		return
 	}
 
-	if s.filterInclude {
-		if !s.match(path) {
-			return true
+	var (
+		v     any
+		dtype ast.DType
+	)
+	switch valRaw[0] {
+	case '{', '[', 'n':
+		return
+	case '"':
+		if len(valRaw) >= 2 && strings.IndexByte(valRaw, '\\') < 0 {
+			v = valRaw[1 : len(valRaw)-1]
+		} else {
+			v = gjson.Parse(valRaw).Str
 		}
+		dtype = ast.String
+	case 't':
+		v = true
+		dtype = ast.Bool
+	case 'f':
+		v = false
+		dtype = ast.Bool
+	default:
+		if f, err := strconv.ParseFloat(valRaw, 64); err == nil {
+			v = f
+		} else {
+			v = gjson.Parse(valRaw).Float()
+		}
+		dtype = ast.Float
 	}
 
-	v, dtype, ok := jsonAllValue(value)
-	if !ok {
-		return true
+	if path == "_" {
+		path = ptinput.Originkey
 	}
-
-	addKey2PtWithVal(s.ctx.InData(), path, v, dtype, ptinput.KindPtDefault)
-	return true
+	pt.Set(path, v, dtype)
 }
 
 func (s *jsonAllWalkState) match(path string) bool {
@@ -337,19 +465,9 @@ func (s *jsonAllWalkState) match(path string) bool {
 	return false
 }
 
-func jsonAllValue(value gjson.Result) (any, ast.DType, bool) {
-	switch value.Type {
-	case gjson.True, gjson.False:
-		return value.Bool(), ast.Bool, true
-	case gjson.Number:
-		return value.Float(), ast.Float, true
-	case gjson.String:
-		return value.String(), ast.String, true
-	default:
-		return nil, ast.Invalid, false
-	}
-}
-
 func jsonAllArrayIndex(idx int) string {
+	if idx >= 0 && idx < len(jsonAllArrayIdxCache) {
+		return jsonAllArrayIdxCache[idx]
+	}
 	return "[" + strconv.Itoa(idx) + "]"
 }

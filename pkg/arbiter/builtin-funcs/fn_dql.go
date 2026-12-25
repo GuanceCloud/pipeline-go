@@ -104,7 +104,7 @@ func FnDQL(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 			"missing context data named %s", PDQLCli), expr.NamePos)
 	}
 	dqlCli, ok := v.(dql.DQL)
-	if !ok || dqlCli == nil {
+	if !ok || isNilContextValue(dqlCli) {
 		return runtimev2.NewRunError(ctx, fmt.Sprintf("context data %s type is unexpected", PDQLCli), expr.NamePos)
 	}
 

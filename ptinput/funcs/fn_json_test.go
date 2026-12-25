@@ -335,6 +335,38 @@ func TestJSON(t *testing.T) {
 			expected: "1",
 			fail:     true,
 		},
+		{
+			name:     "map_delete_after_false_positional",
+			in:       `{"item": "val"}`,
+			script:   `json(_, item, out, true, false)`,
+			key:      "out",
+			expected: "val",
+			fail:     false,
+		},
+		{
+			name:     "map_delete_after_false_named",
+			in:       `{"item": "val"}`,
+			script:   `json(_, item, out, delete_after_extract = false)`,
+			key:      "out",
+			expected: "val",
+			fail:     false,
+		},
+		{
+			name:     "list_delete_after_false_allowed",
+			in:       `{"arr": [10, 20]}`,
+			script:   `json(_, arr[1], out, delete_after_extract = false)`,
+			key:      "out",
+			expected: float64(20),
+			fail:     false,
+		},
+		{
+			name:     "invalid_delete_after_type_without_trim_space_no_panic",
+			in:       `{"item": "val"}`,
+			script:   `json(_, item, out, delete_after_extract = "bad")`,
+			key:      "out",
+			expected: "",
+			fail:     true,
+		},
 	}
 
 	for idx, tc := range testCase {

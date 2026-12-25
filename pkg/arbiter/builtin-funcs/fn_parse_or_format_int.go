@@ -105,6 +105,10 @@ func FnFormatInt(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError 
 		return err
 	}
 
+	if base < 2 || base > 36 {
+		return runtimev2.NewRunError(ctx, "format_int base must be between 2 and 36", funcExpr.NamePos)
+	}
+
 	v := strconv.FormatInt(val, int(base))
 	ctx.Regs.ReturnAppend(
 		runtimev2.V{V: v, T: ast.String},

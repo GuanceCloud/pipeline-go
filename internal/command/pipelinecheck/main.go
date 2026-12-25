@@ -251,12 +251,14 @@ func execute(cfg config, res *checkResult) int {
 		return 1
 	}
 
-	if !hasMessage {
+	if !hasMessage && (cat == point.Logging || len(fields)+len(tags) == 0) {
 		res.OK = true
 		return 0
 	}
 
-	fields[ptinput.Originkey] = message
+	if hasMessage {
+		fields[ptinput.Originkey] = message
+	}
 	res.Input = newInputResult(cat, cfg.name, tags, fields, message)
 
 	plpt := ptinput.NewPlPoint(cat, cfg.name, tags, fields, time.Now())
@@ -506,26 +508,18 @@ func summarizeResult(input *inputResult, output *pointResult) *extractResult {
 		return nil
 	}
 
-	inputFields := map[string]any{}
-	message := ""
+	var inputFields map[string]any
 	if input != nil {
-		for k, v := range input.Fields {
-			inputFields[k] = v
-		}
-		if v, ok := input.Fields[ptinput.Originkey]; ok {
-			message = fmt.Sprint(v)
-		}
+		inputFields = input.Fields
 	}
 
 	fields := map[string]any{}
-	if message != "" {
-		fields[ptinput.Originkey] = message
-	}
 	for k, v := range output.Fields {
-		if old, existed := inputFields[k]; existed && valuesEqual(old, v) {
-			continue
+		old, existed := inputFields[k]
+		// Keep a nonempty message in the summary only when it survived the script.
+		if !existed || !valuesEqual(old, v) || (k == ptinput.Originkey && v != "") {
+			fields[k] = v
 		}
-		fields[k] = v
 	}
 
 	inputTags := map[string]string{}

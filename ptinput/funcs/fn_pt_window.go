@@ -26,23 +26,21 @@ func PtWindow(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if errP != nil {
 		return errP
 	}
-	bf := before.(int64)
-
 	if vtype != ast.Int {
 		return runtime.NewRunError(ctx, "param data type expect int",
 			funcExpr.Param[0].StartPos())
 	}
+	bf := before.(int64)
 
 	after, vtype, errP := runtime.RunStmt(ctx, funcExpr.Param[1])
 	if errP != nil {
 		return errP
 	}
-	af := after.(int64)
-
 	if vtype != ast.Int {
 		return runtime.NewRunError(ctx, "param data type expect int",
 			funcExpr.Param[1].StartPos())
 	}
+	af := after.(int64)
 
 	var tags []string
 	if funcExpr.Param[2] != nil {

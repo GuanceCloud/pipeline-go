@@ -8,6 +8,7 @@ package ipdb
 
 import (
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 )
@@ -48,39 +49,42 @@ func (record *IPdbRecord) CheckData() *IPdbRecord {
 }
 
 func ParseIPCIDR(ipCidr string) (string, error) {
-	var err error
-	var cidrLen int64 = 32
-
-	ipCidrs := strings.Split(ipCidr, "/")
-	if len(ipCidrs) == 2 {
-		cidrLen, err = strconv.ParseInt(ipCidrs[1], 10, 8)
+	ipPart, maskPart, hasSlash := strings.Cut(ipCidr, "/")
+	cidrLen := 32
+	if hasSlash {
+		if strings.IndexByte(maskPart, '/') >= 0 {
+			return "", fmt.Errorf("invalid cidr mask: %s", maskPart)
+		}
+		n, err := strconv.Atoi(maskPart)
 		if err != nil {
 			return "", err
 		}
+		if n < 0 || n > 32 {
+			return "", fmt.Errorf("invalid cidr mask length: %d", n)
+		}
+		cidrLen = n
 	}
 
-	ipBytes := strings.Split(ipCidrs[0], ".")
-	if len(ipBytes) != 4 {
+	addr, err := netip.ParseAddr(ipPart)
+	if err != nil || !addr.Is4() {
 		return "", fmt.Errorf("invalid ip address")
 	}
-	ipBitStr := ""
-	for _, ipByteStr := range ipBytes {
-		ip, err := strconv.ParseInt(ipByteStr, 10, 16)
-		if err != nil {
-			return "", err
-		}
-		if ip >= int64(len(BitConvTemplate)) {
-			return "", fmt.Errorf("invalid ip number: %s", ipByteStr)
-		}
-		if cidrLen >= 8 {
-			ipBitStr += BitConvTemplate[ip]
+
+	b := addr.As4()
+	var buf [32]byte
+	pos := 0
+	rem := cidrLen
+	for i := 0; i < 4 && rem > 0; i++ {
+		bitsStr := BitConvTemplate[b[i]]
+		if rem >= 8 {
+			copy(buf[pos:pos+8], bitsStr)
+			pos += 8
+			rem -= 8
 		} else {
-			ipBitStr += BitConvTemplate[ip][0:cidrLen]
-		}
-		cidrLen -= 8
-		if cidrLen <= 0 {
-			break
+			copy(buf[pos:pos+rem], bitsStr[:rem])
+			pos += rem
+			rem = 0
 		}
 	}
-	return ipBitStr, nil
+	return string(buf[:cidrLen]), nil
 }

@@ -8,6 +8,7 @@ package manager
 import (
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/logger"
@@ -53,6 +54,11 @@ func NSFindPriority(ns string) int {
 	}
 }
 
+type scriptIndexSnapshot struct {
+	scripts       map[string]*platypus.PlScript
+	defaultScript string
+}
+
 type ScriptStore struct {
 	category point.Category
 
@@ -62,6 +68,7 @@ type ScriptStore struct {
 
 	index     map[string]*platypus.PlScript
 	indexLock sync.RWMutex
+	indexSnap atomic.Pointer[scriptIndexSnapshot]
 
 	cfg ManagerCfg
 }
@@ -72,7 +79,7 @@ type scriptStorage struct {
 }
 
 func NewScriptStore(category point.Category, cfg ManagerCfg) *ScriptStore {
-	return &ScriptStore{
+	s := &ScriptStore{
 		category: category,
 		storage: scriptStorage{
 			scripts: map[string]map[string]*platypus.PlScript{
@@ -85,21 +92,44 @@ func NewScriptStore(category point.Category, cfg ManagerCfg) *ScriptStore {
 		index: map[string]*platypus.PlScript{},
 		cfg:   cfg,
 	}
+	s.indexSnap.Store(&scriptIndexSnapshot{
+		scripts: map[string]*platypus.PlScript{},
+	})
+	return s
+}
+
+func (store *ScriptStore) publishIndexLocked() {
+	cloned := make(map[string]*platypus.PlScript, len(store.index))
+	for k, v := range store.index {
+		cloned[k] = v
+	}
+	store.indexSnap.Store(&scriptIndexSnapshot{
+		scripts:       cloned,
+		defaultScript: store.defultScript,
+	})
 }
 
 func (store *ScriptStore) SetDefaultScript(name string) {
 	store.indexLock.Lock()
 	defer store.indexLock.Unlock()
 	store.defultScript = name
+	store.publishIndexLocked()
 }
 
 func (store *ScriptStore) GetDefaultScript() string {
+	if snap := store.indexSnap.Load(); snap != nil {
+		return snap.defaultScript
+	}
 	store.indexLock.RLock()
 	defer store.indexLock.RUnlock()
 	return store.defultScript
 }
 
 func (store *ScriptStore) IndexGet(name string) (*platypus.PlScript, bool) {
+	if snap := store.indexSnap.Load(); snap != nil {
+		v, ok := snap.scripts[name]
+		return v, ok
+	}
 	store.indexLock.RLock()
 	defer store.indexLock.RUnlock()
 	if v, ok := store.index[name]; ok {
@@ -109,6 +139,10 @@ func (store *ScriptStore) IndexGet(name string) (*platypus.PlScript, bool) {
 }
 
 func (store *ScriptStore) IndexDefault() (*platypus.PlScript, bool) {
+	if snap := store.indexSnap.Load(); snap != nil {
+		v, ok := snap.scripts[snap.defaultScript]
+		return v, ok
+	}
 	store.indexLock.RLock()
 	defer store.indexLock.RUnlock()
 
@@ -137,32 +171,42 @@ func (store *ScriptStore) GetWithNs(name, ns string) (*platypus.PlScript, bool) 
 	return nil, false
 }
 
-func (store *ScriptStore) indexStore(script *platypus.PlScript) {
-	store.indexLock.Lock()
-	defer store.indexLock.Unlock()
-
+func (store *ScriptStore) indexStoreLocked(script *platypus.PlScript) {
 	if store.index == nil {
 		store.index = map[string]*platypus.PlScript{}
 	}
 	store.index[script.Name()] = script
 }
 
+func (store *ScriptStore) indexStore(script *platypus.PlScript) {
+	store.indexLock.Lock()
+	defer store.indexLock.Unlock()
+
+	store.indexStoreLocked(script)
+	store.publishIndexLocked()
+}
+
+func (store *ScriptStore) indexDeleteLocked(name string) {
+	delete(store.index, name)
+}
+
 func (store *ScriptStore) indexDelete(name string) {
 	store.indexLock.Lock()
 	defer store.indexLock.Unlock()
 
-	delete(store.index, name)
+	store.indexDeleteLocked(name)
+	store.publishIndexLocked()
 }
 
-func (store *ScriptStore) indexUpdate(script *platypus.PlScript) {
+func (store *ScriptStore) indexUpdateLocked(script *platypus.PlScript) bool {
 	if script == nil {
-		return
+		return false
 	}
 
-	curScript, ok := store.IndexGet(script.Name())
+	curScript, ok := store.index[script.Name()]
 
 	if !ok {
-		store.indexStore(script)
+		store.indexStoreLocked(script)
 
 		stats.WriteUpdateTime(script.Meta())
 		stats.WriteEvent(&stats.ChangeEvent{
@@ -173,13 +217,13 @@ func (store *ScriptStore) indexUpdate(script *platypus.PlScript) {
 			Op:       stats.EventOpIndex,
 			Time:     time.Now(),
 		}, script.Meta())
-		return
+		return true
 	}
 
 	nsCur := NSFindPriority(curScript.NS())
 	nsNew := NSFindPriority(script.NS())
 	if nsNew >= nsCur {
-		store.indexStore(script)
+		store.indexStoreLocked(script)
 		stats.WriteUpdateTime(curScript.Meta())
 		stats.WriteUpdateTime(script.Meta())
 		stats.WriteEvent(&stats.ChangeEvent{
@@ -192,27 +236,42 @@ func (store *ScriptStore) indexUpdate(script *platypus.PlScript) {
 			Op:        stats.EventOpIndexUpdate,
 			Time:      time.Now(),
 		}, script.Meta())
+		return true
+	}
+	return false
+}
+
+func (store *ScriptStore) indexUpdate(script *platypus.PlScript) {
+	if script == nil {
+		return
+	}
+	store.indexLock.Lock()
+	defer store.indexLock.Unlock()
+
+	if store.indexUpdateLocked(script) {
+		store.publishIndexLocked()
 	}
 }
 
-func (store *ScriptStore) indexDeleteAndBack(name, ns string,
-	scripts4back map[string](map[string]*platypus.PlScript)) {
-	curScript, ok := store.IndexGet(name)
+func (store *ScriptStore) indexDeleteAndBackLocked(name, ns string,
+	scripts4back map[string](map[string]*platypus.PlScript),
+) bool {
+	curScript, ok := store.index[name]
 	if !ok {
-		return
+		return false
 	}
 
 	nsCur := NSFindPriority(curScript.NS())
-	if NSFindPriority(ns) != nsCur {
-		return
+	if ns != curScript.NS() {
+		return false
 	}
 
 	if nsCur > len(nsSearchOrder) {
-		return
+		return false
 	}
 
 	if nsCur == -1 {
-		store.indexDelete(name)
+		store.indexDeleteLocked(name)
 
 		stats.WriteEvent(&stats.ChangeEvent{
 			Name:     name,
@@ -222,13 +281,13 @@ func (store *ScriptStore) indexDeleteAndBack(name, ns string,
 			Op:       stats.EventOpIndexDelete,
 			Time:     time.Now(),
 		}, curScript.Meta())
-		return
+		return true
 	}
 
 	for _, v := range nsSearchOrder[len(nsSearchOrder)-nsCur:] {
 		if v, ok := scripts4back[v]; ok {
 			if s, ok := v[name]; ok {
-				store.indexStore(s)
+				store.indexStoreLocked(s)
 				stats.WriteUpdateTime(s.Meta())
 				stats.WriteEvent(&stats.ChangeEvent{
 					Name:      name,
@@ -240,12 +299,12 @@ func (store *ScriptStore) indexDeleteAndBack(name, ns string,
 					Op:        stats.EventOpIndexDeleteAndBack,
 					Time:      time.Now(),
 				}, s.Meta())
-				return
+				return true
 			}
 		}
 	}
 
-	store.indexDelete(name)
+	store.indexDeleteLocked(name)
 
 	stats.WriteEvent(&stats.ChangeEvent{
 		Name:     name,
@@ -255,6 +314,18 @@ func (store *ScriptStore) indexDeleteAndBack(name, ns string,
 		Op:       stats.EventOpIndexDelete,
 		Time:     time.Now(),
 	}, curScript.Meta())
+	return true
+}
+
+func (store *ScriptStore) indexDeleteAndBack(name, ns string,
+	scripts4back map[string](map[string]*platypus.PlScript),
+) {
+	store.indexLock.Lock()
+	defer store.indexLock.Unlock()
+
+	if store.indexDeleteAndBackLocked(name, ns, scripts4back) {
+		store.publishIndexLocked()
+	}
 }
 
 func (store *ScriptStore) UpdateScriptsWithNS(ns string,
@@ -279,68 +350,92 @@ func (store *ScriptStore) UpdateScriptsWithNS(ns string,
 		lang.WithPtWindow(),
 	)
 
-	for name, err := range retErr {
-		var errStr string
-		if err != nil {
-			errStr = err.Error()
-		}
-		change := stats.ChangeEvent{
-			Name:         name,
-			Category:     store.category,
-			NS:           ns,
-			Script:       namedScript[name],
-			Op:           stats.EventOpCompileError,
-			Time:         time.Now(),
-			CompileError: errStr,
+	var toCleanup []*platypus.PlScript
+
+	func() {
+		store.indexLock.Lock()
+		defer store.indexLock.Unlock()
+
+		indexDirty := false
+
+		for name, err := range retErr {
+			var errStr string
+			if err != nil {
+				errStr = err.Error()
+			}
+			change := stats.ChangeEvent{
+				Name:         name,
+				Category:     store.category,
+				NS:           ns,
+				Script:       namedScript[name],
+				Op:           stats.EventOpCompileError,
+				Time:         time.Now(),
+				CompileError: errStr,
+			}
+
+			sTags := map[string]string{
+				"name":      name,
+				"namespace": ns,
+				"lang":      "platypus",
+				"category":  store.category.String(),
+			}
+
+			for k, v := range scriptTags {
+				if _, ok := sTags[k]; !ok {
+					sTags[k] = v
+				}
+			}
+
+			stats.WriteUpdateTime(sTags)
+			if store.indexDeleteAndBackLocked(name, ns, store.storage.scripts) {
+				indexDirty = true
+			}
+
+			if v, ok := store.storage.scripts[ns][name]; ok {
+				toCleanup = append(toCleanup, v)
+				delete(store.storage.scripts[ns], name)
+			}
+			stats.WriteEvent(&change, sTags)
 		}
 
-		sTags := map[string]string{
-			"name":     name,
-			"ns":       ns,
-			"lang":     "platypus",
-			"category": store.category.String(),
+		// 如果上一次的集合中的脚本不存在于当前结果，则删除
+		for name, sc := range store.storage.scripts[ns] {
+			if newScript, ok := retScripts[name]; ok { // 有更新
+				store.storage.scripts[ns][name] = newScript
+				stats.WriteUpdateTime(newScript.Meta())
+				if store.indexUpdateLocked(newScript) {
+					indexDirty = true
+				}
+			} else { // 删除
+				stats.WriteUpdateTime(sc.Meta())
+				if store.indexDeleteAndBackLocked(name, ns, store.storage.scripts) {
+					indexDirty = true
+				}
+				delete(store.storage.scripts[ns], name)
+			}
+
+			// 延后至新快照原子发布后再清理旧脚本资源
+			toCleanup = append(toCleanup, sc)
 		}
 
-		for k, v := range scriptTags {
-			if _, ok := sTags[k]; !ok {
-				sTags[k] = v
+		// 执行新增操作
+		for name, newScript := range retScripts {
+			if _, ok := store.storage.scripts[ns][name]; !ok {
+				store.storage.scripts[ns][name] = newScript
+				stats.WriteUpdateTime(newScript.Meta())
+				if store.indexUpdateLocked(newScript) {
+					indexDirty = true
+				}
 			}
 		}
 
-		stats.WriteUpdateTime(sTags)
-		store.indexDeleteAndBack(name, ns, store.storage.scripts)
-
-		if v, ok := store.storage.scripts[ns][name]; ok {
-			v.Cleanup()
-
-			delete(store.storage.scripts[ns], name)
+		if indexDirty || store.indexSnap.Load() == nil {
+			store.publishIndexLocked()
 		}
-		stats.WriteEvent(&change, sTags)
-	}
+	}()
 
-	// 如果上一次的集合中的脚本不存在于当前结果，则删除
-	for name, sc := range store.storage.scripts[ns] {
-		if newScript, ok := retScripts[name]; ok { // 有更新
-			store.storage.scripts[ns][name] = newScript
-			stats.WriteUpdateTime(newScript.Meta())
-			store.indexUpdate(newScript)
-		} else { // 删除
-			stats.WriteUpdateTime(sc.Meta())
-			store.indexDeleteAndBack(name, ns, store.storage.scripts)
-			delete(store.storage.scripts[ns], name)
-		}
-
-		// 清理之前一个脚本的资源
+	for _, sc := range toCleanup {
 		sc.Cleanup()
-	}
-
-	// 执行新增操作
-	for name, newScript := range retScripts {
-		if _, ok := store.storage.scripts[ns][name]; !ok {
-			store.storage.scripts[ns][name] = newScript
-			stats.WriteUpdateTime(newScript.Meta())
-			store.indexUpdate(newScript)
-		}
 	}
 
 	if len(retErr) > 0 {

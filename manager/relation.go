@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/GuanceCloud/cliutils/point"
 )
@@ -27,6 +28,7 @@ type wildcardRelation struct {
 	minLen       int
 	starCount    int
 	patternLen   int
+	asciiOnly    bool
 }
 
 type wildcardTrieNode struct {
@@ -39,9 +41,10 @@ type wildcardTrieNode struct {
 }
 
 type literalAnchorNode struct {
-	children map[rune]int
-	fail     int
-	outputs  []int
+	children  map[rune]int
+	fail      int
+	outputs   []int
+	ownAnchor int // 1-based anchorID; 0 means this node does not terminate an anchor
 }
 
 type literalAnchorScratch struct {
@@ -74,20 +77,21 @@ type relationState struct {
 	cache     *relationQueryCache
 }
 
-type relationQueryCacheKey struct {
-	cat    point.Category
-	source string
-}
-
 type relationQueryCacheValue struct {
 	name string
 	ok   bool
 }
 
+type relationQueryCacheEntry struct {
+	cat    point.Category
+	source string
+	val    relationQueryCacheValue
+}
+
 type relationQueryCache struct {
-	limit uint32
-	size  atomic.Uint32
-	data  sync.Map
+	buckets []atomic.Pointer[relationQueryCacheEntry]
+	mask    uint64
+	clock   atomic.Uint32
 }
 
 type ScriptRelation struct {
@@ -128,9 +132,10 @@ func (relation *ScriptRelation) UpdateRelation(updateAt int64, rel map[point.Cat
 	// reset relation
 	relation.relation = map[point.Category]map[string]string{}
 	relation.wildcards = map[point.Category]*wildcardIndex{}
+	hasAnyWildcards := false
 
 	for cat, relat := range rel {
-		m := map[string]string{}
+		m := make(map[string]string, len(relat))
 		relation.relation[cat] = m
 		var index wildcardIndex
 		for source, name := range relat {
@@ -142,14 +147,23 @@ func (relation *ScriptRelation) UpdateRelation(updateAt int64, rel map[point.Cat
 		if index.hasRules() {
 			index.finalize()
 			relation.wildcards[cat] = &index
+			hasAnyWildcards = true
+		} else {
+			// Explicitly record compiled exact-only category so Query misses return in O(1).
+			relation.wildcards[cat] = nil
 		}
+	}
+
+	var cache *relationQueryCache
+	if hasAnyWildcards {
+		cache = newRelationQueryCache(4096)
 	}
 
 	relation.state.Store(&relationState{
 		updateAt:  relation.updateAt,
 		relation:  relation.relation,
 		wildcards: relation.wildcards,
-		cache:     newRelationQueryCache(4096),
+		cache:     cache,
 	})
 }
 
@@ -187,25 +201,26 @@ func queryRelationStateWithCache(rels map[point.Category]map[string]string, wild
 			return name, true
 		}
 
-		if index, ok := wildcards[cat]; ok && index != nil {
+		if index, compiled := wildcards[cat]; compiled {
+			if index == nil {
+				return "", false
+			}
 			if cache != nil {
 				if cached, ok := cache.Load(cat, source); ok {
 					return cached.name, cached.ok
 				}
 			}
 
-			sourceRunes := []rune(source)
-			name, ok := index.query(source, sourceRunes)
+			name, ok := index.query(source)
 			if cache != nil {
 				cache.Store(cat, source, relationQueryCacheValue{name: name, ok: ok})
 			}
 			return name, ok
-		} else {
-			// Keep compatibility for callers/tests that write relation.relation directly.
-			sourceRunes := []rune(source)
-			if name, ok := queryWildcardMap(v, source, sourceRunes); ok {
-				return name, true
-			}
+		}
+
+		// Keep compatibility for callers/tests that write relation.relation directly.
+		if name, ok := queryWildcardMap(v, source); ok {
+			return name, true
 		}
 	}
 
@@ -217,7 +232,29 @@ func newRelationQueryCache(limit uint32) *relationQueryCache {
 		return nil
 	}
 
-	return &relationQueryCache{limit: limit}
+	size := uint32(2)
+	for size < limit && size < (1<<30) {
+		size <<= 1
+	}
+
+	return &relationQueryCache{
+		buckets: make([]atomic.Pointer[relationQueryCacheEntry], size),
+		mask:    uint64(size - 1),
+	}
+}
+
+func hashRelationCacheKey(cat point.Category, source string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64) ^ uint64(cat)
+	h *= prime64
+	for i := 0; i < len(source); i++ {
+		h ^= uint64(source[i])
+		h *= prime64
+	}
+	return h ^ (h >> 33)
 }
 
 func (cache *relationQueryCache) Load(cat point.Category, source string) (relationQueryCacheValue, bool) {
@@ -225,18 +262,14 @@ func (cache *relationQueryCache) Load(cat point.Category, source string) (relati
 		return relationQueryCacheValue{}, false
 	}
 
-	val, ok := cache.data.Load(relationQueryCacheKey{
-		cat:    cat,
-		source: source,
-	})
-	if !ok {
-		return relationQueryCacheValue{}, false
+	h := hashRelationCacheKey(cat, source)
+	s0 := (h & cache.mask) &^ 1
+	if e := cache.buckets[s0].Load(); e != nil && e.cat == cat && e.source == source {
+		return e.val, true
 	}
-
-	if typed, ok := val.(relationQueryCacheValue); ok {
-		return typed, true
+	if e := cache.buckets[s0|1].Load(); e != nil && e.cat == cat && e.source == source {
+		return e.val, true
 	}
-
 	return relationQueryCacheValue{}, false
 }
 
@@ -245,26 +278,61 @@ func (cache *relationQueryCache) Store(cat point.Category, source string, val re
 		return
 	}
 
-	key := relationQueryCacheKey{
+	h := hashRelationCacheKey(cat, source)
+	s0 := (h & cache.mask) &^ 1
+	s1 := s0 | 1
+
+	e0 := cache.buckets[s0].Load()
+	if e0 != nil && e0.cat == cat && e0.source == source {
+		if e0.val == val {
+			return
+		}
+		cache.buckets[s0].Store(&relationQueryCacheEntry{cat: cat, source: source, val: val})
+		return
+	}
+
+	e1 := cache.buckets[s1].Load()
+	if e1 != nil && e1.cat == cat && e1.source == source {
+		if e1.val == val {
+			return
+		}
+		cache.buckets[s1].Store(&relationQueryCacheEntry{cat: cat, source: source, val: val})
+		return
+	}
+
+	entry := &relationQueryCacheEntry{
 		cat:    cat,
 		source: source,
+		val:    val,
 	}
-
-	if _, loaded := cache.data.LoadOrStore(key, val); loaded {
+	if e0 == nil {
+		cache.buckets[s0].Store(entry)
+		return
+	}
+	if e1 == nil {
+		cache.buckets[s1].Store(entry)
 		return
 	}
 
-	if cache.size.Add(1) <= cache.limit {
-		return
+	if cache.clock.Add(1)&1 == 0 {
+		cache.buckets[s0].Store(entry)
+	} else {
+		cache.buckets[s1].Store(entry)
 	}
+}
 
-	cache.data.Delete(key)
-	cache.size.Add(^uint32(0))
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 func hasWildcard(source string) bool {
-	for _, ch := range source {
-		switch ch {
+	for i := 0; i < len(source); i++ {
+		switch source[i] {
 		case '*', '?':
 			return true
 		}
@@ -280,6 +348,7 @@ func newWildcardRelation(pattern, name string) wildcardRelation {
 		patternRunes: patternRunes,
 		name:         name,
 		patternLen:   len(patternRunes),
+		asciiOnly:    isASCII(pattern),
 	}
 	rule.prefix, rule.suffix = literalBoundary(pattern)
 
@@ -353,7 +422,40 @@ func (index *wildcardIndex) finalize() {
 	}
 }
 
-func (index *wildcardIndex) query(source string, sourceRunes []rune) (string, bool) {
+func (index *wildcardIndex) query(source string) (string, bool) {
+	if isASCII(source) {
+		return index.queryASCII(source)
+	}
+	return index.queryRunes(source, []rune(source))
+}
+
+func (index *wildcardIndex) queryASCII(source string) (string, bool) {
+	var (
+		best    wildcardRelation
+		matched bool
+	)
+
+	for _, rule := range index.generic {
+		if rule.matchASCII(source) {
+			updateBestWildcard(rule, &best, &matched)
+		}
+	}
+
+	if index.anchor != nil {
+		index.anchor.matchAnchorsASCII(source, &best, &matched)
+	}
+
+	queryWildcardTrieASCII(index.prefixTrie, source, false, &best, &matched)
+	queryWildcardTrieASCII(index.suffixTrie, source, true, &best, &matched)
+
+	if matched {
+		return best.name, true
+	}
+
+	return "", false
+}
+
+func (index *wildcardIndex) queryRunes(source string, sourceRunes []rune) (string, bool) {
 	var (
 		best    wildcardRelation
 		matched bool
@@ -442,19 +544,29 @@ func (idx *literalAnchorIndex) query(source string) (string, bool) {
 		return name, true
 	}
 
-	sourceRunes := []rune(source)
 	var (
 		best    wildcardRelation
 		matched bool
 	)
 
-	for _, rule := range idx.generic {
-		if rule.match(source, sourceRunes) {
-			updateBestWildcard(rule, &best, &matched)
+	if isASCII(source) {
+		for _, rule := range idx.generic {
+			if rule.matchASCII(source) {
+				updateBestWildcard(rule, &best, &matched)
+			}
 		}
-	}
 
-	idx.matchAnchors(source, sourceRunes, &best, &matched)
+		idx.matchAnchorsASCII(source, &best, &matched)
+	} else {
+		sourceRunes := []rune(source)
+		for _, rule := range idx.generic {
+			if rule.match(source, sourceRunes) {
+				updateBestWildcard(rule, &best, &matched)
+			}
+		}
+
+		idx.matchAnchors(source, sourceRunes, &best, &matched)
+	}
 
 	if matched {
 		return best.name, true
@@ -480,8 +592,13 @@ func (idx *literalAnchorIndex) addAnchor(anchor []rune) int {
 		node = next
 	}
 
+	if idx.nodes[node].ownAnchor > 0 {
+		return idx.nodes[node].ownAnchor - 1
+	}
+
 	anchorID := len(idx.anchorRules)
 	idx.anchorRules = append(idx.anchorRules, nil)
+	idx.nodes[node].ownAnchor = anchorID + 1
 	idx.nodes[node].outputs = append(idx.nodes[node].outputs, anchorID)
 	return anchorID
 }
@@ -563,6 +680,74 @@ func (idx *literalAnchorIndex) matchAnchors(source string, sourceRunes []rune, b
 	idx.scratchPool.Put(scratch)
 }
 
+func (idx *literalAnchorIndex) matchAnchorsASCII(source string, best *wildcardRelation, matched *bool) {
+	if idx == nil || len(idx.anchorRules) == 0 {
+		return
+	}
+
+	scratch := idx.scratchPool.Get().(*literalAnchorScratch)
+	if len(scratch.marks) < len(idx.anchorRules) {
+		scratch.marks = make([]uint32, len(idx.anchorRules))
+	}
+
+	scratch.gen++
+	if scratch.gen == 0 {
+		for i := range scratch.marks {
+			scratch.marks[i] = 0
+		}
+		scratch.gen = 1
+	}
+
+	node := 0
+	for i := 0; i < len(source); i++ {
+		ch := rune(source[i])
+		for node != 0 {
+			if _, ok := idx.nodes[node].children[ch]; ok {
+				break
+			}
+			node = idx.nodes[node].fail
+		}
+
+		if next, ok := idx.nodes[node].children[ch]; ok {
+			node = next
+		}
+
+		for _, anchorID := range idx.nodes[node].outputs {
+			if scratch.marks[anchorID] == scratch.gen {
+				continue
+			}
+			scratch.marks[anchorID] = scratch.gen
+
+			for _, rule := range idx.anchorRules[anchorID] {
+				if rule.matchASCII(source) {
+					updateBestWildcard(rule, best, matched)
+				}
+			}
+		}
+	}
+
+	idx.scratchPool.Put(scratch)
+}
+
+func (rule wildcardRelation) matchASCII(source string) bool {
+	if len(source) < rule.minLen {
+		return false
+	}
+	if rule.starCount == 0 && len(source) != rule.patternLen {
+		return false
+	}
+	if rule.prefix != "" && !strings.HasPrefix(source, rule.prefix) {
+		return false
+	}
+	if rule.suffix != "" && !strings.HasSuffix(source, rule.suffix) {
+		return false
+	}
+	if rule.asciiOnly {
+		return wildcardMatchBytes(rule.pattern, source)
+	}
+	return wildcardMatchRunesASCII(rule.patternRunes, source)
+}
+
 func (rule wildcardRelation) match(source string, sourceRunes []rune) bool {
 	if len(sourceRunes) < rule.minLen {
 		return false
@@ -580,18 +765,29 @@ func (rule wildcardRelation) match(source string, sourceRunes []rune) bool {
 	return wildcardMatchRunes(rule.patternRunes, sourceRunes)
 }
 
-func queryWildcardMap(rel map[string]string, source string, sourceRunes []rune) (string, bool) {
+func queryWildcardMap(rel map[string]string, source string) (string, bool) {
 	var (
-		best    wildcardRelation
-		matched bool
+		best        wildcardRelation
+		matched     bool
+		ascii       = isASCII(source)
+		sourceRunes []rune
 	)
+	if !ascii {
+		sourceRunes = []rune(source)
+	}
 	for pattern, name := range rel {
 		if !hasWildcard(pattern) {
 			continue
 		}
 
 		cur := newWildcardRelation(pattern, name)
-		if !cur.match(source, sourceRunes) {
+		var ok bool
+		if ascii {
+			ok = cur.matchASCII(source)
+		} else {
+			ok = cur.match(source, sourceRunes)
+		}
+		if !ok {
 			continue
 		}
 		if !matched || cur.less(best) {
@@ -657,6 +853,65 @@ func finalizeWildcardTrie(root *wildcardTrieNode) {
 
 	for _, child := range root.children {
 		finalizeWildcardTrie(child)
+	}
+}
+
+func queryWildcardTrieASCII(root *wildcardTrieNode, source string, reverse bool, best *wildcardRelation, matched *bool) {
+	if root == nil {
+		return
+	}
+
+	node := root
+	if reverse {
+		for i := len(source) - 1; i >= 0; i-- {
+			node = node.children[rune(source[i])]
+			if node == nil {
+				return
+			}
+			queryWildcardTrieNodeASCII(node, source, best, matched)
+		}
+		return
+	}
+
+	for i := 0; i < len(source); i++ {
+		node = node.children[rune(source[i])]
+		if node == nil {
+			return
+		}
+		queryWildcardTrieNodeASCII(node, source, best, matched)
+	}
+}
+
+func queryWildcardTrieNodeASCII(node *wildcardTrieNode, source string, best *wildcardRelation, matched *bool) {
+	if node == nil || len(node.rules) == 0 {
+		return
+	}
+
+	if !node.indexed {
+		for _, rule := range node.rules {
+			if rule.matchASCII(source) {
+				updateBestWildcard(rule, best, matched)
+			}
+		}
+		return
+	}
+
+	n := len(source)
+	for _, rule := range node.exactLen[n] {
+		if rule.matchASCII(source) {
+			updateBestWildcard(rule, best, matched)
+		}
+	}
+
+	for _, minLen := range node.starLens {
+		if minLen > n {
+			break
+		}
+		for _, rule := range node.starByLen[minLen] {
+			if rule.matchASCII(source) {
+				updateBestWildcard(rule, best, matched)
+			}
+		}
 	}
 }
 
@@ -799,6 +1054,65 @@ func reverseRunes(r []rune) []rune {
 		rev[len(r)-1-i] = r[i]
 	}
 	return rev
+}
+
+func wildcardMatchBytes(pat, src string) bool {
+	pIdx, sIdx := 0, 0
+	starIdx, matchIdx := -1, 0
+
+	for sIdx < len(src) {
+		switch {
+		case pIdx < len(pat) && (pat[pIdx] == '?' || pat[pIdx] == src[sIdx]):
+			pIdx++
+			sIdx++
+		case pIdx < len(pat) && pat[pIdx] == '*':
+			starIdx = pIdx
+			matchIdx = sIdx
+			pIdx++
+		case starIdx >= 0:
+			pIdx = starIdx + 1
+			matchIdx++
+			sIdx = matchIdx
+		default:
+			return false
+		}
+	}
+
+	for pIdx < len(pat) && pat[pIdx] == '*' {
+		pIdx++
+	}
+
+	return pIdx == len(pat)
+}
+
+func wildcardMatchRunesASCII(pat []rune, src string) bool {
+	pIdx, sIdx := 0, 0
+	starIdx, matchIdx := -1, 0
+
+	for sIdx < len(src) {
+		ch := rune(src[sIdx])
+		switch {
+		case pIdx < len(pat) && (pat[pIdx] == '?' || pat[pIdx] == ch):
+			pIdx++
+			sIdx++
+		case pIdx < len(pat) && pat[pIdx] == '*':
+			starIdx = pIdx
+			matchIdx = sIdx
+			pIdx++
+		case starIdx >= 0:
+			pIdx = starIdx + 1
+			matchIdx++
+			sIdx = matchIdx
+		default:
+			return false
+		}
+	}
+
+	for pIdx < len(pat) && pat[pIdx] == '*' {
+		pIdx++
+	}
+
+	return pIdx == len(pat)
 }
 
 func wildcardMatchRunes(pat, src []rune) bool {

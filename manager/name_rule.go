@@ -10,47 +10,46 @@ import (
 	"github.com/GuanceCloud/cliutils/point"
 )
 
-func _rumSName(pt *point.Point) string {
-	if id := pt.Get("app_id"); id != nil {
-		if rumID, ok := id.(string); ok {
-			return rumID + "_" + pt.Name()
+func ptGetString(pt *point.Point, k string) (string, bool) {
+	if kv := pt.KVs().Get(k); kv != nil {
+		if s, ok := kv.Val.(*point.Field_S); ok {
+			return s.S, true
 		}
+	}
+	return "", false
+}
+
+func _rumSName(pt *point.Point) string {
+	if rumID, ok := ptGetString(pt, "app_id"); ok {
+		return rumID + "_" + pt.Name()
 	}
 	return ""
 }
 
 func _llmSName(pt *point.Point) string {
-	if id := pt.Get("app_id"); id != nil {
-		if appID, ok := id.(string); ok {
-			return appID + "_" + pt.Name()
-		}
+	if appID, ok := ptGetString(pt, "app_id"); ok {
+		return appID + "_" + pt.Name()
 	}
 	return ""
 }
 
 func _securitySName(pt *point.Point) string {
-	if scheckCat := pt.Get("category"); scheckCat != nil {
-		if cat, ok := scheckCat.(string); ok {
-			return cat
-		}
+	if cat, ok := ptGetString(pt, "category"); ok {
+		return cat
 	}
 	return ""
 }
 
 func _apmSName(pt *point.Point) string {
-	if apmSvc := pt.Get("service"); apmSvc != nil {
-		if svc, ok := apmSvc.(string); ok {
-			return svc
-		}
+	if svc, ok := ptGetString(pt, "service"); ok {
+		return svc
 	}
 	return ""
 }
 
 func _eventSName(pt *point.Point) string {
-	if source := pt.Get("df_source"); source != nil {
-		if cat, ok := source.(string); ok {
-			return cat
-		}
+	if cat, ok := ptGetString(pt, "df_source"); ok {
+		return cat
 	}
 	return ""
 }

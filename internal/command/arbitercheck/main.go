@@ -7,6 +7,7 @@ package arbitercheck
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter"
 	funcs "github.com/GuanceCloud/pipeline-go/pkg/arbiter/builtin-funcs"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/opt"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/request"
 	arbscript "github.com/GuanceCloud/pipeline-go/pkg/arbiter/script"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
@@ -233,6 +235,7 @@ func execute(cfg config, res *checkResult) int {
 
 	if err := arbiter.Run(name, script,
 		arbiter.WithFuncs(funcs.Funcs),
+		arbiter.WithOptions(opt.NewOption()),
 		arbiter.WithStdout(stdout),
 		arbiter.WithTrigger(tr),
 		arbiter.WithDQLClient(dqlClient),
@@ -327,7 +330,10 @@ func runDQLCheck(bin, query string) dqlCheck {
 	check := dqlCheck{
 		Query: query,
 	}
-	cmd := exec.Command(bin, "--stdin", "--format=json", "--pretty")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--stdin", "--format=json", "--pretty")
+	cmd.WaitDelay = time.Second
 	cmd.Stdin = strings.NewReader(query)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -347,7 +353,10 @@ func runDQLCheck(bin, query string) dqlCheck {
 			}
 		}
 	}
-	if err != nil {
+	if ctx.Err() != nil {
+		check.OK = false
+		check.Error = ctx.Err().Error()
+	} else if err != nil {
 		check.Error = err.Error()
 	}
 	return check

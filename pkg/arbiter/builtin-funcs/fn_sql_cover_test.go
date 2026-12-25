@@ -86,3 +86,31 @@ func BenchmarkFnSQLCoverPooled(b *testing.B) {
 		}
 	}
 }
+
+func TestSQLCoverConcurrentWithEscapes(t *testing.T) {
+	scripts := []string{
+		`sql_cover("SELECT * FROM users WHERE id = 42 AND name = 'alice'")`,
+		`sql_cover("SELECT * FROM paths WHERE p = 'C:\\\\temp\\\\' AND n = 1")`,
+		`sql_cover("SELECT * FROM notes WHERE body = 'it\\'s ok'")`,
+	}
+
+	progs := make([]*runtimev2.Script, len(scripts))
+	for i, src := range scripts {
+		s, err := engine.ParseV2("sql_cover_test", src, Funcs)
+		assert.NoError(t, err)
+		progs[i] = s
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				err := progs[(id+i)%len(progs)].Run(nil, runtimev2.WithPrivate(map[runtimev2.TaskP]any{}))
+				assert.Nil(t, err)
+			}
+		}(g)
+	}
+	wg.Wait()
+}

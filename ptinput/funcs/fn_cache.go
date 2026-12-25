@@ -9,6 +9,11 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
 
+type cachedValue struct {
+	val   any
+	dtype ast.DType
+}
+
 func CacheGetChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if len(funcExpr.Param) != 1 {
 		return runtime.NewRunError(ctx, fmt.Sprintf(
@@ -46,7 +51,17 @@ func CacheGet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
-	ctx.Regs.ReturnAppend(v, ast.String)
+	if cv, ok := v.(cachedValue); ok {
+		ctx.Regs.ReturnAppend(cv.val, cv.dtype)
+		return nil
+	}
+
+	vtype := getValDtype(v)
+	if vtype == ast.Invalid {
+		ctx.Regs.ReturnAppend(nil, ast.Nil)
+		return nil
+	}
+	ctx.Regs.ReturnAppend(v, vtype)
 
 	return nil
 }
@@ -71,7 +86,7 @@ func CacheSet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			funcExpr.Param[0].StartPos())
 	}
 
-	value, _, err := runtime.RunStmt(ctx, funcExpr.Param[1])
+	value, valType, err := runtime.RunStmt(ctx, funcExpr.Param[1])
 	if err != nil {
 		return err
 	}
@@ -98,7 +113,7 @@ func CacheSet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if c == nil {
 		return nil
 	}
-	_ = c.Set(key.(string), value, time.Second*time.Duration(expiration))
+	_ = c.Set(key.(string), cachedValue{val: value, dtype: valType}, time.Second*time.Duration(expiration))
 
 	return nil
 }

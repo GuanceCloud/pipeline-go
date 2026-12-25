@@ -98,12 +98,10 @@ func FnDQLSeriesFirst(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError
 func dqlSeriesValues(dqlResult map[string]any, name string) []any {
 	vecVec := []any{}
 
-	tagOrCol := -1
-
-	series, ok := dqlResult["series"]
-	_ = ok
+	series := dqlResult["series"]
 
 	for _, v := range getList(series) {
+		tagOrCol := -1
 		s0 := getList(v)
 
 		var vec []any

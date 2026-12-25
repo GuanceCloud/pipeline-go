@@ -33,7 +33,7 @@ func FnSetopt(ctx *runtimev2.Task, funcexpr *ast.CallExpr) *errchain.PlError {
 			"missing context data named %s", POptions), funcexpr.NamePos)
 	}
 	options, ok := v.(*opt.Option)
-	if !ok {
+	if !ok || options == nil {
 		return runtimev2.NewRunError(ctx, fmt.Sprintf(
 			"context data %s type is unexpected", POptions), funcexpr.NamePos)
 	}

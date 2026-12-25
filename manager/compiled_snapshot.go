@@ -8,6 +8,7 @@ package manager
 import (
 	"fmt"
 
+	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/lang/platypus"
 )
 
@@ -40,6 +41,12 @@ func NewCompiledSnapshot(cfg ManagerCfg, scripts []*platypus.PlScript) (*Manager
 		current := store.index[name]
 		if current == nil || NSFindPriority(ns) >= NSFindPriority(current.NS()) {
 			store.index[name] = script
+		}
+	}
+	// Publish both direct and overflow stores through the same lookup as readers.
+	for _, cat := range point.AllCategories() {
+		if store, ok := m.whichStore(cat); ok && len(store.index) != 0 {
+			store.publishIndexLocked()
 		}
 	}
 	return m, nil

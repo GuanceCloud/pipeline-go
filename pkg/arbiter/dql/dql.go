@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"net"
+	"io"
 	"net/http"
 	"strings"
-	"time"
+	"sync/atomic"
 
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/errcode"
 	"github.com/GuanceCloud/platypus/pkg/token"
 )
@@ -18,21 +19,7 @@ const (
 	KodoPath    = "/v1/query"
 )
 
-var (
-	client = &http.Client{
-		Transport: &http.Transport{
-			DialContext: ((&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext),
-			MaxIdleConns:          100,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-		},
-		Timeout: time.Minute * 5,
-	}
-)
+var client = arbiterhttp.DQL
 
 var (
 	_ DQL = (*DQLCliKodo)(nil)
@@ -142,10 +129,13 @@ func (cli *DQLCliKodo) Query(pos token.LnColPos, q, qTyp string, limit, offset, 
 
 		result["series"] = cli.GetSeries(qResp, &curMetric)
 
-		cli.MetricTotal.ScannedCompressedBytes += curMetric.ScannedCompressedBytes
-		cli.MetricTotal.ScannedRows += curMetric.ScannedRows
-		cli.MetricTotal.Count++
+		if total := cli.MetricTotal; total != nil {
+			atomic.AddInt64(&total.ScannedCompressedBytes, curMetric.ScannedCompressedBytes)
+			atomic.AddInt64(&total.ScannedRows, curMetric.ScannedRows)
+			atomic.AddInt64(&total.Count, 1)
+		}
 	} else {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		result["error_code"] = errcode.ArbiterFnErr
 		result["message"] = fmt.Sprintf(
 			"expected Content-Type of the request response was `%s`, but it was actually `%s`",
@@ -161,16 +151,20 @@ func (cli *DQLCliKodo) Query(pos token.LnColPos, q, qTyp string, limit, offset, 
 }
 
 // GetSeries returns series, scanned_compressed_bytes and scanned_rows
-func (cli *DQLCliKodo) GetSeries(qResult *QueryResultKodo, mertic *ProgressMetric) []any {
-	if len(qResult.Content) == 0 || qResult.Content[0] == nil {
+func (cli *DQLCliKodo) GetSeries(qResult *QueryResultKodo, metric *ProgressMetric) []any {
+	if qResult == nil || len(qResult.Content) == 0 || qResult.Content[0] == nil {
 		return []any{}
 	}
 
 	data := qResult.Content[0]
 
-	mertic.ScannedCompressedBytes = data.QueryProgress.ScannedCompressedBytes
-	mertic.ScannedRows = data.QueryProgress.ScannedRows
-	mertic.Count++
+	if metric != nil {
+		if progress := data.QueryProgress; progress != nil {
+			metric.ScannedCompressedBytes = progress.ScannedCompressedBytes
+			metric.ScannedRows = progress.ScannedRows
+		}
+		metric.Count++
+	}
 
 	return getSeries(data.Series)
 }

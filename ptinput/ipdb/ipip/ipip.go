@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/GuanceCloud/cliutils/logger"
 	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
@@ -17,7 +19,7 @@ var (
 )
 
 func InitLog() {
-	log = logger.SLogger("iploc")
+	log = logger.SLogger("ipip")
 }
 
 type cfg struct {
@@ -25,11 +27,17 @@ type cfg struct {
 	file string
 	lang string
 }
-type IPIP struct {
+
+type ipipSnapshot struct {
 	db   *ipipdb.City
 	lang string
+}
 
-	cfg cfg
+type IPIP struct {
+	state atomic.Pointer[ipipSnapshot]
+
+	cfgMu sync.RWMutex
+	cfg   cfg
 }
 
 const (
@@ -39,22 +47,14 @@ const (
 
 func NewIPIP(dir string, config map[string]string) *IPIP {
 	ipip := &IPIP{}
-	ipip.cfg.dir = dir
-
-	if v, ok := config[CfgIPIPFile]; ok {
-		ipip.cfg.file = v
-	}
-
-	if v, ok := config[CfgIPIPLanguage]; ok {
-		ipip.cfg.lang = v
-	}
-	ipip.db, ipip.lang = newIPDB(ipip.cfg)
+	ipip.Init(dir, config)
 
 	return ipip
 }
 
 // Init deprecated
 func (ipip *IPIP) Init(dataDir string, config map[string]string) {
+	ipip.cfgMu.Lock()
 	ipip.cfg.dir = dataDir
 
 	if v, ok := config[CfgIPIPFile]; ok {
@@ -64,11 +64,20 @@ func (ipip *IPIP) Init(dataDir string, config map[string]string) {
 	if v, ok := config[CfgIPIPLanguage]; ok {
 		ipip.cfg.lang = v
 	}
-	ipip.db, ipip.lang = newIPDB(ipip.cfg)
+	c := ipip.cfg
+	ipip.cfgMu.Unlock()
+
+	db, lang := newIPDB(c)
+	ipip.state.Store(&ipipSnapshot{db: db, lang: lang})
 }
 
 func (ipip *IPIP) Reload() {
-	ipip.db, ipip.lang = newIPDB(ipip.cfg)
+	ipip.cfgMu.RLock()
+	c := ipip.cfg
+	ipip.cfgMu.RUnlock()
+
+	db, lang := newIPDB(c)
+	ipip.state.Store(&ipipSnapshot{db: db, lang: lang})
 }
 
 func newIPDB(cfg cfg) (*ipipdb.City, string) {
@@ -142,12 +151,12 @@ func checkLang(lang string, ipdb *ipipdb.City) string {
 }
 
 func (ipip *IPIP) SearchIsp(ip string) string {
-	db := ipip.db
-	if db == nil {
+	snap := ipip.state.Load()
+	if snap == nil || snap.db == nil {
 		return "unknown"
 	}
 
-	c, err := db.FindInfo(ip, ipip.lang)
+	c, err := snap.db.FindInfo(ip, snap.lang)
 	if err != nil {
 		return "unknown"
 	}
@@ -159,12 +168,12 @@ func (ipip *IPIP) Geo(ip string) (*ipdb.IPdbRecord, error) {
 }
 
 func (ipip *IPIP) GeoWithChecker(ip string, check ipdb.CheckData) (*ipdb.IPdbRecord, error) {
-	db := ipip.db
-	if db == nil {
+	snap := ipip.state.Load()
+	if snap == nil || snap.db == nil {
 		return nil, fmt.Errorf("IP database not found")
 	}
 
-	c, err := db.FindInfo(ip, ipip.lang)
+	c, err := snap.db.FindInfo(ip, snap.lang)
 	if err != nil {
 		return nil, err
 	}

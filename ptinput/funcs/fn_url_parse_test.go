@@ -242,3 +242,25 @@ m = url_parse(url, p)
 		})
 	}
 }
+
+func TestURLParseMissingKeyReturnsNil(t *testing.T) {
+	runner, err := NewTestingRunner(`
+		m = url_parse(missing_url)
+		if m == nil {
+			add_key(was_nil, true)
+		}
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": "x"}, time.Now())
+	if errR := runScript(runner, pt); errR != nil {
+		t.Fatal(errR)
+	}
+	v, _, err := pt.Get("was_nil")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tu.Equals(t, true, v)
+}

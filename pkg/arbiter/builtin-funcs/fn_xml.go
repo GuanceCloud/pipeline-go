@@ -64,7 +64,7 @@ func FnXML(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
-	if dest, err := xmlquery.Query(doc, xpathExpr); err != nil {
+	if dest, err := xmlquery.Query(doc, xpathExpr); err != nil || dest == nil {
 		ctx.Regs.ReturnAppend(
 			runtimev2.V{V: "", T: ast.String},
 			runtimev2.V{V: false, T: ast.Bool})

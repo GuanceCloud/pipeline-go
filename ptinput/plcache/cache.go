@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+const DefaultMaxEntries = 100_000
+
 var (
 	ErrClosed = errors.New("cache is closed")
 	ErrArg    = errors.New("illegal arguments")
@@ -24,21 +26,21 @@ type cacheItem struct {
 	expiration time.Duration
 	circle     int
 	slotPos    int
-	done       chan struct{}
 }
 
 type Cache struct {
-	mu        sync.RWMutex
-	interval  time.Duration
-	ticker    *time.Ticker
-	slots     []*list.List
-	numSlots  int
-	tickedPos int
+	mu         sync.RWMutex
+	interval   time.Duration
+	ticker     *time.Ticker
+	slots      []*list.List
+	numSlots   int
+	tickedPos  int
+	maxEntries int
+	closed     bool
 
 	// All cache items for fast query
 	items map[string]*list.Element
 
-	setChannel  chan cacheItem
 	stopChannel chan struct{}
 	stopOnce    sync.Once
 }
@@ -54,21 +56,50 @@ func NewCache(interval time.Duration, numSlots int) (*Cache, error) {
 
 // NewCacheWithTicker returns a Cache with the given ticker.
 func NewCacheWithTicker(interval time.Duration, numSlots int, ticker *time.Ticker) (*Cache, error) {
-	c := &Cache{
-		interval:  interval,
-		ticker:    ticker,
-		slots:     make([]*list.List, numSlots),
-		numSlots:  numSlots,
-		tickedPos: numSlots - 1,
-		items:     make(map[string]*list.Element),
+	if interval <= 0 || numSlots <= 0 || ticker == nil {
+		return nil, ErrArg
+	}
 
-		setChannel:  make(chan cacheItem),
+	c := &Cache{
+		interval:    interval,
+		ticker:      ticker,
+		slots:       make([]*list.List, numSlots),
+		numSlots:    numSlots,
+		tickedPos:   numSlots - 1,
+		maxEntries:  DefaultMaxEntries,
+		items:       make(map[string]*list.Element),
 		stopChannel: make(chan struct{}),
 	}
 	c.initSlot()
 	go c.run()
 
 	return c, nil
+}
+
+// SetMaxEntries configures the maximum number of entries retained by the cache.
+// Non-positive values reset the bound to DefaultMaxEntries.
+func (c *Cache) SetMaxEntries(maxEntries int) {
+	if maxEntries <= 0 {
+		maxEntries = DefaultMaxEntries
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.maxEntries = maxEntries
+	if c.closed {
+		return
+	}
+	for len(c.items) > c.maxEntries {
+		c.evictOneLocked()
+	}
+}
+
+// Len returns the current number of cached entries.
+func (c *Cache) Len() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.items)
 }
 
 func (c *Cache) initSlot() {
@@ -82,11 +113,6 @@ func (c *Cache) run() {
 		select {
 		case <-c.ticker.C:
 			c.onTick()
-		case ci := <-c.setChannel:
-			c.setCacheItem(ci)
-			if ci.done != nil {
-				close(ci.done)
-			}
 		case <-c.stopChannel:
 			c.ticker.Stop()
 			return
@@ -95,15 +121,15 @@ func (c *Cache) run() {
 }
 
 func (c *Cache) onTick() {
-	c.tickedPos = (c.tickedPos + 1) % c.numSlots
-	lst := c.slots[c.tickedPos]
-	c.scanAndRemoveExpiredCache(lst)
-}
-
-func (c *Cache) scanAndRemoveExpiredCache(lst *list.List) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.closed {
+		return
+	}
+
+	c.tickedPos = (c.tickedPos + 1) % c.numSlots
+	lst := c.slots[c.tickedPos]
 	for e := lst.Front(); e != nil; {
 		next := e.Next()
 		ci := e.Value.(cacheItem)
@@ -114,27 +140,30 @@ func (c *Cache) scanAndRemoveExpiredCache(lst *list.List) {
 			continue
 		}
 		lst.Remove(e)
-		delete(c.items, e.Value.(cacheItem).key)
+		delete(c.items, ci.key)
 		e = next
 	}
 }
 
-func (c *Cache) setCacheItem(ci cacheItem) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if ci.expiration < c.interval {
-		ci.expiration = c.interval
+func (c *Cache) evictOneLocked() {
+	limit := c.numSlots
+	if limit > 64 {
+		limit = 64
 	}
-
-	pos, circle := c.getPosAndCircle(ci.expiration)
-	ci.circle = circle
-	ci.slotPos = pos
-	if old, ok := c.items[ci.key]; ok {
-		c.removeElement(old)
+	for i := 1; i <= limit; i++ {
+		slot := (c.tickedPos + i) % c.numSlots
+		if front := c.slots[slot].Front(); front != nil {
+			ci := front.Value.(cacheItem)
+			c.slots[slot].Remove(front)
+			delete(c.items, ci.key)
+			return
+		}
 	}
-	c.slots[pos].PushBack(ci)
-	c.items[ci.key] = c.slots[pos].Back()
+	for k, elem := range c.items {
+		c.removeElement(elem)
+		delete(c.items, k)
+		return
+	}
 }
 
 func (c *Cache) removeElement(elem *list.Element) {
@@ -147,6 +176,9 @@ func (c *Cache) removeElement(elem *list.Element) {
 
 func (c *Cache) getPosAndCircle(d time.Duration) (pos, circle int) {
 	step := int(d / c.interval)
+	if step < 1 {
+		step = 1
+	}
 	pos = (c.tickedPos + step) % c.numSlots
 	circle = (step - 1) / c.numSlots
 
@@ -157,17 +189,16 @@ func (c *Cache) Get(key string) (any, bool, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	select {
-	case <-c.stopChannel:
+	if c.closed {
 		return nil, false, ErrClosed
-	default:
-		if elem, exists := c.items[key]; exists {
-			item := elem.Value.(cacheItem)
-
-			return item.value, true, nil
-		}
-		return nil, false, nil
 	}
+
+	if elem, exists := c.items[key]; exists {
+		item := elem.Value.(cacheItem)
+
+		return item.value, true, nil
+	}
+	return nil, false, nil
 }
 
 func (c *Cache) Set(key string, value any, expiration time.Duration) error {
@@ -175,23 +206,47 @@ func (c *Cache) Set(key string, value any, expiration time.Duration) error {
 		return ErrArg
 	}
 
-	done := make(chan struct{})
-	select {
-	case c.setChannel <- cacheItem{
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return ErrClosed
+	}
+
+	if expiration < c.interval {
+		expiration = c.interval
+	}
+
+	pos, circle := c.getPosAndCircle(expiration)
+	ci := cacheItem{
 		key:        key,
 		value:      value,
 		expiration: expiration,
-		done:       done,
-	}:
-		<-done
-		return nil
-	case <-c.stopChannel:
-		return ErrClosed
+		circle:     circle,
+		slotPos:    pos,
 	}
+
+	if old, ok := c.items[key]; ok {
+		c.removeElement(old)
+	} else if c.maxEntries > 0 && len(c.items) >= c.maxEntries {
+		c.evictOneLocked()
+	}
+
+	c.items[key] = c.slots[pos].PushBack(ci)
+	return nil
 }
 
 func (c *Cache) Stop() {
 	c.stopOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.items = nil
+		for _, lst := range c.slots {
+			if lst != nil {
+				lst.Init()
+			}
+		}
+		c.mu.Unlock()
 		close(c.stopChannel)
 	})
 }

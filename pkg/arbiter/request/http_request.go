@@ -4,41 +4,28 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
 )
 
-var defaultTransport = &http.Transport{
-	DialContext: ((&net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}).DialContext),
+var defaultTransport = &arbiterhttp.RequestTransport
 
-	MaxIdleConns:          100,
-	IdleConnTimeout:       90 * time.Second,
-	TLSHandshakeTimeout:   10 * time.Second,
-	ExpectContinueTimeout: 1 * time.Second,
+func init() {
+	SetTransport(nil)
 }
 
 func SetTransport(dialer *FilteringDialer) {
-	tp := &http.Transport{
-		DialContext: ((&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext),
-
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
+	tp := arbiterhttp.NewTransport()
 	if dialer != nil {
 		tp.DialContext = dialer.DialContext
 	}
-	defaultTransport = tp
+	if old := defaultTransport.Swap(tp); old != nil {
+		old.CloseIdleConnections()
+	}
 }
 
 func NewHTTPClient(timeout time.Duration) *HTTPClient {
@@ -60,7 +47,11 @@ type HTTPClient struct {
 }
 
 func (c *HTTPClient) Request(method, url string, headers map[string]any, body any) (map[string]any, error) {
-	req, err := http.NewRequest(method, url, buildBody(body))
+	reader, err := buildBody(body)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(method, url, reader)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +63,7 @@ func (c *HTTPClient) Request(method, url string, headers map[string]any, body an
 	}
 
 	client := &http.Client{
-		Transport: defaultTransport,
+		Transport: defaultTransport.Load(),
 		Timeout:   c.timeout,
 	}
 
@@ -82,7 +73,7 @@ func (c *HTTPClient) Request(method, url string, headers map[string]any, body an
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := arbiterhttp.ReadBody(resp.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -99,25 +90,22 @@ func (c *HTTPClient) Request(method, url string, headers map[string]any, body an
 	}, nil
 }
 
-func buildBody(val any) io.Reader {
+func buildBody(val any) (io.Reader, error) {
 	switch val := val.(type) {
 	case string:
-		return strings.NewReader(val)
-	case []any:
-		if val, err := json.Marshal(val); err == nil {
-			return bytes.NewReader(val)
+		return strings.NewReader(val), nil
+	case []any, map[string]any:
+		b, err := json.Marshal(val)
+		if err != nil {
+			return nil, err
 		}
-	case map[string]any:
-		if val, err := json.Marshal(val); err == nil {
-			return bytes.NewReader(val)
-		}
+		return bytes.NewReader(b), nil
 	case float64:
-		return strings.NewReader(strconv.FormatFloat(val, 'f', -1, 64))
+		return strings.NewReader(strconv.FormatFloat(val, 'f', -1, 64)), nil
 	case int64:
-		return strings.NewReader(strconv.FormatInt(val, 10))
+		return strings.NewReader(strconv.FormatInt(val, 10)), nil
 	case bool:
-		return strings.NewReader(strconv.FormatBool(val))
-	default:
+		return strings.NewReader(strconv.FormatBool(val)), nil
 	}
-	return nil
+	return nil, nil
 }

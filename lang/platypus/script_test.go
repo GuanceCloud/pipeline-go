@@ -9,10 +9,12 @@ import (
 	"github.com/GuanceCloud/pipeline-go/constants"
 	"github.com/GuanceCloud/pipeline-go/lang"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
+	"github.com/GuanceCloud/pipeline-go/ptinput/plmap"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestScript(t *testing.T) {
@@ -141,4 +143,62 @@ func TestScriptRunWithRuntimeOptsPrivate(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "hit", got)
 	assert.Nil(t, plpt.Point().KVs().Get("test_result"))
+}
+
+func TestScriptCleanupBucketOwnership(t *testing.T) {
+	t.Run("shared_WithAggBktUser_not_stopped_by_Cleanup", func(t *testing.T) {
+		var uploaded int
+		sharedBkt := plmap.NewAggBkt(func(cat point.Category, n string, d any) error {
+			uploaded += len(d.([]*point.Point))
+			return nil
+		}, nil)
+		defer sharedBkt.StopAllBukScanner()
+
+		scripts, errs := NewScripts(map[string]string{
+			"a.p": `
+				agg_create("shared_bkt", on_interval="10s")
+				set_tag("host", "h1")
+				add_key("val", 1)
+				agg_metric("shared_bkt", "sum_v", "sum", ["host"], "val")
+			`,
+		}, lang.WithCat(point.Logging), lang.WithAggBktUser(sharedBkt))
+		require.Empty(t, errs)
+
+		plpt := ptinput.NewPlPt(point.Logging, "log", nil, map[string]any{"message": "x"}, time.Now())
+		require.NoError(t, scripts["a.p"].Run(plpt, nil, nil))
+
+		// Cleanup must NOT stop a caller-shared bucket.
+		scripts["a.p"].Cleanup()
+
+		b, ok := sharedBkt.GetBucket(point.Metric, "shared_bkt")
+		assert.True(t, ok, "shared bucket was unexpectedly removed by script Cleanup")
+		assert.NotNil(t, b)
+		assert.Equal(t, 0, uploaded)
+
+		// Caller stopping the shared bucket flushes it cleanly.
+		sharedBkt.StopAllBukScanner()
+		assert.Equal(t, 1, uploaded)
+	})
+
+	t.Run("owned_WithAggBkt_stopped_by_Cleanup", func(t *testing.T) {
+		var uploaded int
+		scripts, errs := NewScripts(map[string]string{
+			"b.p": `
+				agg_create("owned_bkt", on_interval="10s")
+				set_tag("host", "h1")
+				add_key("val", 2)
+				agg_metric("owned_bkt", "sum_v", "sum", ["host"], "val")
+			`,
+		}, lang.WithCat(point.Logging), lang.WithAggBkt(func(cat point.Category, n string, d any) error {
+			uploaded += len(d.([]*point.Point))
+			return nil
+		}, nil))
+		require.Empty(t, errs)
+
+		plpt := ptinput.NewPlPt(point.Logging, "log", nil, map[string]any{"message": "x"}, time.Now())
+		require.NoError(t, scripts["b.p"].Run(plpt, nil, nil))
+
+		scripts["b.p"].Cleanup()
+		assert.Equal(t, 1, uploaded)
+	})
 }

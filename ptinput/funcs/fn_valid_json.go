@@ -6,12 +6,12 @@
 package funcs
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
+	"github.com/tidwall/gjson"
 )
 
 func ValidJSONChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
@@ -30,7 +30,7 @@ func ValidJSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	if val != nil {
 		if v, ok := val.(string); ok {
-			valid := json.Valid([]byte(v))
+			valid := gjson.Valid(v)
 			ctx.Regs.ReturnAppend(valid, ast.Bool)
 			return nil
 		}

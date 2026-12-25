@@ -4,28 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/url"
-	"time"
+	"strings"
+
+	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
 )
 
-var (
-	client = &http.Client{
-		Transport: &http.Transport{
-			DialContext: ((&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext),
-			MaxIdleConns:          100,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-		},
-		Timeout: time.Minute * 5,
-	}
-)
+var client = arbiterhttp.DFFunc
 
 const ApiTmpl = "/api/v1/func/guance_siem__api.%s"
 
@@ -47,7 +33,12 @@ func NewDFFunc(funcURL string) *DFFunc {
 
 func (f *DFFunc) Call(name string, kwargs map[string]any) map[string]any {
 	r := map[string]any{}
-	urlPath, err := url.JoinPath(f.BaseURL, fmt.Sprintf(ApiTmpl, name))
+	if strings.Contains(name, "..") || strings.ContainsAny(name, "/\\%") {
+		r["ok"] = false
+		r["error"] = "invalid function name"
+		return r
+	}
+	urlPath, err := url.JoinPath(f.BaseURL, fmt.Sprintf(ApiTmpl, url.PathEscape(name)))
 	if err != nil {
 		r["error"] = err.Error()
 		return r
@@ -75,31 +66,27 @@ func (f *DFFunc) Call(name string, kwargs map[string]any) map[string]any {
 	}
 	defer resp.Body.Close()
 
-	buf, err := io.ReadAll(resp.Body)
+	buf, err := arbiterhttp.ReadBody(resp.Body)
 	if err != nil {
 		r["error"] = err.Error()
 		return r
 	}
 
-	if resp.StatusCode/100 != 2 {
+	var body Body
+	err = json.Unmarshal(buf, &body)
+	if resp.StatusCode/100 != 2 || (err == nil && !body.Ok) {
 		r["ok"] = false
 		r["error"] = fmt.Sprintf("call function failed, api status code %d", resp.StatusCode)
-
-		var body Body
-		if err := json.Unmarshal(buf, &body); err == nil {
+		if err == nil {
 			r["message"] = body.Message
 			r["reason"] = body.Reason
-			r["ok"] = body.Ok
 			r["detail"] = map[string]any{
-				"exeception": body.Detail.Exeception,
+				"exception": body.Detail.Exeception,
 			}
 		}
 		return r
 	}
-
-	var body Body
-
-	if err := json.Unmarshal(buf, &body); err != nil {
+	if err != nil {
 		r["error"] = err.Error()
 		return r
 	}
@@ -120,6 +107,7 @@ type Body struct {
 	Error  float64 `json:"error"`
 	Reason string  `json:"reason"`
 	Detail struct {
+		// Keep the exported Go field name for source compatibility.
 		Exeception string `json:"exception"`
 		Traceback  string `json:"traceback"`
 	} `json:"detail"`
