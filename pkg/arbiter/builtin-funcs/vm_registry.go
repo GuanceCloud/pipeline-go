@@ -2,7 +2,6 @@ package funcs
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/logging"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
+	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/vm"
@@ -60,7 +60,7 @@ func buildRegistry(fns map[string]*runtimev2.Fn) *vm.FunctionRegistry {
 			case "len", "cast", "lowercase", "uppercase", "str_join", "valid_json", "gjson", "load_json", "dump_json",
 				"grok", "match", "replace", "cidr", "parse_date", "parse_duration", "parse_int", "format_int",
 				"b64enc", "b64dec", "hash", "dql_series_get", "dql_series_first", "value_type", "exit",
-				"dql", "trigger", "push_log", "printf":
+				"dql", "trigger", "push_log", "printf", "append", "geoip", "xml_query":
 				// Keep the bridge's legacy dispatch entry for expressions nested
 				// inside raw calls. Direct calls use contiguous argument registers.
 				spec.RawInvoke = nil
@@ -73,8 +73,8 @@ func buildRegistry(fns map[string]*runtimev2.Fn) *vm.FunctionRegistry {
 					}
 					// CheckPassParam validated the call. Put named expressions into
 					// parameter order before bytecode emission, skipping default holes.
-					// For variadic builtins (printf), keep all positional arguments intact.
-					if e.Name != "printf" {
+					// For variadic builtins (printf, append), keep all positional arguments intact.
+					if e.Name != "printf" && e.Name != "append" {
 						n := 0
 						for _, arg := range e.ParamNormalized {
 							if arg != nil {
@@ -115,8 +115,11 @@ func pair(dst []vm.Value, v vm.Value, ok bool) (int, error) {
 }
 
 func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) {
-	if site.Name == "printf" {
+	switch site.Name {
+	case "printf":
 		return fastPrintf(v, args)
+	case "append":
+		return fastAppend(v, args, dst)
 	}
 	var a [9]vm.Value
 	params := standardFuncs[site.Name].Desc.Params
@@ -192,28 +195,25 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		return one(dst, vm.StringValue(strings.ToUpper(x.Str)))
 	case "str_join":
 		list, _ := v.Objects.ListSlice(x)
-		var b strings.Builder
-		wrote := false
-		for _, elem := range list {
-			if elem.Kind == vm.KindString {
-				if wrote {
-					b.WriteString(y.Str)
-				}
-				b.WriteString(elem.Str)
-				wrote = true
-			}
+		r, err := joinVMStringsBounded(list, y.Str)
+		if err != nil {
+			return 0, err
 		}
-		return one(dst, vm.StringValue(b.String()))
+		return one(dst, vm.StringValue(r))
 	case "cast":
 		return one(dst, castVM(x, y.Str))
 	case "b64enc":
-		return one(dst, vm.StringValue(base64.StdEncoding.EncodeToString([]byte(x.Str))))
-	case "b64dec":
-		data, err := base64.StdEncoding.DecodeString(x.Str)
+		r, err := b64EncodeBounded(x.Str)
 		if err != nil {
-			return pair(dst, vm.StringValue(""), false)
+			return 0, err
 		}
-		return pair(dst, vm.StringValue(string(data)), true)
+		return one(dst, vm.StringValue(r))
+	case "b64dec":
+		data, ok, err := b64DecodeBounded(x.Str)
+		if err != nil {
+			return 0, err
+		}
+		return pair(dst, vm.StringValue(data), ok)
 	case "hash":
 		return one(dst, vm.StringValue(hashText(x.Str, y.Str)))
 	case "valid_json":
@@ -281,7 +281,11 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		if err != nil {
 			return pair(dst, x, false)
 		}
-		return pair(dst, vm.StringValue(re.ReplaceAllString(x.Str, a[2].Str)), true)
+		replaced, ok := boundedReplaceAllString(re, x.Str, a[2].Str)
+		if !ok {
+			return 0, fmt.Errorf("replace output exceeds max size %d bytes", maxReplaceOutputBytes)
+		}
+		return pair(dst, vm.StringValue(replaced), true)
 	case "match":
 		re, err := regexpCache.Get(y.Str)
 		if err != nil {
@@ -351,8 +355,58 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		return fastPushLog(v, a[0], a[1], dst)
 	case "dql":
 		return fastDQL(v, site, a[:9], dst)
+	case "geoip":
+		return fastGeoIP(v, x.Str, dst)
+	case "xml_query":
+		text, ok, err := xmlQueryBounded(x.Str, y.Str)
+		if err != nil {
+			return 0, err
+		}
+		return pair(dst, vm.StringValue(text), ok)
 	}
 	return 0, fmt.Errorf("unsupported func: %s", site.Name)
+}
+
+func fastAppend(v *vm.VM, args, dst []vm.Value) (int, error) {
+	if len(args) == 0 || args[0].Kind != vm.KindList {
+		return 0, errors.New("param li with unsupported value type")
+	}
+	src, _ := v.Objects.ListSlice(args[0])
+	out := make([]vm.Value, len(src)+len(args)-1)
+	copy(out, src)
+	copy(out[len(src):], args[1:])
+	return one(dst, vm.ListRefValue(v.Objects.PutList(out)))
+}
+
+func fastGeoIP(v *vm.VM, ipStr string, dst []vm.Value) (int, error) {
+	var db ipdb.IPdb
+	if pv, ok := v.PrivateV2(PGeoIPDB); ok {
+		if d, ok := pv.(ipdb.IPdb); ok {
+			db = d
+		}
+	}
+	if db == nil || isNilContextValue(db) {
+		ref, _ := v.Objects.AllocMap(0)
+		return one(dst, vm.MapRefValue(ref))
+	}
+	record, err := db.Geo(ipStr)
+	if err != nil {
+		ref, _ := v.Objects.AllocMap(0)
+		return one(dst, typedNil(v, vm.MapRefValue(ref)))
+	}
+	ref, m := v.Objects.AllocMap(4)
+	if record != nil {
+		m["city"] = vm.StringValue(record.City)
+		m["province"] = vm.StringValue(record.Region)
+		m["country"] = vm.StringValue(record.Country)
+		m["isp"] = vm.StringValue(record.Isp)
+	} else {
+		m["city"] = vm.StringValue("")
+		m["province"] = vm.StringValue("")
+		m["country"] = vm.StringValue("")
+		m["isp"] = vm.StringValue("unknown")
+	}
+	return one(dst, vm.MapRefValue(ref))
 }
 
 func matchParamDType(typs []ast.DType, dt ast.DType) bool {

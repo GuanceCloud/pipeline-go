@@ -95,6 +95,17 @@ func TestReplaceAndBase64OutputSizeBounds(t *testing.T) {
 		assert.Contains(t, err.Error(), "exceeds max size")
 	})
 
+	t.Run("replace_zero_width_1byte_expansion_bounded", func(t *testing.T) {
+		runner, err := NewTestingRunner(`replace(message, "", "X")`)
+		require.NoError(t, err)
+		pt := ptinput.NewPlPt(point.Logging, "svc", nil, map[string]any{
+			"message": strings.Repeat("a", 9<<20), // would expand to 18 MiB + 1 > 16 MiB
+		}, time.Now())
+		err = runner.Run(pt, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds max size")
+	})
+
 	t.Run("b64enc_output_bounded", func(t *testing.T) {
 		runner, err := NewTestingRunner(`b64enc(message)`)
 		require.NoError(t, err)

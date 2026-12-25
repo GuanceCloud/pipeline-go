@@ -2,14 +2,23 @@ package request
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
+)
+
+const (
+	defaultHTTPTimeout = 2 * time.Minute
+	maxHTTPRedirects   = 10
 )
 
 var defaultTransport = &arbiterhttp.RequestTransport
@@ -29,8 +38,8 @@ func SetTransport(dialer *FilteringDialer) {
 }
 
 func NewHTTPClient(timeout time.Duration) *HTTPClient {
-	if timeout == 0 {
-		timeout = time.Minute * 2
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
 	}
 
 	return &HTTPClient{
@@ -46,13 +55,47 @@ type HTTPClient struct {
 	timeout time.Duration
 }
 
-func (c *HTTPClient) Request(method, url string, headers map[string]any, body any) (map[string]any, error) {
+func validateRequestURL(u *url.URL) error {
+	if u == nil {
+		return errors.New("request URL is nil")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported URL scheme %q: only http and https are allowed", u.Scheme)
+	}
+	if u.Host == "" {
+		return errors.New("request URL missing host")
+	}
+	return nil
+}
+
+func (c *HTTPClient) Request(method, rawURL string, headers map[string]any, body any) (map[string]any, error) {
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateRequestURL(parsedURL); err != nil {
+		return nil, err
+	}
+
 	reader, err := buildBody(body)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(method, url, reader)
+
+	timeout := defaultHTTPTimeout
+	if c != nil && c.timeout > 0 {
+		timeout = c.timeout
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, reader)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateRequestURL(req.URL); err != nil {
 		return nil, err
 	}
 
@@ -62,16 +105,37 @@ func (c *HTTPClient) Request(method, url string, headers map[string]any, body an
 		}
 	}
 
+	tp := defaultTransport.Load()
+	if tp == nil {
+		tp = arbiterhttp.NewTransport()
+		defer tp.CloseIdleConnections()
+	}
+
 	client := &http.Client{
-		Transport: defaultTransport.Load(),
-		Timeout:   c.timeout,
+		Transport: tp,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxHTTPRedirects {
+				return fmt.Errorf("stopped after %d redirects", maxHTTPRedirects)
+			}
+			if req == nil || req.URL == nil {
+				return errors.New("redirect target URL is nil")
+			}
+			if err := validateRequestURL(req.URL); err != nil {
+				return fmt.Errorf("redirect target rejected: %w", err)
+			}
+			return nil
+		},
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := arbiterhttp.ReadBody(resp.Body)
 	if err != nil {

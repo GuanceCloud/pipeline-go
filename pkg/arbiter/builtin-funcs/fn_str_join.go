@@ -6,12 +6,112 @@
 package funcs
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 )
+
+const maxStrJoinOutputBytes = 16 << 20 // 16 MiB output budget
+
+func joinStringsBounded(val []any, sep string) (string, error) {
+	var (
+		firstStr string
+		totalLen int
+		count    int
+	)
+	for _, v := range val {
+		s, ok := v.(string)
+		if !ok {
+			continue
+		}
+		if count == 0 {
+			firstStr = s
+			if len(s) > maxStrJoinOutputBytes {
+				return "", fmt.Errorf("str_join output exceeds max size %d bytes", maxStrJoinOutputBytes)
+			}
+			totalLen = len(s)
+		} else {
+			if len(sep) > maxStrJoinOutputBytes-totalLen || len(s) > maxStrJoinOutputBytes-totalLen-len(sep) {
+				return "", fmt.Errorf("str_join output exceeds max size %d bytes", maxStrJoinOutputBytes)
+			}
+			totalLen += len(sep) + len(s)
+		}
+		count++
+	}
+
+	switch count {
+	case 0:
+		return "", nil
+	case 1:
+		return firstStr, nil
+	default:
+		var b strings.Builder
+		b.Grow(totalLen)
+		wrote := false
+		for _, v := range val {
+			if s, ok := v.(string); ok {
+				if wrote {
+					b.WriteString(sep)
+				}
+				b.WriteString(s)
+				wrote = true
+			}
+		}
+		return b.String(), nil
+	}
+}
+
+func joinVMStringsBounded(list []vm.Value, sep string) (string, error) {
+	var (
+		firstStr string
+		totalLen int
+		count    int
+	)
+	for _, elem := range list {
+		if elem.Kind != vm.KindString {
+			continue
+		}
+		s := elem.Str
+		if count == 0 {
+			firstStr = s
+			if len(s) > maxStrJoinOutputBytes {
+				return "", fmt.Errorf("str_join output exceeds max size %d bytes", maxStrJoinOutputBytes)
+			}
+			totalLen = len(s)
+		} else {
+			if len(sep) > maxStrJoinOutputBytes-totalLen || len(s) > maxStrJoinOutputBytes-totalLen-len(sep) {
+				return "", fmt.Errorf("str_join output exceeds max size %d bytes", maxStrJoinOutputBytes)
+			}
+			totalLen += len(sep) + len(s)
+		}
+		count++
+	}
+
+	switch count {
+	case 0:
+		return "", nil
+	case 1:
+		return firstStr, nil
+	default:
+		var b strings.Builder
+		b.Grow(totalLen)
+		wrote := false
+		for _, elem := range list {
+			if elem.Kind == vm.KindString {
+				if wrote {
+					b.WriteString(sep)
+				}
+				b.WriteString(elem.Str)
+				wrote = true
+			}
+		}
+		return b.String(), nil
+	}
+}
 
 var FnStrJoinDesc = runtimev2.FnDesc{
 	Name: "str_join",
@@ -50,41 +150,9 @@ func FnStrJoin(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	var (
-		firstStr string
-		totalLen int
-		count    int
-	)
-	for _, v := range val {
-		if s, ok := v.(string); ok {
-			if count == 0 {
-				firstStr = s
-			}
-			totalLen += len(s)
-			count++
-		}
-	}
-
-	var r string
-	switch count {
-	case 0:
-		r = ""
-	case 1:
-		r = firstStr
-	default:
-		var b strings.Builder
-		b.Grow(totalLen + (count-1)*len(sep))
-		wrote := false
-		for _, v := range val {
-			if s, ok := v.(string); ok {
-				if wrote {
-					b.WriteString(sep)
-				}
-				b.WriteString(s)
-				wrote = true
-			}
-		}
-		r = b.String()
+	r, capErr := joinStringsBounded(val, sep)
+	if capErr != nil {
+		return runtimev2.NewRunError(ctx, capErr.Error(), funcExpr.NamePos)
 	}
 
 	ctx.Regs.ReturnAppend(runtimev2.V{

@@ -2,11 +2,32 @@ package funcs
 
 import (
 	"encoding/base64"
+	"fmt"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+const maxBase64OutputBytes = 16 << 20 // 16 MiB output budget
+
+func b64EncodeBounded(data string) (string, error) {
+	if len(data) > maxBase64OutputBytes || base64.StdEncoding.EncodedLen(len(data)) > maxBase64OutputBytes {
+		return "", fmt.Errorf("b64enc output exceeds max size %d bytes", maxBase64OutputBytes)
+	}
+	return base64.StdEncoding.EncodeToString([]byte(data)), nil
+}
+
+func b64DecodeBounded(data string) (string, bool, error) {
+	if base64.StdEncoding.DecodedLen(len(data)) > maxBase64OutputBytes {
+		return "", false, fmt.Errorf("b64dec output exceeds max size %d bytes", maxBase64OutputBytes)
+	}
+	res, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		return "", false, nil
+	}
+	return string(res), true, nil
+}
 
 var FnB64DecDesc = runtimev2.FnDesc{
 	Name: "b64dec",
@@ -57,15 +78,13 @@ func FnB64Dec(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if err != nil {
 		return err
 	}
-	if res, err := base64.StdEncoding.DecodeString(data); err != nil {
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: "", T: ast.String},
-			runtimev2.V{V: false, T: ast.Bool})
-	} else {
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: string(res), T: ast.String},
-			runtimev2.V{V: true, T: ast.Bool})
+	res, ok, capErr := b64DecodeBounded(data)
+	if capErr != nil {
+		return runtimev2.NewRunError(ctx, capErr.Error(), funcExpr.NamePos)
 	}
+	ctx.Regs.ReturnAppend(
+		runtimev2.V{V: res, T: ast.String},
+		runtimev2.V{V: ok, T: ast.Bool})
 	return nil
 }
 
@@ -78,7 +97,10 @@ func FnB64Enc(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if err != nil {
 		return err
 	}
-	res := base64.StdEncoding.EncodeToString([]byte(data))
+	res, capErr := b64EncodeBounded(data)
+	if capErr != nil {
+		return runtimev2.NewRunError(ctx, capErr.Error(), funcExpr.NamePos)
+	}
 	ctx.Regs.ReturnAppend(
 		runtimev2.V{V: res, T: ast.String})
 	return nil

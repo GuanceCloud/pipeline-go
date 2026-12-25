@@ -8,6 +8,8 @@ package arbiter
 import (
 	"container/list"
 	"crypto/sha256"
+	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"unsafe"
@@ -32,12 +34,21 @@ type programCacheEntry struct {
 	script *sc.Script
 }
 
-// ProgramCache is a bounded, thread-safe LRU cache for compiled Arbiter scripts.
+type inflightCompile struct {
+	wg     sync.WaitGroup
+	script *sc.Script
+	err    error
+}
+
+// ProgramCache is a bounded, thread-safe LRU cache for compiled Arbiter scripts
+// with per-key singleflight coalescing for cold compilations.
 type ProgramCache struct {
-	mu       sync.Mutex
-	capacity int
-	items    map[programCacheKey]*list.Element
-	order    *list.List
+	mu         sync.Mutex
+	capacity   int
+	generation uint64
+	items      map[programCacheKey]*list.Element
+	order      *list.List
+	inflight   map[programCacheKey]*inflightCompile
 }
 
 // DefaultProgramCache is used by arbiter.Run unless overridden via WithProgramCache.
@@ -52,6 +63,7 @@ func NewProgramCache(capacity int) *ProgramCache {
 		capacity: capacity,
 		items:    make(map[programCacheKey]*list.Element, min(capacity, 64)),
 		order:    list.New(),
+		inflight: make(map[programCacheKey]*inflightCompile),
 	}
 }
 
@@ -120,36 +132,80 @@ func (c *ProgramCache) getOrCompile(name, script string, fns map[string]*runtime
 	c.mu.Lock()
 	if elem, ok := c.items[key]; ok {
 		c.order.MoveToFront(elem)
-		sc := elem.Value.(*programCacheEntry).script
+		compiled := elem.Value.(*programCacheEntry).script
 		c.mu.Unlock()
-		return sc, nil
+		return compiled, nil
 	}
+	if c.inflight == nil {
+		c.inflight = make(map[programCacheKey]*inflightCompile)
+	}
+	if call, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		call.wg.Wait()
+		return call.script, call.err
+	}
+
+	call := &inflightCompile{}
+	call.wg.Add(1)
+	c.inflight[key] = call
+	gen := c.generation
 	c.mu.Unlock()
 
-	// Compile outside the lock so concurrent compilations do not block readers.
-	sc, err := sc.Compile(name, script, fns, options)
-	if err != nil {
-		return nil, err
-	}
+	var (
+		compiled *sc.Script
+		err      error
+		done     bool
+	)
+	defer func() {
+		if !done {
+			r := recover()
+			c.mu.Lock()
+			if c.inflight[key] == call {
+				delete(c.inflight, key)
+			}
+			if r != nil {
+				call.err = fmt.Errorf("program compile panic: %v", r)
+			} else if call.err == nil {
+				call.err = errors.New("program compile aborted")
+			}
+			c.mu.Unlock()
+			call.wg.Done()
+			if r != nil {
+				panic(r)
+			}
+		}
+	}()
+
+	// Compile outside the lock so concurrent compilations for distinct scripts
+	// and cache hits do not block each other.
+	compiled, err = sc.Compile(name, script, fns, options)
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if elem, ok := c.items[key]; ok {
-		c.order.MoveToFront(elem)
-		return elem.Value.(*programCacheEntry).script, nil
+	if c.inflight[key] == call {
+		delete(c.inflight, key)
 	}
-
-	if c.order.Len() >= c.capacity {
-		if back := c.order.Back(); back != nil {
-			c.order.Remove(back)
-			delete(c.items, back.Value.(*programCacheEntry).key)
+	if err == nil && c.generation == gen {
+		if elem, ok := c.items[key]; ok {
+			c.order.MoveToFront(elem)
+			compiled = elem.Value.(*programCacheEntry).script
+		} else {
+			if c.order.Len() >= c.capacity {
+				if back := c.order.Back(); back != nil {
+					c.order.Remove(back)
+					delete(c.items, back.Value.(*programCacheEntry).key)
+				}
+			}
+			elem := c.order.PushFront(&programCacheEntry{key: key, script: compiled})
+			c.items[key] = elem
 		}
 	}
+	call.script = compiled
+	call.err = err
+	c.mu.Unlock()
 
-	elem := c.order.PushFront(&programCacheEntry{key: key, script: sc})
-	c.items[key] = elem
-	return sc, nil
+	done = true
+	call.wg.Done()
+	return compiled, err
 }
 
 // Len returns the number of cached programs.
@@ -170,5 +226,7 @@ func (c *ProgramCache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	clear(c.items)
+	clear(c.inflight)
 	c.order.Init()
+	c.generation++
 }
