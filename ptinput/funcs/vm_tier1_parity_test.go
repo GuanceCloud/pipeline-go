@@ -247,6 +247,36 @@ add_key(assigned_k, got_assign["k"])
 			script: `x = load_json(123)`,
 		},
 		{
+			name: "load_json_overflowed_scalar_and_nested_numbers_return_nil",
+			script: `
+v1 = load_json("1e999")
+v2 = load_json("-1e999")
+v3 = load_json("1.7976931348623159e308")
+v4 = load_json("{\"x\": 1e999}")
+add_key(t1, value_type(v1))
+add_key(t2, value_type(v2))
+add_key(t3, value_type(v3))
+add_key(t4, value_type(v4))
+`,
+		},
+		{
+			name: "append_no_backing_slice_aliasing_after_load_json_and_prior_append",
+			script: `
+a = load_json("[1, 2]")
+b = append(a, 3)
+c = append(a, 4)
+add_key(out_a, a)
+add_key(out_b, b)
+add_key(out_c, c)
+d = [10, 20]
+d = append(d, 30)
+e = append(d, 40)
+f = append(d, 50)
+add_key(out_e, e)
+add_key(out_f, f)
+`,
+		},
+		{
 			name: "strfmt_verbs_types_escape_and_assign_sideeffect",
 			script: `
 strfmt(out1, "%s=%d (%.2f) %v %%", "k", 7, 3.14159, true)

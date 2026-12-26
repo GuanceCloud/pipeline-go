@@ -9,6 +9,7 @@ import (
 	"context"
 	"math"
 	"net"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -123,6 +124,26 @@ func TestSecurityStrfmtDoSGuards(t *testing.T) {
 			fields: map[string]any{"big": strings.Repeat("\x00", 1<<20)},
 		},
 		{
+			name:   "container_list_width_multiplication",
+			script: `a = [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; strfmt(out, "%1000000v", a)`,
+		},
+		{
+			name:   "container_list_float_prec_multiplication",
+			script: `a = [1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5]; strfmt(out, "%.1000000f", a)`,
+		},
+		{
+			name:   "container_map_width_multiplication",
+			script: `m = {"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10}; strfmt(out, "%1000000v", m)`,
+		},
+		{
+			name:   "percent_v_precision_int_amplification",
+			script: `strfmt(out, "` + strings.Repeat("%.1000000[1]v", 20) + `", 1)`,
+		},
+		{
+			name:   "container_list_percent_v_precision",
+			script: `a = [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]; strfmt(out, "%.1000000v", a)`,
+		},
+		{
 			name:   "unused_extra_giant_arg",
 			script: `strfmt(out, "ok", big)`,
 			fields: map[string]any{"big": strings.Repeat("Z", (16<<20)+1024)},
@@ -162,9 +183,16 @@ strfmt(out, "%v", a)
 
 	for _, tc := range blockedCases {
 		t.Run(tc.name, func(t *testing.T) {
+			var before, after goruntime.MemStats
+			goruntime.ReadMemStats(&before)
 			legErr, vmErr, _, _ := runLegacyAndVM(t, tc.script, tc.fields, nil)
+			goruntime.ReadMemStats(&after)
 			require.Error(t, legErr, "legacy must reject %s", tc.name)
 			require.Error(t, vmErr, "vm must reject %s", tc.name)
+			// Ensure pre-flight rejection never allocates huge intermediate buffers
+			// (e.g. hundreds of MiB inside fmt.Sprintf before rejecting).
+			allocDelta := after.TotalAlloc - before.TotalAlloc
+			assert.Less(t, allocDelta, uint64(64<<20), "unexpectedly large allocation %d bytes for %s", allocDelta, tc.name)
 		})
 	}
 
@@ -180,6 +208,8 @@ strfmt(out, "%v", a)
 			{"%.*f", []any{999999999, 1.5}},
 			{"%[1]*[2]s", []any{999999999, "a"}},
 			{"%[2]*[1]s", []any{"a", 999999999}},
+			{"%1000000v", []any{make([]byte, 20)}},
+			{"%.1000000v", []any{make([]byte, 20)}},
 		} {
 			_, err := safeSprintf(tc.fmts, tc.args)
 			require.Error(t, err, "expected safeSprintf to reject %q %v", tc.fmts, tc.args)
@@ -316,9 +346,55 @@ func TestSecurityDeepJSONAndXMLNoStackOverflow(t *testing.T) {
 		assert.Nil(t, ptLeg.Fields()["out"])
 		assert.Nil(t, ptVM.Fields()["out"])
 
-		// Benign multipath and pipe modifiers continue to work with Legacy/VM parity.
-		benignDoc := `{"name":{"first":"Tom"},"age":37,"children":["a","b","c"]}`
-		legErr, vmErr, ptLeg, ptVM = runLegacyAndVM(t, `gjson(_, "{name.first,age}", "mp"); gjson(_, "children|@reverse", "rev")`,
+		// Bare '(' in path must NOT disable validation for pipe or multipath bombs.
+		bareParenPipe := "(|" + strings.Repeat("[@this,@this]|", 22) + "@this"
+		var b1, a1 goruntime.MemStats
+		goruntime.ReadMemStats(&b1)
+		legErr, vmErr, ptLeg, ptVM = runLegacyAndVM(t, `gjson(_, jp, "out")`,
+			map[string]any{"message": `{"(":"0123456789abcdef"}`, "jp": bareParenPipe}, nil)
+		goruntime.ReadMemStats(&a1)
+		require.NoError(t, legErr)
+		require.NoError(t, vmErr)
+		assert.Nil(t, ptLeg.Fields()["out"])
+		assert.Nil(t, ptVM.Fields()["out"])
+		assert.Less(t, a1.TotalAlloc-b1.TotalAlloc, uint64(16<<20))
+
+		bareParenMP := "(." + "[" + strings.Repeat("a,", 80) + "a]"
+		goruntime.ReadMemStats(&b1)
+		legErr, vmErr, ptLeg, ptVM = runLegacyAndVM(t, `gjson(_, jp, "out")`,
+			map[string]any{"message": `{"(":` + bigDoc + `}`, "jp": bareParenMP}, nil)
+		goruntime.ReadMemStats(&a1)
+		require.NoError(t, legErr)
+		require.NoError(t, vmErr)
+		assert.Nil(t, ptLeg.Fields()["out"])
+		assert.Nil(t, ptVM.Fields()["out"])
+		assert.Less(t, a1.TotalAlloc-b1.TotalAlloc, uint64(16<<20))
+
+		// Single quote inside #(...) must NOT swallow a trailing pipe bomb.
+		singleQuoteBypass := `items.#(a=='x)|` + strings.Repeat("[@this,@this]|", 20) + `a=='y)`
+		legErr, vmErr, ptLeg, ptVM = runLegacyAndVM(t, `gjson(_, jp, "out")`,
+			map[string]any{"message": `{"items":[{"a":"'x"}]}`, "jp": singleQuoteBypass}, nil)
+		require.NoError(t, legErr)
+		require.NoError(t, vmErr)
+		assert.Nil(t, ptLeg.Fields()["out"])
+		assert.Nil(t, ptVM.Fields()["out"])
+
+		// @group key-transposition bomb (30 KiB doc -> ~811 MiB output) blocked pre-flight.
+		groupBombDoc := `{"` + strings.Repeat("k", 10<<10) + `":[` + strings.Repeat("1,", 10000) + `1]}`
+		goruntime.ReadMemStats(&b1)
+		legErr, vmErr, ptLeg, ptVM = runLegacyAndVM(t, `gjson(_, "@group", "out")`,
+			map[string]any{"message": groupBombDoc}, nil)
+		goruntime.ReadMemStats(&a1)
+		require.NoError(t, legErr)
+		require.NoError(t, vmErr)
+		assert.Nil(t, ptLeg.Fields()["out"])
+		assert.Nil(t, ptVM.Fields()["out"])
+		assert.Less(t, a1.TotalAlloc-b1.TotalAlloc, uint64(16<<20))
+
+		// Benign multipath, @group, query predicate, and pipe modifiers continue to work with Legacy/VM parity.
+		benignDoc := `{"name":{"first":"Tom"},"age":37,"children":["a","b","c"],"grp":{"k":["x","y"],"n":[1,2]},"items":[{"a":"ok","v":7}]}`
+		legErr, vmErr, ptLeg, ptVM = runLegacyAndVM(t,
+			`gjson(_, "{name.first,age}", "mp"); gjson(_, "children|@reverse", "rev"); gjson(_, "grp|@group", "g"); gjson(_, "items.#(a==\"ok\").v", "q")`,
 			map[string]any{"message": benignDoc}, nil)
 		require.NoError(t, legErr)
 		require.NoError(t, vmErr)
@@ -326,6 +402,10 @@ func TestSecurityDeepJSONAndXMLNoStackOverflow(t *testing.T) {
 		assert.Equal(t, ptLeg.Fields()["mp"], ptVM.Fields()["mp"])
 		assert.Equal(t, `["c","b","a"]`, ptLeg.Fields()["rev"])
 		assert.Equal(t, ptLeg.Fields()["rev"], ptVM.Fields()["rev"])
+		assert.Equal(t, `[{"k":"x","n":1},{"k":"y","n":2}]`, ptLeg.Fields()["g"])
+		assert.Equal(t, ptLeg.Fields()["g"], ptVM.Fields()["g"])
+		assert.Equal(t, float64(7), ptLeg.Fields()["q"])
+		assert.Equal(t, ptLeg.Fields()["q"], ptVM.Fields()["q"])
 	})
 }
 

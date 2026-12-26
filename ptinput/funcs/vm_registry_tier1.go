@@ -846,7 +846,11 @@ func specLoadJSON() vm.FunctionSpec {
 						res := gjson.Parse(jsonStr)
 						switch res.Type {
 						case gjson.Number:
-							out = vm.FloatValue(res.Float())
+							if f, err := strconv.ParseFloat(jsonStr, 64); err == nil {
+								out = vm.FloatValue(f)
+							} else {
+								out = vm.NilValue()
+							}
 						case gjson.True, gjson.False:
 							out = vm.BoolValue(res.Bool())
 						case gjson.String:
@@ -1294,18 +1298,11 @@ func specAppend() vm.FunctionSpec {
 				return 0, errchain.NewErr(v.Program().Name, site.Pos,
 					fmt.Sprintf("append list length exceeds max limit %d", maxAppendListLen))
 			}
-			var out []vm.Value
-			if args[0].Flags&vm.ValueFlagConstList != 0 {
-				capNew := len(src) * 2
-				if capNew < 4 {
-					capNew = 4
-				}
-				out = make([]vm.Value, len(src)+1, capNew)
-				copy(out, src)
-				out[len(src)] = args[1]
-			} else {
-				out = append(src, args[1])
-			}
+			// Always copy into a fresh backing slice so appending to a list with
+			// spare capacity (e.g. from load_json) never aliases/corrupts sibling lists.
+			out := make([]vm.Value, len(src)+1)
+			copy(out, src)
+			out[len(src)] = args[1]
 			if len(dst) > 0 {
 				dst[0] = vm.ListRefValue(v.Objects.PutList(out))
 			}

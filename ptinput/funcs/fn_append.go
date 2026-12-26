@@ -68,7 +68,9 @@ func Append(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return errR
 	}
 
-	arr = append(arr, elem)
-	ctx.Regs.ReturnAppend(arr, ast.List)
+	out := make([]any, len(arr)+1)
+	copy(out, arr)
+	out[len(arr)] = elem
+	ctx.Regs.ReturnAppend(out, ast.List)
 	return nil
 }

@@ -117,9 +117,129 @@ func safeMulCap(a, b, capVal int) int {
 	return a * b
 }
 
+// estimateGJSONGroupBytes performs a zero-allocation iterative scan over JSON
+// doc to bound the worst-case output size of GJSON's @group modifier
+// (transposing object-of-arrays into array-of-objects, repeating each key
+// across every element of its array value).
+func estimateGJSONGroupBytes(s string, maxBytes int) (int, bool) {
+	type groupFrame struct {
+		isObj           bool
+		inValue         bool
+		curKeyLen       int
+		elemCount       int
+		transposedBytes int
+	}
+
+	var stack [maxJSONNestingDepth + 4]groupFrame
+	top := 0
+	totalTransposed := 0
+
+	n := len(s)
+	for i := 0; i < n; i++ {
+		c := s[i]
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			continue
+		case '"':
+			// Scan JSON string literal.
+			start := i
+			i++
+			for i < n {
+				sc := s[i]
+				if sc == '\\' {
+					i += 2
+					continue
+				}
+				if sc == '"' {
+					break
+				}
+				i++
+			}
+			strLen := i - start + 1
+			if top > 0 {
+				f := &stack[top-1]
+				if f.isObj && !f.inValue {
+					f.curKeyLen = strLen
+				} else if !f.isObj && f.elemCount == 0 {
+					f.elemCount = 1
+				}
+			}
+		case '{':
+			if top > 0 && !stack[top-1].isObj && stack[top-1].elemCount == 0 {
+				stack[top-1].elemCount = 1
+			}
+			if top >= len(stack) {
+				return maxBytes + 1, false
+			}
+			stack[top] = groupFrame{isObj: true}
+			top++
+		case '[':
+			if top > 0 && !stack[top-1].isObj && stack[top-1].elemCount == 0 {
+				stack[top-1].elemCount = 1
+			}
+			if top >= len(stack) {
+				return maxBytes + 1, false
+			}
+			stack[top] = groupFrame{isObj: false}
+			top++
+		case ':':
+			if top > 0 && stack[top-1].isObj {
+				stack[top-1].inValue = true
+			}
+		case ',':
+			if top > 0 {
+				f := &stack[top-1]
+				if f.isObj {
+					f.inValue = false
+					f.curKeyLen = 0
+				} else {
+					if f.elemCount == 0 {
+						f.elemCount = 1
+					}
+					f.elemCount++
+				}
+			}
+		case ']':
+			if top > 0 && !stack[top-1].isObj {
+				arrElems := stack[top-1].elemCount
+				top--
+				if top > 0 && stack[top-1].isObj && stack[top-1].inValue && arrElems > 0 {
+					parent := &stack[top-1]
+					add := safeMulCap(parent.curKeyLen+4, arrElems, maxBytes)
+					if add > maxBytes-parent.transposedBytes {
+						return maxBytes + 1, false
+					}
+					parent.transposedBytes += add
+				}
+			}
+		case '}':
+			if top > 0 && stack[top-1].isObj {
+				objBytes := stack[top-1].transposedBytes
+				top--
+				if objBytes > maxBytes-totalTransposed {
+					return maxBytes + 1, false
+				}
+				totalTransposed += objBytes
+			}
+		default:
+			if top > 0 && !stack[top-1].isObj && stack[top-1].elemCount == 0 {
+				stack[top-1].elemCount = 1
+			}
+		}
+	}
+	if totalTransposed > maxBytes {
+		return maxBytes + 1, false
+	}
+	if len(s) > totalTransposed {
+		return len(s), true
+	}
+	return totalTransposed, true
+}
+
 // validateGJSONPath bounds GJSON path amplification (multipath fan-out, chained
-// pipes, and @pretty indentation expansion) BEFORE gjson.Get allocates memory.
-func validateGJSONPath(jsonLen, jsonDepth int, jpath string) bool {
+// pipes, @pretty indentation expansion, @group key transposition, and @tostr
+// escaping) BEFORE gjson.Get allocates memory.
+func validateGJSONPath(cont string, jsonDepth int, jpath string) bool {
 	if len(jpath) > maxGJSONPathLen {
 		return false
 	}
@@ -127,7 +247,7 @@ func validateGJSONPath(jsonLen, jsonDepth int, jpath string) bool {
 		return true
 	}
 
-	estBytes := jsonLen
+	estBytes := len(cont)
 	if estBytes < 16 {
 		estBytes = 16
 	}
@@ -136,6 +256,7 @@ func validateGJSONPath(jsonLen, jsonDepth int, jpath string) bool {
 	}
 
 	pipes := 0
+	tostrCount := 0
 	stageMult := 1
 	var mpStack [maxGJSONMultipathDepth]int // item counts for active multipath '[' or '{'
 	mpTop := 0
@@ -154,9 +275,11 @@ func validateGJSONPath(jsonLen, jsonDepth int, jpath string) bool {
 	}
 
 	n := len(jpath)
+	prevWasUnescapedHash := false
 	for i := 0; i < n; i++ {
 		c := jpath[i]
 		if c == '\\' {
+			prevWasUnescapedHash = false
 			i++
 			continue
 		}
@@ -164,23 +287,39 @@ func validateGJSONPath(jsonLen, jsonDepth int, jpath string) bool {
 			if c == inQuote {
 				inQuote = 0
 			}
-			continue
-		}
-		if parenDepth > 0 {
-			switch c {
-			case '"', '\'':
-				inQuote = c
-			case '(':
-				parenDepth++
-			case ')':
-				parenDepth--
-			}
+			prevWasUnescapedHash = false
 			continue
 		}
 
+		// Track query predicates #( ... ) only when preceded by an unescaped '#'
+		// (a bare '(' is a literal JSON key name and must NOT suppress validation).
+		// Even inside #(...), pipes/multipaths/@modifiers are still validated so
+		// nested queries like items.#(@pretty==1) cannot bypass amplification caps.
+		if parenDepth > 0 {
+			if c == '"' {
+				inQuote = c
+				prevWasUnescapedHash = false
+				continue
+			}
+			if c == '(' {
+				parenDepth++
+				prevWasUnescapedHash = false
+				continue
+			}
+			if c == ')' {
+				parenDepth--
+				prevWasUnescapedHash = false
+				continue
+			}
+		} else if c == '(' && prevWasUnescapedHash {
+			parenDepth = 1
+			prevWasUnescapedHash = false
+			continue
+		}
+
+		prevWasUnescapedHash = (c == '#')
+
 		switch c {
-		case '(':
-			parenDepth++
 		case '|':
 			if !finishStage() {
 				return false
@@ -211,21 +350,39 @@ func validateGJSONPath(jsonLen, jsonDepth int, jpath string) bool {
 				}
 			}
 		case '@':
-			// Parse modifier name up to '.', '|', ':', ',', ']', '}', or end.
+			// Parse modifier name up to '.', '|', ':', ',', ']', '}', ')', or end.
 			j := i + 1
 			for j < n && jpath[j] != '.' && jpath[j] != '|' && jpath[j] != ':' &&
-				jpath[j] != ',' && jpath[j] != ']' && jpath[j] != '}' {
+				jpath[j] != ',' && jpath[j] != ']' && jpath[j] != '}' && jpath[j] != ')' &&
+				jpath[j] != '=' && jpath[j] != '!' && jpath[j] != '<' && jpath[j] != '>' {
 				j++
 			}
 			mod := jpath[i+1 : j]
 			modFactor := 2
-			if mod == "this" {
+			switch mod {
+			case "this":
 				modFactor = 1
-			} else if mod == "pretty" {
+			case "group":
+				groupEst, ok := estimateGJSONGroupBytes(cont, maxJSONInputBytes)
+				if !ok {
+					return false
+				}
+				if groupEst > estBytes {
+					estBytes = groupEst
+				}
+				modFactor = 2
+			case "tostr":
+				tostrCount++
+				if tostrCount > 2 {
+					return false
+				}
+				modFactor = 6
+			case "pretty":
 				indentWidth := 2
 				if j < n && jpath[j] == ':' {
-					// Skip @pretty:{...} JSON options so braces/commas inside options
-					// aren't miscounted as multipaths, and account for custom indent width.
+					// Scan @pretty:{...} JSON options strictly: reject unclosed braces
+					// or oversized options (>64 bytes) so options can never swallow paths
+					// or inject huge indent strings.
 					optStart := j + 1
 					optEnd := optStart
 					braceDepth := 0
@@ -263,7 +420,14 @@ func validateGJSONPath(jsonLen, jsonDepth int, jpath string) bool {
 						optEnd++
 					}
 				donePrettyOpt:
-					if optLen := optEnd - optStart; optLen > indentWidth {
+					if optInStr || braceDepth != 0 {
+						return false
+					}
+					optLen := optEnd - optStart
+					if optLen > 64 {
+						return false
+					}
+					if optLen > indentWidth {
 						indentWidth = optLen
 					}
 					j = optEnd
@@ -272,7 +436,7 @@ func validateGJSONPath(jsonLen, jsonDepth int, jpath string) bool {
 				if d < 1 {
 					d = 1
 				}
-				modFactor = safeMulCap(d, indentWidth, maxJSONInputBytes) + 8
+				modFactor = safeMulCap(d+1, indentWidth, maxJSONInputBytes) + 8
 				if modFactor < 8 {
 					modFactor = 8
 				}
@@ -283,6 +447,9 @@ func validateGJSONPath(jsonLen, jsonDepth int, jpath string) bool {
 			}
 			i = j - 1
 		}
+	}
+	if parenDepth != 0 || inQuote != 0 {
+		return false
 	}
 	return finishStage()
 }
@@ -560,38 +727,22 @@ func validateFormatBudget(fmts string, args []any, maxBytes int) error {
 			return fmt.Errorf("strfmt width/precision exceeds max size %d bytes", maxBytes)
 		}
 
-		argEst := 0
+		verbEst := 0
 		if argNum >= 0 && argNum < len(args) {
 			used[argNum] = true
-			est, err := estimateFmtArgBytes(args[argNum], verb, hasSpaceFlag, hasHashFlag, maxBytes-budget)
+			est, err := estimateFmtArgBytes(args[argNum], verb, hasSpaceFlag, hasHashFlag, width, prec, precSet, maxBytes-budget)
 			if err != nil {
 				return err
 			}
-			argEst = est
+			verbEst = est
 		} else {
 			// %!(MISSING) or %!(BADINDEX)
-			argEst = 16
-		}
-		argNum++
-
-		verbEst := argEst
-		if width > verbEst {
-			verbEst = width
-		}
-		if precSet && prec > 0 {
-			switch verb {
-			case 'd', 'b', 'o', 'O', 'x', 'X', 'U', 'p':
-				if prec > verbEst {
-					verbEst = prec
-				}
-			case 'f', 'F', 'e', 'E', 'g', 'G':
-				// Float verbs can output up to ~316 integer digits (1e308) plus prec fractional digits.
-				fEst := prec + 320
-				if fEst > verbEst {
-					verbEst = fEst
-				}
+			verbEst = 16
+			if width > verbEst {
+				verbEst = width
 			}
 		}
+		argNum++
 		if err := addBudget(verbEst); err != nil {
 			return err
 		}
@@ -602,7 +753,7 @@ func validateFormatBudget(fmts string, args []any, maxBytes int) error {
 		if u {
 			continue
 		}
-		est, err := estimateFmtArgBytes(args[idx], 'v', false, false, maxBytes-budget)
+		est, err := estimateFmtArgBytes(args[idx], 'v', false, false, 0, 0, false, maxBytes-budget)
 		if err != nil {
 			return err
 		}
@@ -714,82 +865,140 @@ func fmtArgToPrecInt(v any, limit int) (int, bool) {
 	return int(n), true
 }
 
-func estimateFmtArgBytes(arg any, verb rune, spaceFlag, hashFlag bool, remaining int) (int, error) {
+func applyScalarWidthPrec(baseEst int, verb rune, width, prec int, precSet, isInt, isFloat bool, remaining int) (int, error) {
+	est := baseEst
+	if precSet && prec > 0 {
+		if isFloat {
+			switch verb {
+			case 'f', 'F', 'e', 'E', 'g', 'G', 'v', 'x', 'X':
+				// Float verbs can output up to ~316 integer digits (1e308) plus prec digits.
+				fEst := prec + 320
+				if fEst > est {
+					est = fEst
+				}
+			}
+		} else if isInt {
+			switch verb {
+			case 'd', 'b', 'o', 'O', 'x', 'X', 'U', 'p', 'v':
+				if prec > est {
+					est = prec
+				}
+			}
+		} else if verb == 'x' || verb == 'X' {
+			if prec > est {
+				est = prec
+			}
+		}
+	}
+	if width > est {
+		est = width
+	}
+	if est > remaining {
+		return 0, fmt.Errorf("strfmt output exceeds max size %d bytes", maxStrfmtOutputBytes)
+	}
+	return est, nil
+}
+
+func estimateFmtArgBytes(arg any, verb rune, spaceFlag, hashFlag bool, width, prec int, precSet bool, remaining int) (int, error) {
 	if remaining < 0 {
 		return 0, fmt.Errorf("strfmt output exceeds max size %d bytes", maxStrfmtOutputBytes)
 	}
+	if verb == 'T' {
+		// Still inspect container args for cycles, though %T itself prints only the type name.
+		switch arg.(type) {
+		case []any, map[string]any:
+			nodes := 0
+			if _, err := estimateCompositeBytesRec(arg, 0, 'v', false, false, 0, 0, false, maxStrfmtOutputBytes, &nodes, nil); err != nil {
+				return 0, err
+			}
+		}
+		return applyScalarWidthPrec(32, verb, width, prec, precSet, false, false, remaining)
+	}
 	switch v := arg.(type) {
 	case nil:
-		return 5, nil
+		return applyScalarWidthPrec(5, verb, width, prec, precSet, false, false, remaining)
 	case bool:
-		return 5, nil
+		return applyScalarWidthPrec(5, verb, width, prec, precSet, false, false, remaining)
 	case int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8:
-		switch verb {
-		case 'b':
-			return 68, nil
-		case 'T':
-			return 32, nil
-		default:
-			return 24, nil
+		base := 24
+		if verb == 'b' {
+			base = 68
 		}
+		return applyScalarWidthPrec(base, verb, width, prec, precSet, true, false, remaining)
 	case float64:
-		if verb == 'T' {
-			return 32, nil
-		}
+		base := 32
 		if (verb == 'f' || verb == 'F') && !math.IsNaN(v) && !math.IsInf(v, 0) {
 			if av := math.Abs(v); av >= 1e15 {
-				return int(math.Log10(av)) + 16, nil
+				base = int(math.Log10(av)) + 16
 			}
 		}
-		return 32, nil
+		return applyScalarWidthPrec(base, verb, width, prec, precSet, false, true, remaining)
 	case float32:
-		if verb == 'T' {
-			return 32, nil
-		}
+		base := 32
 		if (verb == 'f' || verb == 'F') && !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0) {
 			if av := math.Abs(float64(v)); av >= 1e15 {
-				return int(math.Log10(av)) + 16, nil
+				base = int(math.Log10(av)) + 16
 			}
 		}
-		return 32, nil
+		return applyScalarWidthPrec(base, verb, width, prec, precSet, false, true, remaining)
 	case string:
-		if verb == 'T' {
-			return 32, nil
+		base, err := estimateFmtStringBytes(v, verb, spaceFlag, hashFlag, remaining)
+		if err != nil {
+			return 0, err
 		}
-		return estimateFmtStringBytes(v, verb, spaceFlag, hashFlag, remaining)
+		return applyScalarWidthPrec(base, verb, width, prec, precSet, false, false, remaining)
 	case []byte:
-		if verb == 'T' {
-			return 32, nil
-		}
 		switch verb {
 		case 'v':
-			mult := 4 // "[255 255 ...]"
+			// Go fmt formats []byte under %v as "[b0 b1 ...]" applying width and
+			// precision to EVERY uint8 element!
+			perElem := 4
 			if hashFlag {
-				mult = 6 // "[]byte{0xff, ...}"
+				perElem = 6
 			}
-			if len(v) > remaining/mult {
+			if width > perElem {
+				perElem = width
+			}
+			if precSet && prec > perElem {
+				perElem = prec
+			}
+			if len(v) > remaining/perElem {
 				return 0, fmt.Errorf("strfmt output exceeds max size %d bytes", maxStrfmtOutputBytes)
 			}
-			return len(v)*mult + 16, nil
+			total := len(v)*perElem + 16
+			if width > total {
+				total = width
+			}
+			if total > remaining {
+				return 0, fmt.Errorf("strfmt output exceeds max size %d bytes", maxStrfmtOutputBytes)
+			}
+			return total, nil
 		default:
 			var sv string
 			if len(v) > 0 {
 				sv = unsafe.String(unsafe.SliceData(v), len(v))
 			}
-			return estimateFmtStringBytes(sv, verb, spaceFlag, hashFlag, remaining)
+			base, err := estimateFmtStringBytes(sv, verb, spaceFlag, hashFlag, remaining)
+			if err != nil {
+				return 0, err
+			}
+			return applyScalarWidthPrec(base, verb, width, prec, precSet, false, false, remaining)
 		}
 	case []any, map[string]any:
 		nodes := 0
-		est, err := estimateCompositeBytesRec(v, 0, verb, spaceFlag, hashFlag, remaining, &nodes, nil)
+		est, err := estimateCompositeBytesRec(v, 0, verb, spaceFlag, hashFlag, width, prec, precSet, remaining, &nodes, nil)
 		if err != nil {
 			return 0, err
 		}
-		if verb == 'T' {
-			return 32, nil
+		if width > est {
+			est = width
+		}
+		if est > remaining {
+			return 0, fmt.Errorf("strfmt output exceeds max size %d bytes", maxStrfmtOutputBytes)
 		}
 		return est, nil
 	default:
-		return 32, nil
+		return applyScalarWidthPrec(32, verb, width, prec, precSet, false, false, remaining)
 	}
 }
 
@@ -852,36 +1061,43 @@ type compositeVisitKey struct {
 	isMap  bool
 }
 
-func estimateCompositeBytesRec(v any, depth int, verb rune, spaceFlag, hashFlag bool, remaining int, nodes *int, active map[compositeVisitKey]struct{}) (int, error) {
+func estimateCompositeBytesRec(v any, depth int, verb rune, spaceFlag, hashFlag bool, width, prec int, precSet bool, remaining int, nodes *int, active map[compositeVisitKey]struct{}) (int, error) {
 	if remaining < 0 {
 		return 0, fmt.Errorf("strfmt output exceeds max size %d bytes", maxStrfmtOutputBytes)
 	}
 	switch c := v.(type) {
 	case nil:
-		return 5, nil
+		return applyScalarWidthPrec(5, verb, width, prec, precSet, false, false, remaining)
 	case bool:
-		return 5, nil
+		return applyScalarWidthPrec(5, verb, width, prec, precSet, false, false, remaining)
 	case int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8:
+		base := 24
 		if verb == 'b' {
-			return 68, nil
+			base = 68
 		}
-		return 24, nil
+		return applyScalarWidthPrec(base, verb, width, prec, precSet, true, false, remaining)
 	case float64:
+		base := 24
 		if (verb == 'f' || verb == 'F') && !math.IsNaN(c) && !math.IsInf(c, 0) {
 			if av := math.Abs(c); av >= 1e15 {
-				return int(math.Log10(av)) + 16, nil
+				base = int(math.Log10(av)) + 16
 			}
 		}
-		return 24, nil
+		return applyScalarWidthPrec(base, verb, width, prec, precSet, false, true, remaining)
 	case float32:
+		base := 24
 		if (verb == 'f' || verb == 'F') && !math.IsNaN(float64(c)) && !math.IsInf(float64(c), 0) {
 			if av := math.Abs(float64(c)); av >= 1e15 {
-				return int(math.Log10(av)) + 16, nil
+				base = int(math.Log10(av)) + 16
 			}
 		}
-		return 24, nil
+		return applyScalarWidthPrec(base, verb, width, prec, precSet, false, true, remaining)
 	case string:
-		return estimateFmtStringBytes(c, verb, spaceFlag, hashFlag, remaining)
+		base, err := estimateFmtStringBytes(c, verb, spaceFlag, hashFlag, remaining)
+		if err != nil {
+			return 0, err
+		}
+		return applyScalarWidthPrec(base, verb, width, prec, precSet, false, false, remaining)
 	case []byte:
 		switch verb {
 		case 'x', 'X', 'q', 's':
@@ -889,16 +1105,33 @@ func estimateCompositeBytesRec(v any, depth int, verb rune, spaceFlag, hashFlag 
 			if len(c) > 0 {
 				sv = unsafe.String(unsafe.SliceData(c), len(c))
 			}
-			return estimateFmtStringBytes(sv, verb, spaceFlag, hashFlag, remaining)
-		default:
-			mult := 4
-			if hashFlag {
-				mult = 6
+			base, err := estimateFmtStringBytes(sv, verb, spaceFlag, hashFlag, remaining)
+			if err != nil {
+				return 0, err
 			}
-			if len(c) > remaining/mult {
+			return applyScalarWidthPrec(base, verb, width, prec, precSet, false, false, remaining)
+		default:
+			perElem := 4
+			if hashFlag {
+				perElem = 6
+			}
+			if width > perElem {
+				perElem = width
+			}
+			if precSet && prec > perElem {
+				perElem = prec
+			}
+			if len(c) > remaining/perElem {
 				return 0, fmt.Errorf("strfmt output exceeds max size %d bytes", maxStrfmtOutputBytes)
 			}
-			return len(c)*mult + 16, nil
+			total := len(c)*perElem + 16
+			if width > total {
+				total = width
+			}
+			if total > remaining {
+				return 0, fmt.Errorf("strfmt output exceeds max size %d bytes", maxStrfmtOutputBytes)
+			}
+			return total, nil
 		}
 	case []any:
 		if depth >= maxStrfmtArgDepth {
@@ -931,7 +1164,7 @@ func estimateCompositeBytesRec(v any, depth int, verb rune, spaceFlag, hashFlag 
 			if total > remaining {
 				return 0, fmt.Errorf("strfmt output exceeds max size %d bytes", maxStrfmtOutputBytes)
 			}
-			est, err := estimateCompositeBytesRec(elem, depth+1, verb, spaceFlag, hashFlag, remaining-total, nodes, active)
+			est, err := estimateCompositeBytesRec(elem, depth+1, verb, spaceFlag, hashFlag, width, prec, precSet, remaining-total, nodes, active)
 			if err != nil {
 				return 0, err
 			}
@@ -967,7 +1200,11 @@ func estimateCompositeBytesRec(v any, depth int, verb rune, spaceFlag, hashFlag 
 			total = 24 // "map[string]interface {}{}"
 		}
 		for k, elem := range c {
-			kEst, err := estimateFmtStringBytes(k, verb, spaceFlag, hashFlag, remaining-total)
+			kBase, err := estimateFmtStringBytes(k, verb, spaceFlag, hashFlag, remaining-total)
+			if err != nil {
+				return 0, err
+			}
+			kEst, err := applyScalarWidthPrec(kBase, verb, width, prec, precSet, false, false, remaining-total)
 			if err != nil {
 				return 0, err
 			}
@@ -976,7 +1213,7 @@ func estimateCompositeBytesRec(v any, depth int, verb rune, spaceFlag, hashFlag 
 				return 0, fmt.Errorf("strfmt output exceeds max size %d bytes", maxStrfmtOutputBytes)
 			}
 			total += kEst
-			est, err := estimateCompositeBytesRec(elem, depth+1, verb, spaceFlag, hashFlag, remaining-total, nodes, active)
+			est, err := estimateCompositeBytesRec(elem, depth+1, verb, spaceFlag, hashFlag, width, prec, precSet, remaining-total, nodes, active)
 			if err != nil {
 				return 0, err
 			}
@@ -987,7 +1224,7 @@ func estimateCompositeBytesRec(v any, depth int, verb rune, spaceFlag, hashFlag 
 		}
 		return total, nil
 	default:
-		return 32, nil
+		return applyScalarWidthPrec(32, verb, width, prec, precSet, false, false, remaining)
 	}
 }
 

@@ -89,7 +89,7 @@ func GJSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 	depth, ok := jsonMaxDepth(cont, maxJSONNestingDepth)
-	if !ok || !validateGJSONPath(len(cont), depth, jpathStr) {
+	if !ok || !validateGJSONPath(cont, depth, jpathStr) {
 		return nil
 	}
 

@@ -2213,7 +2213,7 @@ func specGJSON() vm.FunctionSpec {
 				return 0, nil
 			}
 			depth, depthOK := jsonMaxDepth(cont, maxJSONNestingDepth)
-			if !depthOK || !validateGJSONPath(len(cont), depth, pathVal.Str) {
+			if !depthOK || !validateGJSONPath(cont, depth, pathVal.Str) {
 				return 0, nil
 			}
 			res := gjson.Get(cont, pathVal.Str)
