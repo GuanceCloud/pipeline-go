@@ -38,6 +38,10 @@ func DateTimeChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErr
 
 	switch funcExpr.Param[2].NodeType { //nolint:exhaustive
 	case ast.TypeStringLiteral:
+		if len(funcExpr.Param[2].StringLiteral().Val) > maxDateTimeFmtLen {
+			return runtime.NewRunError(ctx, fmt.Sprintf(
+				"param `fmt` length exceeds max %d", maxDateTimeFmtLen), funcExpr.Param[2].StartPos())
+		}
 	default:
 		return runtime.NewRunError(ctx, fmt.Sprintf(
 			"param `fmt` expect StringLiteral, got %s",
@@ -50,7 +54,7 @@ func DateTimeChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErr
 		default:
 			return runtime.NewRunError(ctx, fmt.Sprintf(
 				"param `tz` expect StringLiteral, got %s",
-				funcExpr.Param[2].NodeType), funcExpr.Param[3].StartPos())
+				funcExpr.Param[3].NodeType), funcExpr.Param[3].StartPos())
 		}
 	}
 
@@ -83,6 +87,10 @@ func DateTime(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	switch funcExpr.Param[2].NodeType { //nolint:exhaustive
 	case ast.TypeStringLiteral:
 		fmts = funcExpr.Param[2].StringLiteral().Val
+		if len(fmts) > maxDateTimeFmtLen {
+			return runtime.NewRunError(ctx, fmt.Sprintf(
+				"param `fmt` length exceeds max %d", maxDateTimeFmtLen), funcExpr.Param[2].StartPos())
+		}
 	default:
 		return runtime.NewRunError(ctx, fmt.Sprintf(
 			"param `fmt` expect StringLiteral, got %s",
@@ -110,13 +118,13 @@ func DateTime(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	t := time.Unix(0, ts)
 
 	var tz string
-	if funcExpr.Param[3] != nil {
+	if len(funcExpr.Param) > 3 && funcExpr.Param[3] != nil {
 		if funcExpr.Param[3].NodeType == ast.TypeStringLiteral {
 			tz = funcExpr.Param[3].StringLiteral().Val
 		} else {
 			return runtime.NewRunError(ctx, fmt.Sprintf(
 				"param `tz` expect StringLiteral, got %s",
-				funcExpr.Param[2].NodeType), funcExpr.Param[3].StartPos())
+				funcExpr.Param[3].NodeType), funcExpr.Param[3].StartPos())
 		}
 	}
 
@@ -135,7 +143,12 @@ func DateTime(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		}
 		_ = addKey2PtWithVal(ctx.InData(), key, v, ast.String, ptinput.KindPtDefault)
 	} else {
-		_ = addKey2PtWithVal(ctx.InData(), key, timefmt.Format(t, fmts),
+		formatted := timefmt.Format(t, fmts)
+		if len(formatted) > maxDateTimeOutputBytes {
+			return runtime.NewRunError(ctx, fmt.Sprintf(
+				"datetime output exceeds max size %d bytes", maxDateTimeOutputBytes), funcExpr.NamePos)
+		}
+		_ = addKey2PtWithVal(ctx.InData(), key, formatted,
 			ast.String, ptinput.KindPtDefault)
 	}
 

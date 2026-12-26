@@ -18,7 +18,6 @@ import (
 	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/araddon/dateparse"
-	"github.com/mssola/user_agent"
 	conv "github.com/spf13/cast"
 	"github.com/tidwall/gjson"
 )
@@ -36,7 +35,7 @@ func UserAgentHandle(str string) (map[string]interface{}, map[string]ast.DType) 
 	res := make(map[string]interface{}, 8)
 	retType := make(map[string]ast.DType, 8)
 
-	ua := user_agent.New(str)
+	ua := parseUserAgentBounded(str)
 
 	res["isMobile"] = ua.Mobile()
 	retType["isMobile"] = ast.Bool
@@ -70,7 +69,7 @@ func GeoIPHandle(db ipdb.IPdb, ip string) (map[string]string, error) {
 	}
 
 	record, err := db.Geo(ip)
-	if err != nil {
+	if err != nil || record == nil {
 		return nil, err
 	}
 
@@ -85,6 +84,9 @@ func GeoIPHandle(db ipdb.IPdb, ip string) (map[string]string, error) {
 }
 
 func DateFormatHandle(t *time.Time, fmts string) (string, error) {
+	if t == nil {
+		return "", fmt.Errorf("nil time")
+	}
 	if timefmt, ok := dateFormatStr[fmts]; ok {
 		return t.Format(timefmt), nil
 	}
@@ -419,21 +421,27 @@ func datetimeInnerFormat(fmt string) bool {
 
 func JSONParse(jsonStr string) map[string]interface{} {
 	res := make(map[string]interface{})
+	if len(jsonStr) > maxJSONInputBytes || !checkJSONDepth(jsonStr, maxJSONNestingDepth) {
+		return res
+	}
 	jsonObj := gjson.Parse(jsonStr)
 
 	if isObject(jsonObj) {
-		parseJSON2Map(jsonObj, res, "")
+		parseJSON2Map(jsonObj, res, "", 0)
 	} else if isArray(jsonObj) {
 		for idx, obj := range jsonObj.Array() {
 			key := fmt.Sprintf("[%d]", idx)
-			parseJSON2Map(obj, res, key)
+			parseJSON2Map(obj, res, key, 1)
 		}
 	}
 
 	return res
 }
 
-func parseJSON2Map(obj gjson.Result, res map[string]interface{}, prefix string) {
+func parseJSON2Map(obj gjson.Result, res map[string]interface{}, prefix string, depth int) {
+	if depth > maxJSONNestingDepth {
+		return
+	}
 	if isObject(obj) {
 		for key, value := range obj.Map() {
 			if prefix != "" {
@@ -442,11 +450,11 @@ func parseJSON2Map(obj gjson.Result, res map[string]interface{}, prefix string) 
 
 			switch {
 			case isObject(value):
-				parseJSON2Map(value, res, key)
+				parseJSON2Map(value, res, key, depth+1)
 			case isArray(value):
 				for idx, v := range value.Array() {
 					fullkey := key + "[" + fmt.Sprintf("%d", idx) + "]"
-					parseJSON2Map(v, res, fullkey)
+					parseJSON2Map(v, res, fullkey, depth+1)
 				}
 			default:
 				res[key] = value.Value()

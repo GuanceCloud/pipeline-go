@@ -37,6 +37,9 @@ func DeleteMapItemChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.
 }
 
 func DeleteMapItem(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 2 || funcExpr.Param[0] == nil || funcExpr.Param[1] == nil {
+		return runtime.NewRunError(ctx, "func delete expects 2 args", funcExpr.NamePos)
+	}
 	var keyName string
 	switch funcExpr.Param[1].NodeType { //nolint:exhaustive
 	case ast.TypeStringLiteral:
@@ -79,6 +82,9 @@ func DeleteMapItem(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError 
 }
 
 func indexExprDel(ctx *runtime.Task, expr *ast.IndexExpr, keyDel string) {
+	if expr == nil || expr.Obj == nil {
+		return
+	}
 	key := expr.Obj.Name
 
 	varb, err := ctx.GetKey(key)

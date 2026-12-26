@@ -46,6 +46,9 @@ func GJSONChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError 
 }
 
 func GJSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 3 {
+		return runtime.NewRunError(ctx, fmt.Sprintf("func %s expects at least 2 args", funcExpr.Name), funcExpr.NamePos)
+	}
 	srcKey, err := getKeyName(funcExpr.Param[0])
 	if err != nil {
 		return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[0].StartPos())
@@ -55,24 +58,26 @@ func GJSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if errP != nil {
 		return errP
 	}
-	if dtype != ast.String {
+	jpathStr, ok := jpath.(string)
+	if dtype != ast.String || !ok {
 		return runtime.NewRunError(ctx, "param data type expect string",
 			funcExpr.Param[1].StartPos())
 	}
 
-	targetKey := jpath.(string)
+	targetKey := jpathStr
 
 	if funcExpr.Param[2] != nil {
 		tk, dtype, errP := runtime.RunStmt(ctx, funcExpr.Param[2])
 		if errP != nil {
 			return errP
 		}
-		if dtype != ast.String {
+		tkStr, ok := tk.(string)
+		if dtype != ast.String || !ok {
 			return runtime.NewRunError(ctx, "param data type expect string",
 				funcExpr.Param[2].StartPos())
 		}
 
-		targetKey = tk.(string)
+		targetKey = tkStr
 	}
 
 	cont, err := ctx.GetKeyConv2Str(srcKey)
@@ -80,8 +85,18 @@ func GJSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		l.Debug(err)
 		return nil
 	}
+	if len(cont) > maxJSONInputBytes {
+		return nil
+	}
+	depth, ok := jsonMaxDepth(cont, maxJSONNestingDepth)
+	if !ok || !validateGJSONPath(len(cont), depth, jpathStr) {
+		return nil
+	}
 
-	res := gjson.Get(cont, jpath.(string))
+	res := gjson.Get(cont, jpathStr)
+	if len(res.Raw) > maxJSONInputBytes {
+		return nil
+	}
 	rType := res.Type
 
 	var v any

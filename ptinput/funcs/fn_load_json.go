@@ -26,6 +26,10 @@ func LoadJSONChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErr
 }
 
 func LoadJSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) != 1 {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"func %s expects 1 arg", funcExpr.Name), funcExpr.NamePos)
+	}
 	val, dtype, err := runtime.RunStmt(ctx, funcExpr.Param[0])
 	if err != nil {
 		return err
@@ -36,10 +40,24 @@ func LoadJSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			funcExpr.Param[0].StartPos())
 	}
 
-	jsonStr := strings.TrimSpace(val.(string))
+	rawStr, ok := val.(string)
+	if !ok {
+		return runtime.NewRunError(ctx, "param data type expect string",
+			funcExpr.Param[0].StartPos())
+	}
+
+	jsonStr := strings.TrimSpace(rawStr)
 	if jsonStr == "" {
 		ctx.Regs.ReturnAppend(nil, ast.Nil)
 		return nil
+	}
+	if len(jsonStr) > maxJSONInputBytes {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"load_json input exceeds max size %d bytes", maxJSONInputBytes), funcExpr.NamePos)
+	}
+	if !checkJSONDepth(jsonStr, maxJSONNestingDepth) {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"load_json input exceeds max nesting depth %d", maxJSONNestingDepth), funcExpr.NamePos)
 	}
 
 	if jsonStr[0] != '{' && jsonStr[0] != '[' && json.Valid([]byte(jsonStr)) {

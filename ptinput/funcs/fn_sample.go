@@ -70,13 +70,24 @@ func Sample(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			funcExpr.Param[0].StartPos())
 	}
 
-	if probability < 0 || probability > 1 {
+	if !(probability >= 0 && probability <= 1) {
 		l.Error("sampling probability should be in the range [0, 1]")
 		ctx.Regs.ReturnAppend(false, ast.Bool)
 		return nil
 	}
 
-	res := time.Now().UnixMicro()%100 < int64(probability*100)
+	res := sampleProbability(probability)
 	ctx.Regs.ReturnAppend(res, ast.Bool)
 	return nil
+}
+
+func sampleProbability(probability float64) bool {
+	if !(probability >= 0 && probability <= 1) {
+		return false
+	}
+	bucket := time.Now().UnixMicro() % 100
+	if bucket < 0 {
+		bucket += 100
+	}
+	return bucket < int64(probability*100)
 }

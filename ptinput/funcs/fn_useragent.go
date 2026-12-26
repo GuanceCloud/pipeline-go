@@ -11,7 +11,6 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
-	"github.com/mssola/user_agent"
 )
 
 func UserAgentChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
@@ -36,13 +35,16 @@ func UserAgentChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlEr
 }
 
 func UserAgent(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 1 || funcExpr.Param[0] == nil {
+		return runtime.NewRunError(ctx, "parameter key is required", funcExpr.NamePos)
+	}
 	key, err := getKeyName(funcExpr.Param[0])
 	if err != nil {
 		return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[0].StartPos())
 	}
 
 	prefix := ""
-	if funcExpr.Param[1] != nil {
+	if len(funcExpr.Param) > 1 && funcExpr.Param[1] != nil {
 		prefixVal, dtype, errR := runtime.RunStmt(ctx, funcExpr.Param[1])
 		if errR != nil {
 			return errR
@@ -51,7 +53,7 @@ func UserAgent(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			return runtime.NewRunError(ctx, "param data type expect string",
 				funcExpr.Param[1].StartPos())
 		}
-		prefix = prefixVal.(string)
+		prefix, _ = prefixVal.(string)
 	}
 
 	cont, err := ctx.GetKeyConv2Str(key)
@@ -65,7 +67,7 @@ func UserAgent(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
-	ua := user_agent.New(cont)
+	ua := parseUserAgentBounded(cont)
 	browserName, browserVer := ua.Browser()
 	engineName, engineVer := ua.Engine()
 

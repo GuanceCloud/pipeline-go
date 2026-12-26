@@ -144,7 +144,7 @@ func Group(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			dtype = ast.String
 		case ast.TypeBoolLiteral:
 			val = value.BoolLiteral().Val
-			dtype = ast.String
+			dtype = ast.Bool
 		default:
 			l.Debugf("unknown group elements: %s", value.NodeType)
 			return runtime.NewRunError(ctx, "unsupported group type",
@@ -155,7 +155,7 @@ func Group(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			if k, err := getKeyName(funcExpr.Param[3]); err == nil {
 				key = k
 			} else {
-				return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[4].StartPos())
+				return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[3].StartPos())
 			}
 		}
 		_ = addKey2PtWithVal(ctx.InData(), key, val, dtype, ptinput.KindPtDefault)

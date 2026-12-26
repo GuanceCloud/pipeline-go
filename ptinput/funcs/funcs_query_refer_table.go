@@ -66,6 +66,9 @@ func QueryReferTableChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchai
 }
 
 func QueryReferTable(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 3 {
+		return runtime.NewRunError(ctx, "func query_refer_table expects 3 args", funcExpr.NamePos)
+	}
 	var tableName string
 
 	tname, dtype, err := runtime.RunStmt(ctx, funcExpr.Param[0])
@@ -76,7 +79,11 @@ func QueryReferTable(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErro
 		return runtime.NewRunError(ctx, "param expect string", funcExpr.Param[0].StartPos())
 	}
 
-	tableName = tname.(string)
+	var ok bool
+	tableName, ok = tname.(string)
+	if !ok {
+		return runtime.NewRunError(ctx, "param expect string", funcExpr.Param[0].StartPos())
+	}
 
 	var colName string
 	switch funcExpr.Param[1].NodeType { //nolint:exhaustive

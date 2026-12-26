@@ -33,6 +33,10 @@ func AdjustTimezoneChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain
 }
 
 func AdjustTimezone(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 1 {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"func `%s' expected 1 arg", funcExpr.Name), funcExpr.NamePos)
+	}
 	key, err := getKeyName(funcExpr.Param[0])
 	if err != nil {
 		return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[0].StartPos())

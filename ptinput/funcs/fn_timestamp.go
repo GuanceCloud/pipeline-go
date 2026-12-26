@@ -23,7 +23,7 @@ func TimestampChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlEr
 
 func Timestamp(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	var precision string
-	if funcExpr.Param[0] != nil {
+	if len(funcExpr.Param) > 0 && funcExpr.Param[0] != nil {
 		v, _, err := runtime.RunStmt(ctx, funcExpr.Param[0])
 		if err != nil {
 			return err

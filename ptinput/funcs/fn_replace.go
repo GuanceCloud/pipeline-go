@@ -64,14 +64,14 @@ func ReplaceChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErro
 }
 
 func Replace(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
-	reg, ok := funcExpr.PrivateData.(*regexp.Regexp)
-	if !ok {
-		return runtime.NewRunError(ctx, "regexp obj not found", funcExpr.Param[1].StartPos())
-	}
-
 	if len(funcExpr.Param) != 3 {
 		return runtime.NewRunError(ctx, fmt.Sprintf(
 			"func %s expects 3 args", funcExpr.Name), funcExpr.NamePos)
+	}
+
+	reg, ok := funcExpr.PrivateData.(*regexp.Regexp)
+	if !ok {
+		return runtime.NewRunError(ctx, "regexp obj not found", funcExpr.Param[1].StartPos())
 	}
 
 	key, err := getKeyName(funcExpr.Param[0])

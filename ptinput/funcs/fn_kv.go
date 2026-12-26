@@ -11,6 +11,7 @@ import (
 	"regexp/syntax"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -81,6 +82,7 @@ type compiledKVSplitCall struct {
 	fieldSplit    *regexp.Regexp
 	fieldLit      string
 	fieldIsLit    bool
+	fieldAnchored bool
 	valueSplit    *regexp.Regexp
 	valueLit      string
 	valueIsLit    bool
@@ -161,13 +163,15 @@ func KVSplitChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErro
 			if lit, ok := extractLiteralPattern(p); ok {
 				compiled.fieldLit = lit
 				compiled.fieldIsLit = true
+				compiled.fieldAnchored = false
 			} else {
 				compiled.fieldLit = ""
 				compiled.fieldIsLit = false
+				compiled.fieldAnchored = regexpHasStartAnchor(re)
 			}
 		default:
 			return runtime.NewRunError(ctx, fmt.Sprintf("param field_split_pattern expect StringLiteral, got %s",
-				funcExpr.Param[0].NodeType), funcExpr.NamePos)
+				funcExpr.Param[1].NodeType), funcExpr.NamePos)
 		}
 	}
 
@@ -275,14 +279,20 @@ func KVSplit(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			return nil
 		}
 
-		matched := kvSplitIntoPt(pt, val, includeSet,
-			compiled.fieldLit, compiled.fieldIsLit, compiled.fieldSplit,
+		matched, errSplit := kvSplitIntoPt(pt, val, includeSet,
+			compiled.fieldLit, compiled.fieldIsLit, compiled.fieldAnchored, compiled.fieldSplit,
 			compiled.valueLit, compiled.valueIsLit, compiled.valueSplit,
 			compiled.trimKey, compiled.trimValue, compiled.prefix)
+		if errSplit != nil {
+			return runtime.NewRunError(ctx, errSplit.Error(), funcExpr.NamePos)
+		}
 		ctx.Regs.ReturnAppend(matched, ast.Bool)
 		return nil
 	}
 
+	if len(funcExpr.Param) == 0 || funcExpr.Param[0] == nil {
+		return runtime.NewRunError(ctx, "parameter key is required", funcExpr.NamePos)
+	}
 	key, err := getKeyName(funcExpr.Param[0])
 	if err != nil {
 		return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[0].StartPos())
@@ -294,10 +304,13 @@ func KVSplit(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
-	var fieldSplit, valueSplit *regexp.Regexp
+	fieldSplit := _defaultFieldSplitPattern
+	fieldLit, fieldIsLit, fieldAnchored := " ", true, false
+	valueSplit := _defaultValueSplitPattern
+	valueLit, valueIsLit := "=", true
 
 	// field_split_pattern
-	if funcExpr.Param[1] != nil {
+	if len(funcExpr.Param) > 1 && funcExpr.Param[1] != nil {
 		switch funcExpr.Param[1].NodeType { //nolint:exhaustive
 		case ast.TypeStringLiteral:
 			p := funcExpr.Param[1].StringLiteral().Val
@@ -308,13 +321,18 @@ func KVSplit(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 				ctx.Regs.ReturnAppend(false, ast.Bool)
 				return nil
 			}
+			if lit, ok := extractLiteralPattern(p); ok {
+				fieldLit, fieldIsLit, fieldAnchored = lit, true, false
+			} else {
+				fieldLit, fieldIsLit, fieldAnchored = "", false, regexpHasStartAnchor(fieldSplit)
+			}
 		default:
 			return runtime.NewRunError(ctx, fmt.Sprintf("param field_split_pattern expect StringLiteral, got %s",
-				funcExpr.Param[0].NodeType), funcExpr.NamePos)
+				funcExpr.Param[1].NodeType), funcExpr.NamePos)
 		}
 	}
 
-	if funcExpr.Param[2] != nil {
+	if len(funcExpr.Param) > 2 && funcExpr.Param[2] != nil {
 		switch funcExpr.Param[2].NodeType { //nolint:exhaustive
 		case ast.TypeStringLiteral:
 			p := funcExpr.Param[2].StringLiteral().Val
@@ -325,6 +343,11 @@ func KVSplit(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 				ctx.Regs.ReturnAppend(false, ast.Bool)
 				return nil
 			}
+			if lit, ok := extractLiteralPattern(p); ok {
+				valueLit, valueIsLit = lit, true
+			} else {
+				valueLit, valueIsLit = "", false
+			}
 		default:
 			return runtime.NewRunError(ctx, fmt.Sprintf("param value_split_pattern expect StringLiteral, got %s",
 				funcExpr.Param[2].NodeType), funcExpr.NamePos)
@@ -332,7 +355,7 @@ func KVSplit(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	var trimKey, trimValue string
-	if funcExpr.Param[3] != nil {
+	if len(funcExpr.Param) > 3 && funcExpr.Param[3] != nil {
 		switch funcExpr.Param[3].NodeType { //nolint:exhaustive
 		case ast.TypeStringLiteral:
 			trimKey = funcExpr.Param[3].StringLiteral().Val
@@ -342,7 +365,7 @@ func KVSplit(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		}
 	}
 
-	if funcExpr.Param[4] != nil {
+	if len(funcExpr.Param) > 4 && funcExpr.Param[4] != nil {
 		switch funcExpr.Param[4].NodeType { //nolint:exhaustive
 		case ast.TypeStringLiteral:
 			trimValue = funcExpr.Param[4].StringLiteral().Val
@@ -352,8 +375,8 @@ func KVSplit(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		}
 	}
 
-	var includeKeys []string
-	if funcExpr.Param[5] != nil {
+	var includeSet map[string]struct{}
+	if len(funcExpr.Param) > 5 && funcExpr.Param[5] != nil {
 		switch funcExpr.Param[5].NodeType { //nolint:exhaustive
 		case ast.TypeListLiteral, ast.TypeIdentifier:
 			v, dt, err := runtime.RunStmt(ctx, funcExpr.Param[5])
@@ -363,29 +386,27 @@ func KVSplit(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			if dt != ast.List {
 				break
 			}
-			switch v := v.(type) {
-			case []any:
-				for _, k := range v {
-					if k, ok := k.(string); ok {
-						includeKeys = append(includeKeys, k)
+			if list, ok := v.([]any); ok && len(list) > 0 {
+				includeSet = make(map[string]struct{}, len(list))
+				for _, k := range list {
+					if ks, ok := k.(string); ok {
+						includeSet[ks] = struct{}{}
 					}
 				}
-			default:
 			}
-
 		default:
 			return runtime.NewRunError(ctx, fmt.Sprintf("param include_keys expect ListInitExpr or Identifier, got %s",
 				funcExpr.Param[5].NodeType), funcExpr.NamePos)
 		}
 	}
 
-	if len(includeKeys) == 0 {
+	if len(includeSet) == 0 {
 		ctx.Regs.ReturnAppend(false, ast.Bool)
 		return nil
 	}
 
 	var prefix string
-	if funcExpr.Param[6] != nil {
+	if len(funcExpr.Param) > 6 && funcExpr.Param[6] != nil {
 		switch funcExpr.Param[6].NodeType { //nolint:exhaustive
 		case ast.TypeStringLiteral:
 			prefix = funcExpr.Param[6].StringLiteral().Val
@@ -395,24 +416,31 @@ func KVSplit(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		}
 	}
 
-	result := kvSplit(val, includeKeys, fieldSplit, valueSplit, trimKey, trimValue, prefix)
-	if len(result) == 0 {
+	pt, err := getPoint(ctx.InData())
+	if err != nil {
 		ctx.Regs.ReturnAppend(false, ast.Bool)
 		return nil
 	}
 
-	for k, v := range result {
-		_ = addKey2PtWithVal(ctx.InData(), k, v, ast.String, ptinput.KindPtDefault)
+	matched, errSplit := kvSplitIntoPt(pt, val, includeSet,
+		fieldLit, fieldIsLit, fieldAnchored, fieldSplit,
+		valueLit, valueIsLit, valueSplit,
+		trimKey, trimValue, prefix)
+	if errSplit != nil {
+		return runtime.NewRunError(ctx, errSplit.Error(), funcExpr.NamePos)
 	}
-
-	ctx.Regs.ReturnAppend(true, ast.Bool)
+	ctx.Regs.ReturnAppend(matched, ast.Bool)
 	return nil
 }
 
-func kvSplitFieldIntoPt(pt ptinput.PlInputPt, field string, includeSet map[string]struct{},
+func kvSplitFieldEmit(field string, includeSet map[string]struct{},
 	valueLit string, valueIsLit bool, valueSplit *regexp.Regexp,
 	trimKey, trimValue, prefix string,
+	emit func(key, val string),
 ) bool {
+	if field == "" {
+		return false
+	}
 	var k, v string
 	if valueIsLit {
 		var ok bool
@@ -421,11 +449,11 @@ func kvSplitFieldIntoPt(pt ptinput.PlInputPt, field string, includeSet map[strin
 			return false
 		}
 	} else {
-		keyValue := valueSplit.Split(field, 2)
-		if len(keyValue) != 2 {
+		loc := valueSplit.FindStringIndex(field)
+		if loc == nil {
 			return false
 		}
-		k, v = keyValue[0], keyValue[1]
+		k, v = field[:loc[0]], field[loc[1]:]
 	}
 
 	if trimKey != "" {
@@ -450,102 +478,143 @@ func kvSplitFieldIntoPt(pt ptinput.PlInputPt, field string, includeSet map[strin
 		k = ptinput.Originkey
 	}
 
-	pt.Set(k, v, ast.String)
+	emit(k, v)
 	return true
 }
 
-func kvSplitIntoPt(pt ptinput.PlInputPt, str string, includeSet map[string]struct{},
-	fieldLit string, fieldIsLit bool, fieldSplit *regexp.Regexp,
+func kvSplitStream(str string, includeSet map[string]struct{},
+	fieldLit string, fieldIsLit, fieldAnchored bool, fieldSplit *regexp.Regexp,
 	valueLit string, valueIsLit bool, valueSplit *regexp.Regexp,
 	trimKey, trimValue, prefix string,
-) bool {
+	emit func(key, val string),
+) (bool, error) {
 	if str == "" || len(includeSet) == 0 {
-		return false
+		return false, nil
+	}
+	if len(str) > maxKVSplitInputBytes {
+		return false, fmt.Errorf("kv_split input exceeds max size %d bytes", maxKVSplitInputBytes)
 	}
 
 	matched := false
+	fieldCount := 0
+	processField := func(f string) error {
+		fieldCount++
+		if fieldCount > maxKVSplitFields {
+			return fmt.Errorf("kv_split field count exceeds max limit %d", maxKVSplitFields)
+		}
+		if kvSplitFieldEmit(f, includeSet, valueLit, valueIsLit, valueSplit, trimKey, trimValue, prefix, emit) {
+			matched = true
+		}
+		return nil
+	}
+
 	if fieldIsLit {
 		litLen := len(fieldLit)
 		rem := str
 		for {
 			idx := strings.Index(rem, fieldLit)
 			if idx < 0 {
-				if kvSplitFieldIntoPt(pt, rem, includeSet, valueLit, valueIsLit, valueSplit, trimKey, trimValue, prefix) {
-					matched = true
+				if err := processField(rem); err != nil {
+					return false, err
 				}
 				break
 			}
-			if kvSplitFieldIntoPt(pt, rem[:idx], includeSet, valueLit, valueIsLit, valueSplit, trimKey, trimValue, prefix) {
-				matched = true
+			if err := processField(rem[:idx]); err != nil {
+				return false, err
 			}
 			rem = rem[idx+litLen:]
 		}
-		return matched
-	}
-
-	fields := fieldSplit.Split(str, -1)
-	for _, field := range fields {
-		if kvSplitFieldIntoPt(pt, field, includeSet, valueLit, valueIsLit, valueSplit, trimKey, trimValue, prefix) {
-			matched = true
-		}
-	}
-	return matched
-}
-
-func kvSplit(str string, includeKeys []string, fieldSplit, valueSplit *regexp.Regexp,
-	trimKey, trimValue, prefix string,
-) map[string]string {
-	if str == "" {
-		return nil
+		return matched, nil
 	}
 
 	if fieldSplit == nil {
 		fieldSplit = _defaultFieldSplitPattern
 	}
 
-	if valueSplit == nil {
-		valueSplit = _defaultValueSplitPattern
+	// Anchored patterns (^, \A, \b, \B) require matching against the full string;
+	// bound FindAllStringIndex to maxKVSplitFields+1 so match-table memory is capped.
+	if fieldAnchored {
+		matches := fieldSplit.FindAllStringIndex(str, maxKVSplitFields+1)
+		if len(matches) >= maxKVSplitFields {
+			return false, fmt.Errorf("kv_split field count exceeds max limit %d", maxKVSplitFields)
+		}
+		beg := 0
+		for _, loc := range matches {
+			if err := processField(str[beg:loc[0]]); err != nil {
+				return false, err
+			}
+			beg = loc[1]
+		}
+		if err := processField(str[beg:]); err != nil {
+			return false, err
+		}
+		return matched, nil
 	}
 
-	ks := map[string]struct{}{}
+	// Zero-allocation streaming equivalent of fieldSplit.Split(str, -1).
+	// Matches stdlib regexp.allMatches advancement rules for zero-width matches.
+	beg := 0
+	searchPos := 0
+	prevMatchEnd := -1
+	endPos := len(str)
+	for searchPos <= endPos {
+		rel := fieldSplit.FindStringIndex(str[searchPos:])
+		if rel == nil {
+			break
+		}
+		m0 := rel[0] + searchPos
+		m1 := rel[1] + searchPos
 
-	for _, v := range includeKeys {
-		ks[v] = struct{}{}
-	}
-
-	result := map[string]string{}
-	fields := fieldSplit.Split(str, -1)
-	for _, field := range fields {
-		keyValue := valueSplit.Split(field, 2)
-
-		if len(keyValue) == 2 {
-			// trim key
-			if tk := strings.Trim(keyValue[0], trimKey); tk != "" {
-				keyValue[0] = tk
-			} else {
-				continue
+		// Stdlib regexp.allMatches skips an empty match immediately following
+		// a non-empty match ending at the same position.
+		if m0 == m1 && m0 == prevMatchEnd {
+			if searchPos >= endPos {
+				break
 			}
-
-			// !include ? continue : ;
-			if len(ks) > 0 {
-				if _, ok := ks[keyValue[0]]; !ok {
-					continue
-				}
+			_, w := utf8.DecodeRuneInString(str[searchPos:])
+			if w <= 0 {
+				w = 1
 			}
+			searchPos += w
+			continue
+		}
 
-			// trim value
-			if trimValue != "" {
-				keyValue[1] = strings.Trim(keyValue[1], trimValue)
+		if err := processField(str[beg:m0]); err != nil {
+			return false, err
+		}
+		beg = m1
+		prevMatchEnd = m1
+
+		if m1 == m0 {
+			if searchPos >= endPos {
+				break
 			}
-
-			// prefix + key
-			if prefix != "" {
-				keyValue[0] = prefix + keyValue[0]
+			_, w := utf8.DecodeRuneInString(str[searchPos:])
+			if w <= 0 {
+				w = 1
 			}
-
-			// append to result
-			result[keyValue[0]] = keyValue[1]
+			searchPos += w
+		} else {
+			searchPos = m1
 		}
 	}
-	return result
+	if err := processField(str[beg:]); err != nil {
+		return false, err
+	}
+	return matched, nil
+}
+
+func kvSplitIntoPt(pt ptinput.PlInputPt, str string, includeSet map[string]struct{},
+	fieldLit string, fieldIsLit, fieldAnchored bool, fieldSplit *regexp.Regexp,
+	valueLit string, valueIsLit bool, valueSplit *regexp.Regexp,
+	trimKey, trimValue, prefix string,
+) (bool, error) {
+	return kvSplitStream(str, includeSet,
+		fieldLit, fieldIsLit, fieldAnchored, fieldSplit,
+		valueLit, valueIsLit, valueSplit,
+		trimKey, trimValue, prefix,
+		func(k, v string) {
+			pt.Set(k, v, ast.String)
+		},
+	)
 }

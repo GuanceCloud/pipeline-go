@@ -24,7 +24,6 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/GuanceCloud/platypus/pkg/vm"
-	"github.com/mssola/user_agent"
 	conv "github.com/spf13/cast"
 	"github.com/tidwall/gjson"
 )
@@ -357,6 +356,30 @@ func BindVMProgramSchema(prog *vm.Program, schema *ptinput.FieldSchema) {
 			s.boundSchema = schema
 			s.srcSlot = lookupSchemaSlot(schema, vmNormKey(s.srcRawKey))
 			s.dstSlot = lookupSchemaSlot(schema, s.dstNorm)
+		case *compiledJSONAllSite:
+			s.boundSchema = schema
+			s.srcSlot = lookupSchemaSlot(schema, s.srcNorm)
+		case *compiledKVSplitSite:
+			s.boundSchema = schema
+			s.srcSlot = lookupSchemaSlot(schema, s.srcNorm)
+		case *compiledStrfmtSite:
+			s.boundSchema = schema
+			s.slot = lookupSchemaSlot(schema, s.normKey)
+		case *compiledURLParseSite:
+			s.boundSchema = schema
+			s.srcSlot = lookupSchemaSlot(schema, s.srcNorm)
+		case *compiledParseDateSite:
+			s.boundSchema = schema
+			s.slot = lookupSchemaSlot(schema, s.normKey)
+		case *compiledDateTimeSite:
+			s.boundSchema = schema
+			s.slot = lookupSchemaSlot(schema, s.normKey)
+		case *compiledSetMeasurementSite:
+			s.boundSchema = schema
+			s.slot = lookupSchemaSlot(schema, s.normKey)
+		case *compiledCoverSite:
+			s.boundSchema = schema
+			s.slot = lookupSchemaSlot(schema, s.normKey)
 		}
 	}
 }
@@ -901,7 +924,7 @@ type compiledGroupInSite struct {
 	dstSlot        ptinput.FieldSlot
 }
 
-// --- Tier 1 Builtin Registry Table (35 Native + use OpCallRef) ---
+// --- Tier 1 Builtin Registry Table (61 Native + use OpCallRef = 62/76) ---
 
 func tier1PipelineSpecs() map[string]vm.FunctionSpec {
 	return map[string]vm.FunctionSpec{
@@ -940,6 +963,33 @@ func tier1PipelineSpecs() map[string]vm.FunctionSpec {
 		"group_between":         specGroupBetween(),
 		"group_in":              specGroupIn(),
 		"duration_precision":    specDurationPrecision(),
+		// Promoted high-frequency Tier 1 builtins:
+		"json_all":        specJSONAll(),
+		"kv_split":        specKVSplit(),
+		"load_json":       specLoadJSON(),
+		"strfmt":          specStrfmt(),
+		"url_parse":       specURLParse(),
+		"url_decode":      specURLDecode(),
+		"b64enc":          specB64enc(),
+		"b64dec":          specB64dec(),
+		"hash":            specHash(),
+		"append":          specAppend(),
+		"delete":          specDelete(),
+		"parse_date":      specParseDate(),
+		"parse_int":       specParseInt(),
+		"format_int":      specFormatInt(),
+		"datetime":        specDateTime(),
+		"timestamp":       specTimestamp(),
+		"adjust_timezone": specAdjustTimezone(),
+		"set_measurement": specSetMeasurement(),
+		"pt_name":         specPtName(),
+		"pt_kvs_set_map":  specPtKvsSetMap(),
+		"pt_kvs_keys":     specPtKvsKeys(),
+		"cover":           specCover(),
+		"sql_cover":       specSQLCover(),
+		"slice_string":    specSliceString(),
+		"sample":          specSample(),
+		"value_type":      specValueType(),
 		// "use" uses NewLegacyV1FunctionSpec so platypus compiler emits native OpCallRef!
 		"use": vm.NewLegacyV1FunctionSpec("use", UseChecking, Use, vm.EffectReadPoint|vm.EffectWritePoint),
 	}
@@ -1387,7 +1437,7 @@ func specValidJSON(name string) vm.FunctionSpec {
 			}
 			valid := false
 			if args[0].Kind == vm.KindString {
-				valid = gjson.Valid(args[0].Str)
+				valid = safeJSONValid(args[0].Str)
 			}
 			if len(dst) > 0 {
 				dst[0].SetBool(valid)
@@ -2056,7 +2106,7 @@ func specJSON() vm.FunctionSpec {
 
 			pv, _ := v.HostPoint().(*ptinput.PointView)
 			if pv == nil || !pv.IsValidJSONCached(cont) {
-				if !gjson.Valid(cont) {
+				if !safeJSONValid(cont) {
 					return 0, nil
 				}
 				if pv != nil {
@@ -2159,7 +2209,17 @@ func specGJSON() vm.FunctionSpec {
 			if !ok {
 				return 0, nil
 			}
+			if len(cont) > maxJSONInputBytes {
+				return 0, nil
+			}
+			depth, depthOK := jsonMaxDepth(cont, maxJSONNestingDepth)
+			if !depthOK || !validateGJSONPath(len(cont), depth, pathVal.Str) {
+				return 0, nil
+			}
 			res := gjson.Get(cont, pathVal.Str)
+			if len(res.Raw) > maxJSONInputBytes {
+				return 0, nil
+			}
 			var mv vm.Value
 			switch res.Type {
 			case gjson.Number:
@@ -2400,7 +2460,7 @@ func specGeoIP() vm.FunctionSpec {
 				return 0, nil
 			}
 			record, err := db.Geo(ipStr)
-			if err != nil {
+			if err != nil || record == nil {
 				return 0, nil
 			}
 			if prefix == "" {
@@ -2485,7 +2545,7 @@ func specUserAgent() vm.FunctionSpec {
 			if pt == nil {
 				return 0, nil
 			}
-			ua := user_agent.New(cont)
+			ua := parseUserAgentBounded(cont)
 			browserName, browserVer := ua.Browser()
 			engineName, engineVer := ua.Engine()
 			if prefix == "" {

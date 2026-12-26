@@ -38,6 +38,9 @@ func URLParseChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErr
 }
 
 func URLParse(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 1 || funcExpr.Param[0] == nil {
+		return runtime.NewRunError(ctx, "parameter key is required", funcExpr.NamePos)
+	}
 	if funcExpr.Param[0].NodeType != ast.TypeIdentifier && funcExpr.Param[0].NodeType != ast.TypeAttrExpr {
 		return runtime.NewRunError(ctx, fmt.Sprintf(
 			"expect Identifier or AttrExpr, got %s", funcExpr.Param[0].NodeType),
@@ -49,7 +52,7 @@ func URLParse(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	prefix := ""
-	if funcExpr.Param[1] != nil {
+	if len(funcExpr.Param) > 1 && funcExpr.Param[1] != nil {
 		prefixVal, dtype, errR := runtime.RunStmt(ctx, funcExpr.Param[1])
 		if errR != nil {
 			return errR
@@ -67,11 +70,19 @@ func URLParse(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		ctx.Regs.ReturnAppend(nil, ast.Nil)
 		return nil
 	}
+	if len(u) > maxURLInputBytes {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"url_parse input exceeds max size %d bytes", maxURLInputBytes), funcExpr.NamePos)
+	}
 
 	uu, err := url.Parse(u)
 	if err != nil {
 		return runtime.NewRunError(ctx, fmt.Sprintf(
 			"failed to parse url %s: %s", u, err.Error()), funcExpr.NamePos)
+	}
+	if strings.Count(uu.RawQuery, "&") >= maxURLQueryParams {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"url_parse query parameter count exceeds max limit %d", maxURLQueryParams), funcExpr.NamePos)
 	}
 
 	params := make(map[string]any)

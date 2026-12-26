@@ -54,13 +54,16 @@ func GeoIPChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError 
 }
 
 func GeoIP(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 1 || funcExpr.Param[0] == nil {
+		return runtime.NewRunError(ctx, "parameter ip is required", funcExpr.NamePos)
+	}
 	key, err := getKeyName(funcExpr.Param[0])
 	if err != nil {
 		return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[0].StartPos())
 	}
 
 	prefix := ""
-	if funcExpr.Param[1] != nil {
+	if len(funcExpr.Param) > 1 && funcExpr.Param[1] != nil {
 		prefixVal, dtype, errR := runtime.RunStmt(ctx, funcExpr.Param[1])
 		if errR != nil {
 			return errR
@@ -69,7 +72,7 @@ func GeoIP(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			return runtime.NewRunError(ctx, "param data type expect string",
 				funcExpr.Param[1].StartPos())
 		}
-		prefix = prefixVal.(string)
+		prefix, _ = prefixVal.(string)
 	}
 
 	ipStr, err := ctx.GetKeyConv2Str(key)
@@ -89,7 +92,7 @@ func GeoIP(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	record, err := db.Geo(ipStr)
-	if err != nil {
+	if err != nil || record == nil {
 		l.Debugf("GeoIPHandle: %s, ignored", err)
 		return nil
 	}

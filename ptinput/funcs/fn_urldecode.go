@@ -41,6 +41,10 @@ func URLDecode(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		l.Debugf("key `%v' not exist, ignored", key)
 		return nil //nolint:nilerr
 	}
+	if len(cont) > maxURLInputBytes {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"url_decode input exceeds max size %d bytes", maxURLInputBytes), funcExpr.NamePos)
+	}
 
 	if v, err := UrldecodeHandle(cont); err != nil {
 		return runtime.NewRunError(ctx, err.Error(), funcExpr.NamePos)

@@ -58,7 +58,11 @@ func sliceString(ctx *runtime.Task, funcExpr *ast.CallExpr, vals ...any) *errcha
 		ctx.Regs.ReturnAppend(errstring, ast.String)
 		return nil
 	}
-	name := vals[0].(string)
+	name, ok := vals[0].(string)
+	if !ok {
+		ctx.Regs.ReturnAppend(errstring, ast.String)
+		return nil
+	}
 	start, ok := vals[1].(int64)
 	if !ok {
 		ctx.Regs.ReturnAppend(errstring, ast.String)
@@ -70,19 +74,7 @@ func sliceString(ctx *runtime.Task, funcExpr *ast.CallExpr, vals ...any) *errcha
 		return nil
 	}
 
-	runes := []rune(name)
-	lenRunes := int64(len(runes))
-
-	if end > lenRunes {
-		end = lenRunes
-	}
-
-	if start < 0 || end > lenRunes || start > end {
-		ctx.Regs.ReturnAppend(errstring, ast.String)
-		return nil
-	}
-
-	substring := string(runes[start:end])
+	substring := sliceStringRunes(name, start, end)
 
 	ctx.Regs.ReturnAppend(substring, ast.String)
 	return nil
