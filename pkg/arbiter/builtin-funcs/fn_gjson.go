@@ -7,6 +7,7 @@ package funcs
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
@@ -14,18 +15,510 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+const (
+	maxGJSONPathBytes         = 4096
+	maxGJSONPipeStages        = 4
+	maxGJSONMultipathBranches = 64
+	maxGJSONPrettyArgBytes    = 64
+)
+
+func validateGJSONPath(jsonStr, jpath string) error {
+	if len(jpath) > maxGJSONPathBytes {
+		return fmt.Errorf("gjson path exceeds max size %d bytes", maxGJSONPathBytes)
+	}
+	if !strings.ContainsAny(jpath, "[{|@") {
+		return nil
+	}
+
+	// Split path into top-level pipe stages while tracking escapes, quotes,
+	// multipath nesting/fan-out, and modifiers.
+	var stages []string
+	stageStart := 0
+	inStr := false
+	parenDepth := 0
+	mpDepth := 0
+	pipeCount := 0
+	tostrCount := 0
+	hasPretty := false
+	hasGroup := false
+	prettyIndent := 2
+
+	for i := 0; i < len(jpath); i++ {
+		c := jpath[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if inStr {
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[', '{':
+			if parenDepth == 0 {
+				mpDepth++
+			}
+		case ']', '}':
+			if parenDepth == 0 && mpDepth > 0 {
+				mpDepth--
+			}
+		case '|':
+			if parenDepth == 0 && mpDepth == 0 {
+				pipeCount++
+				if pipeCount > maxGJSONPipeStages {
+					return fmt.Errorf("gjson path exceeds max pipe stages %d", maxGJSONPipeStages)
+				}
+				stages = append(stages, jpath[stageStart:i])
+				stageStart = i + 1
+			}
+		case '@':
+			// Inspect modifier name and optional `:arg`.
+			nameStart := i + 1
+			nameEnd := nameStart
+			for nameEnd < len(jpath) {
+				ch := jpath[nameEnd]
+				if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+					nameEnd++
+				} else {
+					break
+				}
+			}
+			modName := jpath[nameStart:nameEnd]
+			switch modName {
+			case "pretty":
+				hasPretty = true
+				if nameEnd < len(jpath) && jpath[nameEnd] == ':' {
+					argEnd := scanModifierArgEnd(jpath, nameEnd+1)
+					arg := jpath[nameEnd+1 : argEnd]
+					if len(arg) > maxGJSONPrettyArgBytes {
+						return fmt.Errorf("gjson @pretty options exceed max size %d bytes", maxGJSONPrettyArgBytes)
+					}
+					if ind := gjson.Get(arg, "indent"); ind.Exists() && len(ind.String()) > prettyIndent {
+						prettyIndent = len(ind.String())
+					}
+					if pref := gjson.Get(arg, "prefix"); pref.Exists() && len(pref.String()) > 0 {
+						prettyIndent += len(pref.String())
+					}
+				}
+			case "tostr":
+				tostrCount++
+				if tostrCount > 2 {
+					return fmt.Errorf("gjson @tostr modifier count exceeds max limit 2")
+				}
+			case "group":
+				hasGroup = true
+			}
+		}
+	}
+	stages = append(stages, jpath[stageStart:])
+
+	// Compute worst-case multiplicative multipath fan-out across pipe stages.
+	totalFanout := 1
+	anyNested := false
+	for _, st := range stages {
+		branches, nested, err := gjsonStageFanout(st)
+		if err != nil {
+			return err
+		}
+		if nested {
+			anyNested = true
+		}
+		if branches > maxGJSONMultipathBranches || totalFanout > maxGJSONMultipathBranches/branches {
+			return fmt.Errorf("gjson multipath fan-out exceeds max limit %d", maxGJSONMultipathBranches)
+		}
+		totalFanout *= branches
+	}
+
+	modBudget := maxJSONInputBytes / totalFanout
+	if hasPretty {
+		if estimatePrettyJSONExceeds(jsonStr, prettyIndent, modBudget) {
+			return fmt.Errorf("gjson result exceeds max size %d bytes", maxJSONInputBytes)
+		}
+	}
+	if tostrCount > 0 {
+		limit := modBudget
+		if tostrCount > 1 {
+			limit = modBudget / 6
+		}
+		if jsonStringLenBounded(jsonStr, limit) > limit {
+			return fmt.Errorf("gjson result exceeds max size %d bytes", maxJSONInputBytes)
+		}
+	}
+	if hasGroup {
+		if estimateGroupJSONExceeds(jsonStr, modBudget) {
+			return fmt.Errorf("gjson result exceeds max size %d bytes", maxJSONInputBytes)
+		}
+	}
+
+	// Guard multipath expansion before gjson.Get allocates combined buffers.
+	if totalFanout > 1 && len(jsonStr) > maxJSONInputBytes/totalFanout {
+		if len(stages) == 1 && !anyNested {
+			// Single flat multipath: probe sub-path sizes without allocating
+			// a combined buffer so extracting many tiny fields from a large
+			// document still succeeds while duplicating huge fields is rejected.
+			if err := checkFlatMultipathBudget(jsonStr, stages[0], maxJSONInputBytes); err != nil {
+				return err
+			}
+		} else {
+			return fmt.Errorf("gjson result exceeds max size %d bytes", maxJSONInputBytes)
+		}
+	}
+	return nil
+}
+
+func scanModifierArgEnd(jpath string, start int) int {
+	inStr := false
+	depth := 0
+	for i := start; i < len(jpath); i++ {
+		c := jpath[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if inStr {
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{', '[', '(':
+			depth++
+		case '}', ']', ')':
+			if depth > 0 {
+				depth--
+			} else {
+				return i
+			}
+		case '|', ',':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(jpath)
+}
+
+func gjsonStageFanout(stage string) (branches int, nested bool, err error) {
+	branches = 1
+	inStr := false
+	parenDepth := 0
+	var stack []int // per-open multipath frame comma count + 1
+	for i := 0; i < len(stage); i++ {
+		c := stage[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if inStr {
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '@':
+			// Skip modifier option payload (e.g. @pretty:{"sortKeys":true})
+			// so its JSON object braces are not counted as a multipath.
+			j := i + 1
+			for j < len(stage) && ((stage[j] >= 'a' && stage[j] <= 'z') || (stage[j] >= 'A' && stage[j] <= 'Z') || (stage[j] >= '0' && stage[j] <= '9') || stage[j] == '_') {
+				j++
+			}
+			if j < len(stage) && stage[j] == ':' {
+				i = scanModifierArgEnd(stage, j+1) - 1
+			}
+		case '[', '{':
+			if parenDepth == 0 {
+				if len(stack) > 0 {
+					nested = true
+				}
+				stack = append(stack, 1)
+			}
+		case ',':
+			if parenDepth == 0 && len(stack) > 0 {
+				stack[len(stack)-1]++
+				if stack[len(stack)-1] > maxGJSONMultipathBranches {
+					return 0, nested, fmt.Errorf("gjson multipath fan-out exceeds max limit %d", maxGJSONMultipathBranches)
+				}
+			}
+		case ']', '}':
+			if parenDepth == 0 && len(stack) > 0 {
+				cnt := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if len(stack) > 0 {
+					// Nested multipath inside another multipath adds its leaf count.
+					stack[len(stack)-1] += cnt - 1
+					if stack[len(stack)-1] > maxGJSONMultipathBranches {
+						return 0, nested, fmt.Errorf("gjson multipath fan-out exceeds max limit %d", maxGJSONMultipathBranches)
+					}
+				} else {
+					if branches > maxGJSONMultipathBranches/cnt {
+						return 0, nested, fmt.Errorf("gjson multipath fan-out exceeds max limit %d", maxGJSONMultipathBranches)
+					}
+					branches *= cnt
+				}
+			}
+		}
+	}
+	for len(stack) > 0 {
+		cnt := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if branches > maxGJSONMultipathBranches/cnt {
+			return 0, nested, fmt.Errorf("gjson multipath fan-out exceeds max limit %d", maxGJSONMultipathBranches)
+		}
+		branches *= cnt
+	}
+	return branches, nested, nil
+}
+
+func checkFlatMultipathBudget(jsonStr, stage string, maxBytes int) error {
+	s := strings.TrimSpace(stage)
+	if len(s) < 2 || !((s[0] == '[' && s[len(s)-1] == ']') || (s[0] == '{' && s[len(s)-1] == '}')) {
+		return fmt.Errorf("gjson result exceeds max size %d bytes", maxBytes)
+	}
+	isObj := s[0] == '{'
+	inner := s[1 : len(s)-1]
+	total := 2
+	inStr := false
+	parenDepth := 0
+	start := 0
+	evalPart := func(part string) error {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil
+		}
+		keyLen := 0
+		subPath := part
+		if isObj {
+			// Handle optional `key:path` alias syntax.
+			if k, p, ok := splitMultipathAlias(part); ok {
+				keyLen = len(k) + 3
+				subPath = strings.TrimSpace(p)
+			} else {
+				keyLen = len(part) + 3
+			}
+		}
+		if subPath == "" || strings.ContainsAny(subPath, "[{|@") {
+			return fmt.Errorf("gjson result exceeds max size %d bytes", maxBytes)
+		}
+		r := gjson.Get(jsonStr, subPath)
+		delta := keyLen + len(r.Raw) + 1
+		if delta > maxBytes-total {
+			return fmt.Errorf("gjson result exceeds max size %d bytes", maxBytes)
+		}
+		total += delta
+		return nil
+	}
+
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if inStr {
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case ',':
+			if parenDepth == 0 {
+				if err := evalPart(inner[start:i]); err != nil {
+					return err
+				}
+				start = i + 1
+			}
+		}
+	}
+	return evalPart(inner[start:])
+}
+
+func splitMultipathAlias(part string) (key, path string, ok bool) {
+	inStr := false
+	parenDepth := 0
+	for i := 0; i < len(part); i++ {
+		c := part[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if inStr {
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case ':':
+			if parenDepth == 0 {
+				return part[:i], part[i+1:], true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// estimatePrettyJSONExceeds estimates the byte size of pretty-printing jsonStr
+// in O(N) with zero allocations, stopping immediately once total > maxBytes.
+func estimatePrettyJSONExceeds(jsonStr string, indentWidth, maxBytes int) bool {
+	if indentWidth < 2 {
+		indentWidth = 2
+	}
+	depth := 0
+	inStr := false
+	est := len(jsonStr)
+	if est > maxBytes {
+		return true
+	}
+	for i := 0; i < len(jsonStr); i++ {
+		c := jsonStr[i]
+		if inStr {
+			if c == '\\' {
+				i++
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{', '[':
+			depth++
+			delta := 1 + depth*indentWidth
+			if delta > maxBytes-est {
+				return true
+			}
+			est += delta
+		case ',':
+			delta := 1 + depth*indentWidth
+			if delta > maxBytes-est {
+				return true
+			}
+			est += delta
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+			delta := 1 + depth*indentWidth
+			if delta > maxBytes-est {
+				return true
+			}
+			est += delta
+		}
+	}
+	return false
+}
+
+// estimateGroupJSONExceeds estimates @group transposition output size across
+// any nested object in jsonStr without allocating the transposed JSON string.
+func estimateGroupJSONExceeds(jsonStr string, maxBytes int) bool {
+	return estimateGroupNodeExceeds(gjson.Parse(jsonStr), maxBytes, 0)
+}
+
+func estimateGroupNodeExceeds(node gjson.Result, maxBytes, depth int) bool {
+	if depth > maxJSONNestingDepth {
+		return true
+	}
+	if node.IsArray() {
+		exceeded := false
+		node.ForEach(func(_, elem gjson.Result) bool {
+			if elem.Type == gjson.JSON && estimateGroupNodeExceeds(elem, maxBytes, depth+1) {
+				exceeded = true
+				return false
+			}
+			return true
+		})
+		return exceeded
+	}
+	if !node.IsObject() {
+		return false
+	}
+	est := 2
+	exceeded := false
+	node.ForEach(func(key, val gjson.Result) bool {
+		if val.IsArray() {
+			keyBytes := len(key.Raw) + 4
+			val.ForEach(func(_, elem gjson.Result) bool {
+				delta := keyBytes + len(elem.Raw)
+				if delta > maxBytes-est {
+					exceeded = true
+					return false
+				}
+				est += delta
+				if elem.Type == gjson.JSON && estimateGroupNodeExceeds(elem, maxBytes, depth+1) {
+					exceeded = true
+					return false
+				}
+				return true
+			})
+		} else if val.IsObject() {
+			if estimateGroupNodeExceeds(val, maxBytes, depth+1) {
+				exceeded = true
+				return false
+			}
+		}
+		return !exceeded
+	})
+	return exceeded
+}
+
 func gjsonGetBounded(jsonStr, jpath string) (gjson.Result, bool, error) {
 	if len(jsonStr) > maxJSONInputBytes {
 		return gjson.Result{}, false, fmt.Errorf("gjson input exceeds max size %d bytes", maxJSONInputBytes)
+	}
+	if jsonExceedsDepth(jsonStr, maxJSONNestingDepth) {
+		return gjson.Result{}, false, nil
+	}
+	if err := validateGJSONPath(jsonStr, jpath); err != nil {
+		return gjson.Result{}, false, err
 	}
 	res := gjson.Get(jsonStr, jpath)
 	if !res.Exists() || !gjson.Valid(jsonStr) {
 		return gjson.Result{}, false, nil
 	}
+	if len(res.Raw) > maxJSONInputBytes {
+		return gjson.Result{}, false, fmt.Errorf("gjson result exceeds max size %d bytes", maxJSONInputBytes)
+	}
 	if res.Type == gjson.JSON {
-		if len(res.Raw) > maxJSONInputBytes {
-			return gjson.Result{}, false, fmt.Errorf("gjson result exceeds max size %d bytes", maxJSONInputBytes)
-		}
 		if jsonExceedsDepth(res.Raw, maxJSONNestingDepth) {
 			return gjson.Result{}, false, nil
 		}

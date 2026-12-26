@@ -6,7 +6,7 @@
 package funcs
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/goccy/go-json"
@@ -73,7 +73,7 @@ func dumpJSONBounded(val any, indent string) (string, bool, error) {
 	if len(indent) > maxDumpJSONIndentBytes {
 		return "", false, fmt.Errorf("dump_json indent exceeds max size %d bytes", maxDumpJSONIndentBytes)
 	}
-	cyclic, exceeds := inspectContainer(val, maxDumpJSONOutputBytes, len(indent))
+	_, cyclic, exceeds := inspectContainerSize(val, maxDumpJSONOutputBytes, len(indent), false)
 	if cyclic {
 		return "", false, nil
 	}
@@ -81,16 +81,19 @@ func dumpJSONBounded(val any, indent string) (string, bool, error) {
 		return "", false, fmt.Errorf("dump_json output exceeds max size %d bytes", maxDumpJSONOutputBytes)
 	}
 
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
+	w := limitedBuffer{limit: maxDumpJSONOutputBytes}
+	enc := json.NewEncoder(&w)
 	if indent != "" {
 		enc.SetIndent("", indent)
 	}
 	if err := enc.Encode(val); err != nil {
+		if errors.Is(err, errLimitedBufferExceeded) {
+			return "", false, fmt.Errorf("dump_json output exceeds max size %d bytes", maxDumpJSONOutputBytes)
+		}
 		return "", false, nil
 	}
-	if b.Len() > maxDumpJSONOutputBytes {
+	if w.buf.Len() > maxDumpJSONOutputBytes {
 		return "", false, fmt.Errorf("dump_json output exceeds max size %d bytes", maxDumpJSONOutputBytes)
 	}
-	return b.String(), true, nil
+	return w.buf.String(), true, nil
 }

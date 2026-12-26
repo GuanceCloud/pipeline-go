@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"math"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -384,6 +385,12 @@ func TestArbiterJSONURLUASQLDateBounds(t *testing.T) {
 	mp := "[" + strings.Repeat("a,", 200) + "a]"
 	_, _, err = gjsonGetBounded(doc100K, mp)
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "gjson multipath fan-out exceeds max limit")
+
+	doc1M := `{"a":"` + strings.Repeat("x", 1<<20) + `"}`
+	mp20 := "[" + strings.Repeat("a,", 19) + "a]"
+	_, _, err = gjsonGetBounded(doc1M, mp20)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "gjson result exceeds max size")
 
 	// dump_json oversized indent and cyclic container.
@@ -429,4 +436,218 @@ func TestArbiterJSONURLUASQLDateBounds(t *testing.T) {
 	wg.Wait()
 	fresh := UserAgentHandle(uas[0])
 	assert.Equal(t, "Chrome", fresh["browser"])
+}
+
+func measureAllocDelta(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	if after.TotalAlloc < before.TotalAlloc {
+		return 0
+	}
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+func makeDAGList(leaf any, doublings int) []any {
+	cur := []any{leaf}
+	for range doublings {
+		cur = []any{cur, cur}
+	}
+	return cur
+}
+
+func TestArbiterRedTeamPreAllocBombsLowMemory(t *testing.T) {
+	// Keep each bomb rejection well below 8 MiB of heap allocations (previously 134–734 MiB).
+	const maxRejectedAlloc = 8 << 20
+
+	t.Run("defect1_trigger_dag_plus_cycle", func(t *testing.T) {
+		big := makeDAGList("0123456789abcdef", 20)
+		cyc := map[string]any{}
+		cyc["self"] = cyc
+		dimTags := map[string]any{"a": big, "b": cyc}
+		var err error
+		alloc := measureAllocDelta(func() {
+			err = validateContainer("trigger dimension_tags", dimTags, maxFmtOutputBytes, 0)
+		})
+		require.Error(t, err)
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		dag21 := makeDAGList("0123456789abcdef", 21)
+		alloc = measureAllocDelta(func() {
+			err = validateContainer("trigger dimension_tags", map[string]any{"k": dag21}, maxFmtOutputBytes, 0)
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds max size")
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+	})
+
+	t.Run("defect2a_strfmt_unused_and_multi_containers", func(t *testing.T) {
+		// 18 doublings of 16-byte string = ~6.8 MiB JSON.
+		dag18 := makeDAGList("0123456789abcdef", 18)
+		args16 := make([]any, 16)
+		for i := range args16 {
+			args16[i] = dag18
+		}
+		// Only %[1]s used: args[1..15] must NOT be marshaled (previously 641 MiB!).
+		var out1, out16 string
+		var err error
+		alloc1 := measureAllocDelta(func() {
+			out1, err = boundedFormat("strfmt", "%[1]s", args16[:1])
+		})
+		require.NoError(t, err)
+		alloc16 := measureAllocDelta(func() {
+			out16, err = boundedFormat("strfmt", "%[1]s", args16)
+		})
+		require.NoError(t, err)
+		assert.Equal(t, out1, out16)
+		assert.Greater(t, len(out16), 4<<20)
+		assert.LessOrEqual(t, alloc16, alloc1+(4<<20), "unused container args must not be marshaled")
+
+		// 4 referenced ~6.8 MiB containers (> 16 MiB total) rejected BEFORE json.Marshal.
+		alloc := measureAllocDelta(func() {
+			_, err = boundedFormat("strfmt", "%s%s%s%s", args16[:4])
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output exceeds max size")
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+	})
+
+	t.Run("defect2b_strfmt_scalar_verb_amplification", func(t *testing.T) {
+		fmtF := strings.Repeat("%[1]f", 200000)
+		var err error
+		alloc := measureAllocDelta(func() {
+			_, err = boundedFormat("strfmt", fmtF, []any{math.MaxFloat64})
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output exceeds max size")
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		fmtB := strings.Repeat("%[1]b", 300000)
+		alloc = measureAllocDelta(func() {
+			_, err = boundedFormat("strfmt", fmtB, []any{int64(math.MinInt64)})
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output exceeds max size")
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		fmtP := strings.Repeat("%[1]p", 20)
+		bigStr := strings.Repeat("A", 1<<20)
+		alloc = measureAllocDelta(func() {
+			_, err = boundedFormat("strfmt", fmtP, []any{bigStr})
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output exceeds max size")
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+	})
+
+	t.Run("defect2c_strfmt_space_and_alt_hex_expansion", func(t *testing.T) {
+		s8m := strings.Repeat("a", 8<<20)
+		s6m := strings.Repeat("a", 6<<20)
+		for _, tc := range []struct {
+			name, format, input string
+		}{
+			{"alt_space_x", "%# x", s8m},
+			{"alt_space_X", "%# X", s8m},
+			{"space_x", "% x", s6m},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var err error
+				alloc := measureAllocDelta(func() {
+					_, err = boundedFormat("strfmt", tc.format, []any{tc.input})
+				})
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "output exceeds max size")
+				assert.Less(t, alloc, uint64(maxRejectedAlloc))
+			})
+		}
+	})
+
+	t.Run("defect3_dump_json_escape_and_int_and_nan_sharpv", func(t *testing.T) {
+		lt15m := strings.Repeat("<", 15<<20)
+		var err error
+		alloc := measureAllocDelta(func() {
+			_, _, err = dumpJSONBounded(lt15m, "")
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "dump_json output exceeds max size")
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		dagMinInt := makeDAGList(int64(math.MinInt64), 20)
+		alloc = measureAllocDelta(func() {
+			_, _, err = dumpJSONBounded(dagMinInt, "")
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "dump_json output exceeds max size")
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		nanMap := map[string]any{"x": math.NaN(), "s": strings.Repeat("\x00", 4<<20)}
+		alloc = measureAllocDelta(func() {
+			_, err = boundedFormat("strfmt", "%[1]#v%[1]#v%[1]#v%[1]#v", []any{nanMap})
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output exceeds max size")
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+	})
+
+	t.Run("defect4_gjson_multipath_pipes_pretty_group_tostr", func(t *testing.T) {
+		doc1m := `{"a":"` + strings.Repeat("x", 1<<20) + `","b":"ok"}`
+		mp81 := "[" + strings.Repeat("a,", 80) + "a]"
+		mp20 := "[" + strings.Repeat("a,", 19) + "a]"
+		var err error
+		var ok bool
+
+		alloc := measureAllocDelta(func() {
+			_, _, err = gjsonGetBounded(doc1m, mp81)
+		})
+		require.Error(t, err)
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		alloc = measureAllocDelta(func() {
+			_, _, err = gjsonGetBounded(doc1m, mp20)
+		})
+		require.Error(t, err)
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		// Exponential chained pipes on tiny 24-byte doc.
+		tinyDoc := `{"a":"0123456789abcdef"}`
+		expPipes := strings.TrimSuffix(strings.Repeat("[@this,@this]|", 20), "|")
+		alloc = measureAllocDelta(func() {
+			_, _, err = gjsonGetBounded(tinyDoc, expPipes)
+		})
+		require.Error(t, err)
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		// @pretty on 8000-deep JSON (previously 734 MiB!) returns (nil, false) with ~0 alloc.
+		deep8000 := strings.Repeat("[", 8000) + "1" + strings.Repeat("]", 8000)
+		alloc = measureAllocDelta(func() {
+			_, ok, err = gjsonGetBounded(deep8000, "@pretty")
+		})
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		// @pretty at depth 256 with 100k elements rejected before pretty-printing.
+		shallowWide := strings.Repeat("[", 256) + strings.Repeat("1,", 100000) + "1" + strings.Repeat("]", 256)
+		alloc = measureAllocDelta(func() {
+			_, _, err = gjsonGetBounded(shallowWide, "@pretty")
+		})
+		require.Error(t, err)
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		// @group key repetition bomb (nested inside object).
+		groupDoc := `{"data":{"` + strings.Repeat("k", 50<<10) + `":[` + strings.Repeat("1,", 500) + `1]}}`
+		alloc = measureAllocDelta(func() {
+			_, _, err = gjsonGetBounded(groupDoc, "data.@group")
+		})
+		require.Error(t, err)
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		// Legitimate multipath extracting small fields from a 2 MiB doc still succeeds.
+		bigLog := `{"blob":"` + strings.Repeat("z", 2<<20) + `","f1":"a","f2":"b","f3":"c","f4":"d","f5":"e","f6":"f","f7":"g","f8":"h","f9":"i","f10":"j"}`
+		res, ok, err := gjsonGetBounded(bigLog, "{f1,f2,f3,f4,f5,f6,f7,f8,f9,f10}")
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Contains(t, res.Raw, `"f10":"j"`)
+	})
 }

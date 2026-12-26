@@ -638,8 +638,8 @@ func fastTrigger(v *vm.VM, a []vm.Value) (int, error) {
 			raw, _ = s.restore(v, a[2], raw)
 		}
 		dimTags, _ = raw.(map[string]any)
-		if containerHasCycle(dimTags) {
-			return 0, errors.New("trigger dimension_tags contains cyclic container")
+		if err := validateContainer("trigger dimension_tags", dimTags, maxFmtOutputBytes, 0); err != nil {
+			return 0, err
 		}
 	} else {
 		dimTags = map[string]any{}
@@ -651,6 +651,9 @@ func fastTrigger(v *vm.VM, a []vm.Value) (int, error) {
 			raw, _ = s.restore(v, a[3], raw)
 		}
 		relatedData, _ = raw.(map[string]any)
+		if err := validateContainer("trigger related_data", relatedData, maxFmtOutputBytes, 0); err != nil {
+			return 0, err
+		}
 	} else {
 		relatedData = map[string]any{}
 	}

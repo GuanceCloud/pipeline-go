@@ -581,6 +581,61 @@ printf("%%v:%%v|%%v:%%v|%%v:%%v|%%v:%%v", ok1, value_type(v1), ok2, value_type(v
 				script:  fmt.Sprintf(`u = user_agent(%q)`, strings.Repeat("A", 70000)),
 				wantErr: "user_agent input exceeds max size",
 			},
+			{
+				name:    "trigger_dag_oom_rejected",
+				script:  `x = ["0123456789abcdef"]; for i = 0; i < 21; i += 1 { x = [x, x] }; trigger(1, "high", dimension_tags={"k": x})`,
+				wantErr: "trigger dimension_tags exceeds max size",
+			},
+			{
+				name:    "trigger_related_data_dag_rejected",
+				script:  `x = ["0123456789abcdef"]; for i = 0; i < 21; i += 1 { x = [x, x] }; trigger(1, "high", related_data={"k": x})`,
+				wantErr: "trigger related_data exceeds max size",
+			},
+			{
+				name:    "http_request_dag_body_rejected",
+				script:  `x = ["0123456789abcdef"]; for i = 0; i < 21; i += 1 { x = [x, x] }; resp = http_request("POST", "http://example.com/", x)`,
+				wantErr: "http_request body exceeds max size",
+			},
+			{
+				name:    "http_request_cyclic_body_rejected",
+				script:  `a = {}; a["self"] = a; resp = http_request("POST", "http://example.com/", a)`,
+				wantErr: "http_request body contains cyclic container",
+			},
+			{
+				name:    "strfmt_multi_container_shared_budget",
+				script:  `x = ["0123456789abcdef"]; for i = 0; i < 18; i += 1 { x = [x, x] }; s = strfmt("%s%s%s%s", x, x, x, x)`,
+				wantErr: "strfmt output exceeds max size",
+			},
+			{
+				name:    "strfmt_float_max_f_bomb",
+				script:  fmt.Sprintf(`s = strfmt(%q, 1.7976931348623157e+308)`, strings.Repeat("%[1]f", 100000)),
+				wantErr: "strfmt output exceeds max size",
+			},
+			{
+				name:    "strfmt_alt_space_hex_bomb",
+				script:  `s = "a"; for i = 0; i < 22; i += 1 { s = str_join([s, s], "") }; out = strfmt("%# x", s)`,
+				wantErr: "strfmt output exceeds max size",
+			},
+			{
+				name:    "dump_json_min_int64_dag_bomb",
+				script:  `x = [-9223372036854775807 - 1]; for i = 0; i < 20; i += 1 { x = [x, x] }; s, ok = dump_json(x)`,
+				wantErr: "dump_json output exceeds max size",
+			},
+			{
+				name:    "dump_json_html_escape_bomb",
+				script:  `s = "<"; for i = 0; i < 22; i += 1 { s = str_join([s, s], "") }; out, ok = dump_json(s)`,
+				wantErr: "dump_json output exceeds max size",
+			},
+			{
+				name:    "gjson_multipath_81_bomb",
+				script:  fmt.Sprintf(`doc = strfmt('{"a":"%%s"}', str_join(["", ""], %q)); v, ok = gjson(doc, %q)`, strings.Repeat("x", 1<<20), "["+strings.Repeat("a,", 80)+"a]"),
+				wantErr: "gjson multipath fan-out exceeds max limit",
+			},
+			{
+				name:    "gjson_exponential_pipe_bomb",
+				script:  fmt.Sprintf(`v, ok = gjson('{"a":"0123456789abcdef"}', %q)`, strings.TrimSuffix(strings.Repeat("[@this,@this]|", 10), "|")),
+				wantErr: "gjson path exceeds max pipe stages",
+			},
 		}
 
 		for _, tc := range cases {
@@ -590,6 +645,32 @@ printf("%%v:%%v|%%v:%%v|%%v:%%v|%%v:%%v", ok1, value_type(v1), ok2, value_type(v
 				require.Contains(t, got.RunErr, tc.wantErr)
 			})
 		}
+
+		// Mixed DAG + cycle in a map can hit either error first depending on Go map iteration order;
+		// verify BOTH Legacy and VM reject cleanly without stack overflow or OOM.
+		const dagPlusCycleSrc = `big = ["0123456789abcdef"]; for i = 0; i < 20; i += 1 { big = [big, big] }; cyc = {}; cyc["self"] = cyc; trigger(1, "high", dimension_tags={"a": big, "b": cyc})`
+		for _, opt := range []arbiter.Opt{arbiter.WithEngineLegacy(), arbiter.WithEngineVM()} {
+			res := runOracleBackend(dagPlusCycleSrc, opt)
+			require.Empty(t, res.CompileErr)
+			require.Contains(t, res.RunErr, "trigger dimension_tags")
+			require.Empty(t, res.Triggers)
+		}
+
+		// gjson @pretty on 8000-deep JSON returns (nil, false) identically on Legacy and VM.
+		deep8000 := strings.Repeat("[", 8000) + "1" + strings.Repeat("]", 8000)
+		got := compareLegacyAndVM(t, fmt.Sprintf(`v, ok = gjson(%q, "@pretty"); printf("%%v:%%v", value_type(v), ok)`, deep8000))
+		require.Empty(t, got.CompileErr+got.RunErr)
+		assert.Equal(t, "nil:false", got.Stdout)
+
+		// strfmt("%[1]s", x, x, ... 16 copies) skips unused container args and matches across Legacy and VM.
+		got = compareLegacyAndVM(t, `
+x = ["0123456789abcdef"]
+for i = 0; i < 16; i += 1 { x = [x, x] }
+s = strfmt("%[1]s", x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x)
+printf("%d", len(s))
+`)
+		require.Empty(t, got.CompileErr+got.RunErr)
+		assert.NotEmpty(t, got.Stdout)
 	})
 }
 

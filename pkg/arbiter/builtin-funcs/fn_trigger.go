@@ -86,12 +86,15 @@ func FnTrigger(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	if err != nil {
 		return err
 	}
-	if containerHasCycle(dimTags) {
-		return runtimev2.NewRunError(ctx, "trigger dimension_tags contains cyclic container", expr.NamePos)
+	if vErr := validateContainer("trigger dimension_tags", dimTags, maxFmtOutputBytes, 0); vErr != nil {
+		return runtimev2.NewRunError(ctx, vErr.Error(), expr.NamePos)
 	}
 	relatedData, err := runtimev2.GetParamMap(ctx, expr, FnTriggerDesc.Params, 3)
 	if err != nil {
 		return err
+	}
+	if vErr := validateContainer("trigger related_data", relatedData, maxFmtOutputBytes, 0); vErr != nil {
+		return runtimev2.NewRunError(ctx, vErr.Error(), expr.NamePos)
 	}
 	checkWorkspaceUUID, err := runtimev2.GetParamString(ctx, expr, FnTriggerDesc.Params, 4)
 	if err != nil {
