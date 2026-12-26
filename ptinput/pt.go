@@ -475,6 +475,32 @@ func vmValueToAny(v vm.Value) (any, ast.DType) {
 	}
 }
 
+func canUpdatePointFieldVM(existing *point.Field, v vm.Value, asTag bool) bool {
+	if existing == nil || existing.IsTag != asTag {
+		return false
+	}
+	if asTag {
+		_, ok := existing.Val.(*point.Field_S)
+		return ok
+	}
+	switch v.Kind {
+	case vm.KindString:
+		_, ok := existing.Val.(*point.Field_S)
+		return ok
+	case vm.KindInt:
+		_, ok := existing.Val.(*point.Field_I)
+		return ok
+	case vm.KindFloat:
+		_, ok := existing.Val.(*point.Field_F)
+		return ok
+	case vm.KindBool:
+		_, ok := existing.Val.(*point.Field_B)
+		return ok
+	default:
+		return false
+	}
+}
+
 func updatePointFieldVM(existing *point.Field, v vm.Value, asTag bool) bool {
 	if existing == nil || existing.IsTag != asTag {
 		return false

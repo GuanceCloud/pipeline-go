@@ -42,6 +42,31 @@ var statusMap = map[string]string{
 }
 
 func normalizeStatus(status string) string {
+	switch status {
+	case "info", "error", "warning", "debug", "OK", "notice", "critical", "alert", "emerg", "unknown":
+		return status
+	case "":
+		return constants.DefaultStatus
+	case "INFO", "i", "I":
+		return "info"
+	case "ERROR", "e", "E":
+		return "error"
+	case "WARN", "warn", "WARNING", "w", "W":
+		return "warning"
+	case "DEBUG", "d", "D", "trace", "TRACE", "verbose", "VERBOSE":
+		return "debug"
+	case "ok", "Ok", "oK", "o", "O", "s", "S":
+		return "OK"
+	case "NOTICE", "n", "N":
+		return "notice"
+	case "CRITICAL", "c", "C":
+		return "critical"
+	case "ALERT", "a", "A":
+		return "alert"
+	case "EMERG", "f", "F":
+		return "emerg"
+	}
+
 	status = strings.ToLower(status)
 
 	if s, ok := statusMap[status]; ok {

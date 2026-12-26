@@ -319,6 +319,10 @@ func BindVMProgramSchema(prog *vm.Program, schema *ptinput.FieldSchema) {
 		case *compiledKeySite:
 			s.boundSchema = schema
 			s.slot = lookupSchemaSlot(schema, s.normKey)
+		case *compiledRenameSite:
+			s.boundSchema = schema
+			s.fromSlot = lookupSchemaSlot(schema, s.fromNorm)
+			s.toSlot = lookupSchemaSlot(schema, s.toNorm)
 		case *compiledCastSite:
 			s.boundSchema = schema
 			s.slot = lookupSchemaSlot(schema, s.normKey)
@@ -795,8 +799,11 @@ type compiledKeySite struct {
 }
 
 type compiledRenameSite struct {
-	fromNorm string
-	toNorm   string
+	fromNorm    string
+	toNorm      string
+	boundSchema *ptinput.FieldSchema
+	fromSlot    ptinput.FieldSlot
+	toSlot      ptinput.FieldSlot
 }
 
 type compiledCastSite struct {
@@ -1197,6 +1204,12 @@ func specRename() vm.FunctionSpec {
 			cd := site.ConstData.(*compiledRenameSite)
 			if cd.fromNorm == cd.toNorm {
 				return 0, nil
+			}
+			if cd.boundSchema != nil && cd.fromSlot != noFieldSlot && cd.toSlot != noFieldSlot {
+				if pv, ok := v.HostPoint().(*ptinput.PointView); ok && pv.Schema() == cd.boundSchema {
+					pv.RenameSlot(cd.fromSlot, cd.toSlot)
+					return 0, nil
+				}
 			}
 			pt, _ := vmHostPoint(v)
 			if pt != nil {

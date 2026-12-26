@@ -44,10 +44,11 @@ type Opt struct {
 }
 
 // BatchEnv carries optional enrichment dependencies (GeoIP and reference
-// tables) shared across a PlScript.RunBatchWithEnv execution.
+// tables) and VM sandbox limits shared across a PlScript.RunBatchWithEnv execution.
 type BatchEnv struct {
 	IPDB     ipdb.IPdb
 	RefTable refertable.PlReferTables
+	Fuel     int64 // optional per-point VM execution fuel budget (<= 0 means unlimited)
 }
 
 // BatchRunResult summarizes a PlScript.RunBatch execution.
@@ -600,6 +601,26 @@ func (script *PlScript) RunBatchWithEnv(
 		defer script.leaveRun()
 	}
 
+	if (script.backend == lang.BackendLegacy && script.proc != nil) || script.vmProg == nil {
+		return script.runBatchLegacy(pts, signal, opt, env, startTime, res)
+	}
+
+	if script.backend == lang.BackendShadowOracle && script.proc != nil &&
+		script.vmProg.Effects&shadowSideEffectMask == 0 {
+		return script.runBatchShadowOracle(pts, signal, opt, env, startTime, res)
+	}
+
+	return script.runBatchVM(pts, signal, opt, env, startTime, res, nil)
+}
+
+func (script *PlScript) runBatchLegacy(
+	pts []*point.Point,
+	signal plruntime.Signal,
+	opt *lang.LogOption,
+	env BatchEnv,
+	startTime time.Time,
+	res BatchRunResult,
+) BatchRunResult {
 	isLogging := script.opt.Cat == point.Logging
 	var disableStatus bool
 	var ignoreStatus []string
@@ -608,38 +629,24 @@ func (script *PlScript) RunBatchWithEnv(
 		ignoreStatus = opt.IgnoreStatus
 	}
 
-	if (script.backend == lang.BackendLegacy && script.proc != nil) || script.vmProg == nil {
-		for _, pt := range pts {
-			if pt == nil {
-				continue
-			}
-			res.Processed++
-			plpt := ptinput.PtWrap(script.opt.Cat, pt)
-			plpt.SetAggBuckets(script.opt.Bucket)
-			plpt.SetCache(script.opt.Cache)
-			plpt.SetPtWinPool(script.opt.PtWindow)
-			if env.IPDB != nil {
-				plpt.SetIPDB(env.IPDB)
-			}
-			if env.RefTable != nil {
-				plpt.SetPlReferTables(env.RefTable)
-			}
-			if err := script.proc.Run(plpt, signal); err != nil {
-				res.Errors++
-				res.Kept = append(res.Kept, pt)
-				for _, sub := range plpt.GetSubPoint() {
-					sub.KeyTime2Time()
-					res.SubPlPts = append(res.SubPlPts, sub)
-					if sp := sub.Point(); sp != nil {
-						res.SubPoints = append(res.SubPoints, sp)
-					}
-				}
-				continue
-			}
-			if isLogging && plpt.GetStatusMapping() {
-				lang.ProcLoggingStatus(plpt, disableStatus, ignoreStatus)
-			}
-			plpt.KeyTime2Time()
+	for _, pt := range pts {
+		if pt == nil {
+			continue
+		}
+		res.Processed++
+		plpt := ptinput.PtWrap(script.opt.Cat, pt)
+		plpt.SetAggBuckets(script.opt.Bucket)
+		plpt.SetCache(script.opt.Cache)
+		plpt.SetPtWinPool(script.opt.PtWindow)
+		if env.IPDB != nil {
+			plpt.SetIPDB(env.IPDB)
+		}
+		if env.RefTable != nil {
+			plpt.SetPlReferTables(env.RefTable)
+		}
+		if err := script.proc.Run(plpt, signal); err != nil {
+			res.Errors++
+			res.Kept = append(res.Kept, pt)
 			for _, sub := range plpt.GetSubPoint() {
 				sub.KeyTime2Time()
 				res.SubPlPts = append(res.SubPlPts, sub)
@@ -647,7 +654,160 @@ func (script *PlScript) RunBatchWithEnv(
 					res.SubPoints = append(res.SubPoints, sp)
 				}
 			}
-			if plpt.Dropped() {
+			continue
+		}
+		if isLogging && plpt.GetStatusMapping() {
+			lang.ProcLoggingStatus(plpt, disableStatus, ignoreStatus)
+		}
+		plpt.KeyTime2Time()
+		for _, sub := range plpt.GetSubPoint() {
+			sub.KeyTime2Time()
+			res.SubPlPts = append(res.SubPlPts, sub)
+			if sp := sub.Point(); sp != nil {
+				res.SubPoints = append(res.SubPoints, sp)
+			}
+		}
+		if plpt.Dropped() {
+			res.Dropped++
+			continue
+		}
+		res.Kept = append(res.Kept, pt)
+	}
+	script.writeMetric(float64(res.Processed), float64(res.Dropped), float64(res.Errors), time.Since(startTime))
+	return res
+}
+
+type batchPointObserver func(idx int, hadErr, dropped bool, subs []ptinput.PlInputPt)
+
+func (script *PlScript) runBatchShadowOracle(
+	pts []*point.Point,
+	signal plruntime.Signal,
+	opt *lang.LogOption,
+	env BatchEnv,
+	startTime time.Time,
+	res BatchRunResult,
+) BatchRunResult {
+	shadows := make([]*ptinput.Pt, len(pts))
+	for i, pt := range pts {
+		if pt == nil {
+			continue
+		}
+		shadowPt := clonePointForShadow(pt, script.opt.Cat)
+		shadow := ptinput.PtWrap(script.opt.Cat, shadowPt)
+		if env.IPDB != nil {
+			shadow.SetIPDB(env.IPDB)
+		}
+		if env.RefTable != nil {
+			shadow.SetPlReferTables(env.RefTable)
+		}
+		shadows[i] = shadow
+	}
+
+	type vmOutcome struct {
+		hadErr  bool
+		dropped bool
+		subs    []ptinput.PlInputPt
+	}
+	outcomes := make([]vmOutcome, len(pts))
+
+	res = script.runBatchVM(pts, signal, opt, env, startTime, res, func(idx int, hadErr, dropped bool, subs []ptinput.PlInputPt) {
+		var subCopy []ptinput.PlInputPt
+		if len(subs) > 0 {
+			subCopy = append([]ptinput.PlInputPt(nil), subs...)
+		}
+		outcomes[idx] = vmOutcome{
+			hadErr:  hadErr,
+			dropped: dropped,
+			subs:    subCopy,
+		}
+	})
+
+	isLogging := script.opt.Cat == point.Logging
+	var disableStatus bool
+	var ignoreStatus []string
+	if opt != nil {
+		disableStatus = opt.DisableAddStatusField
+		ignoreStatus = opt.IgnoreStatus
+	}
+
+	for i, shadow := range shadows {
+		if shadow == nil {
+			continue
+		}
+		legErr := script.proc.Run(shadow, signal)
+		if legErr == nil {
+			if isLogging && shadow.GetStatusMapping() {
+				lang.ProcLoggingStatus(shadow, disableStatus, ignoreStatus)
+			}
+			shadow.KeyTime2Time()
+		}
+		for _, sub := range shadow.GetSubPoint() {
+			sub.KeyTime2Time()
+		}
+
+		out := outcomes[i]
+		vmWrap := ptinput.PtWrap(script.opt.Cat, pts[i])
+		vmWrap.MarkDrop(out.dropped)
+		for _, sub := range out.subs {
+			vmWrap.AppendSubPoint(sub)
+		}
+		if out.hadErr != (legErr != nil) || !shadowPointsEqual(vmWrap, shadow) {
+			script.shadowMismatches.Add(1)
+		}
+	}
+
+	return res
+}
+
+func (script *PlScript) runBatchVM(
+	pts []*point.Point,
+	signal plruntime.Signal,
+	opt *lang.LogOption,
+	env BatchEnv,
+	startTime time.Time,
+	res BatchRunResult,
+	observe batchPointObserver,
+) BatchRunResult {
+	isLogging := script.opt.Cat == point.Logging
+	var disableStatus bool
+	var ignoreStatus []string
+	if opt != nil {
+		disableStatus = opt.DisableAddStatusField
+		ignoreStatus = opt.IgnoreStatus
+	}
+
+	pv := ptinput.AcquirePointView()
+	defer ptinput.ReleasePointView(pv)
+
+	pv.PrepareBatch(
+		script.opt.Cat,
+		script.schema,
+		script.opt.Bucket,
+		script.opt.Cache,
+		script.opt.PtWindow,
+		env.IPDB,
+		env.RefTable,
+	)
+
+	// Fast path for empty compiled programs: skip VM acquisition/dispatch while
+	// preserving exact logging status mapping, time normalization, and metrics.
+	if len(script.vmProg.Code) == 0 {
+		for i, pt := range pts {
+			if pt == nil {
+				continue
+			}
+			res.Processed++
+			pv.RebindBatchPoint(pt)
+			if isLogging && pv.GetStatusMapping() {
+				lang.ProcLoggingStatus(pv, disableStatus, ignoreStatus)
+			}
+			dropped := pv.Dropped()
+			pv.KeyTime2Time()
+			pv.Commit()
+			if observe != nil {
+				observe(i, false, dropped, nil)
+			}
+			if dropped {
 				res.Dropped++
 				continue
 			}
@@ -660,40 +820,37 @@ func (script *PlScript) RunBatchWithEnv(
 	v := vm.Acquire()
 	defer vm.Release(v)
 
-	pv := ptinput.AcquirePointView()
-	defer ptinput.ReleasePointView(pv)
-
 	execOpts := vm.ExecOptions{
 		Input:         pv,
 		SlotInput:     pv.SlotInput(),
 		HostPoint:     pv,
 		Signal:        signal,
+		Fuel:          env.Fuel,
 		LegacyV1Funcs: script.legacyV1Funcs,
 	}
 
-	for _, pt := range pts {
+	// Reuse the single pooled *vm.VM across the batch via v.Execute (which inlines
+	// without escaping ExecOptions, avoiding the per-record heap escape in
+	// platypus@6c9aedc's ExecuteBatch bind loop).
+	for i, pt := range pts {
 		if pt == nil {
 			continue
 		}
 		res.Processed++
-		pv.BindBatch(pt, script.opt.Cat, script.schema, script.opt.Bucket, script.opt.Cache, script.opt.PtWindow)
-		if env.IPDB != nil {
-			pv.SetIPDB(env.IPDB)
+		if pv.EnvMutated() {
+			pv.PrepareBatch(
+				script.opt.Cat,
+				script.schema,
+				script.opt.Bucket,
+				script.opt.Cache,
+				script.opt.PtWindow,
+				env.IPDB,
+				env.RefTable,
+			)
 		}
-		if env.RefTable != nil {
-			pv.SetPlReferTables(env.RefTable)
-		}
+		pv.RebindBatchPoint(pt)
 		if err := v.Execute(script.vmProg, execOpts); err != nil {
-			pv.Commit() // CommitPrefixError invariant
-			res.Errors++
-			res.Kept = append(res.Kept, pt)
-			for _, sub := range pv.GetSubPoint() {
-				sub.KeyTime2Time()
-				res.SubPlPts = append(res.SubPlPts, sub)
-				if sp := sub.Point(); sp != nil {
-					res.SubPoints = append(res.SubPoints, sp)
-				}
-			}
+			finishBatchVMPointError(pv, pt, i, &res, observe)
 			continue
 		}
 		if isLogging && pv.GetStatusMapping() {
@@ -702,12 +859,18 @@ func (script *PlScript) RunBatchWithEnv(
 		dropped := pv.Dropped()
 		pv.KeyTime2Time()
 		pv.Commit()
-		for _, sub := range pv.GetSubPoint() {
-			sub.KeyTime2Time()
-			res.SubPlPts = append(res.SubPlPts, sub)
-			if sp := sub.Point(); sp != nil {
-				res.SubPoints = append(res.SubPoints, sp)
+		subs := pv.GetSubPoint()
+		if len(subs) > 0 {
+			for _, sub := range subs {
+				sub.KeyTime2Time()
+				res.SubPlPts = append(res.SubPlPts, sub)
+				if sp := sub.Point(); sp != nil {
+					res.SubPoints = append(res.SubPoints, sp)
+				}
 			}
+		}
+		if observe != nil {
+			observe(i, false, dropped, subs)
 		}
 		if dropped {
 			res.Dropped++
@@ -718,6 +881,31 @@ func (script *PlScript) RunBatchWithEnv(
 
 	script.writeMetric(float64(res.Processed), float64(res.Dropped), float64(res.Errors), time.Since(startTime))
 	return res
+}
+
+func finishBatchVMPointError(
+	pv *ptinput.PointView,
+	pt *point.Point,
+	origIdx int,
+	res *BatchRunResult,
+	observe batchPointObserver,
+) {
+	pv.Commit() // CommitPrefixError invariant
+	res.Errors++
+	res.Kept = append(res.Kept, pt)
+	subs := pv.GetSubPoint()
+	if len(subs) > 0 {
+		for _, sub := range subs {
+			sub.KeyTime2Time()
+			res.SubPlPts = append(res.SubPlPts, sub)
+			if sp := sub.Point(); sp != nil {
+				res.SubPoints = append(res.SubPoints, sp)
+			}
+		}
+	}
+	if observe != nil {
+		observe(origIdx, true, pv.Dropped(), subs)
+	}
 }
 
 func (script *PlScript) Name() string {
