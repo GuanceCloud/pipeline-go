@@ -22,6 +22,44 @@ const (
 	maxGJSONPrettyArgBytes    = 64
 )
 
+func isKnownGJSONModifier(name string) bool {
+	switch name {
+	case "pretty", "this", "ugly", "reverse", "flatten", "keys", "values",
+		"join", "valid", "fromstr", "tostr", "group", "dig":
+		return true
+	}
+	return false
+}
+
+func scanGJSONModName(s string, atIdx int) (name string, endIdx int) {
+	nameStart := atIdx + 1
+	endIdx = nameStart
+	for endIdx < len(s) {
+		ch := s[endIdx]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+			endIdx++
+		} else {
+			break
+		}
+	}
+	return s[nameStart:endIdx], endIdx
+}
+
+func isDotPipeAhead(jpath string, dotIdx int) bool {
+	if dotIdx+1 >= len(jpath) {
+		return false
+	}
+	next := jpath[dotIdx+1]
+	if next == '[' || next == '{' {
+		return true
+	}
+	if next == '@' {
+		modName, _ := scanGJSONModName(jpath, dotIdx+1)
+		return isKnownGJSONModifier(modName)
+	}
+	return false
+}
+
 func validateGJSONPath(jsonStr, jpath string) error {
 	if len(jpath) > maxGJSONPathBytes {
 		return fmt.Errorf("gjson path exceeds max size %d bytes", maxGJSONPathBytes)
@@ -30,8 +68,13 @@ func validateGJSONPath(jsonStr, jpath string) error {
 		return nil
 	}
 
-	// Split path into top-level pipe stages while tracking escapes, quotes,
-	// multipath nesting/fan-out, and modifiers.
+	// Scan jpath matching tidwall/gjson's syntax:
+	// - Queries open ONLY on `#(` (bare `(` is a literal key char).
+	// - Quoted strings `"` are delimiters ONLY inside `#(...)` or modifier JSON args
+	//   (bare `"` in key paths is a literal key char).
+	// - Pipe stages split on `|` and on dot-pipes (`.[`, `.{`, `.@<mod>`).
+	// - Pipes, multipaths, and modifiers are still counted even inside `#(...)`
+	//   so query sub-paths cannot smuggle exponential amplification bombs.
 	var stages []string
 	stageStart := 0
 	inStr := false
@@ -57,49 +100,66 @@ func validateGJSONPath(jsonStr, jpath string) error {
 		}
 		switch c {
 		case '"':
-			inStr = true
+			if parenDepth > 0 {
+				inStr = true
+			}
 		case '(':
-			parenDepth++
+			if i > 0 && jpath[i-1] == '#' {
+				parenDepth++
+			}
 		case ')':
 			if parenDepth > 0 {
 				parenDepth--
 			}
 		case '[', '{':
-			if parenDepth == 0 {
-				mpDepth++
-			}
+			mpDepth++
 		case ']', '}':
-			if parenDepth == 0 && mpDepth > 0 {
+			if mpDepth > 0 {
 				mpDepth--
 			}
 		case '|':
+			pipeCount++
+			if pipeCount > maxGJSONPipeStages {
+				return fmt.Errorf("gjson path exceeds max pipe stages %d", maxGJSONPipeStages)
+			}
 			if parenDepth == 0 && mpDepth == 0 {
+				stages = append(stages, jpath[stageStart:i])
+				stageStart = i + 1
+			}
+		case '.':
+			if isDotPipeAhead(jpath, i) {
 				pipeCount++
 				if pipeCount > maxGJSONPipeStages {
 					return fmt.Errorf("gjson path exceeds max pipe stages %d", maxGJSONPipeStages)
 				}
-				stages = append(stages, jpath[stageStart:i])
-				stageStart = i + 1
-			}
-		case '@':
-			// Inspect modifier name and optional `:arg`.
-			nameStart := i + 1
-			nameEnd := nameStart
-			for nameEnd < len(jpath) {
-				ch := jpath[nameEnd]
-				if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
-					nameEnd++
-				} else {
-					break
+				if parenDepth == 0 && mpDepth == 0 {
+					stages = append(stages, jpath[stageStart:i])
+					stageStart = i + 1
 				}
 			}
-			modName := jpath[nameStart:nameEnd]
+		case '@':
+			modName, nameEnd := scanGJSONModName(jpath, i)
+			if !isKnownGJSONModifier(modName) {
+				continue
+			}
 			switch modName {
 			case "pretty":
 				hasPretty = true
-				if nameEnd < len(jpath) && jpath[nameEnd] == ':' {
-					argEnd := scanModifierArgEnd(jpath, nameEnd+1)
-					arg := jpath[nameEnd+1 : argEnd]
+			case "tostr":
+				tostrCount++
+				if tostrCount > 2 {
+					return fmt.Errorf("gjson @tostr modifier count exceeds max limit 2")
+				}
+			case "group":
+				hasGroup = true
+			}
+			if nameEnd < len(jpath) && jpath[nameEnd] == ':' {
+				argEnd, closed := scanModifierArgEnd(jpath, nameEnd+1)
+				if !closed {
+					return fmt.Errorf("gjson modifier argument is unclosed")
+				}
+				arg := jpath[nameEnd+1 : argEnd]
+				if modName == "pretty" {
 					if len(arg) > maxGJSONPrettyArgBytes {
 						return fmt.Errorf("gjson @pretty options exceed max size %d bytes", maxGJSONPrettyArgBytes)
 					}
@@ -110,15 +170,12 @@ func validateGJSONPath(jsonStr, jpath string) error {
 						prettyIndent += len(pref.String())
 					}
 				}
-			case "tostr":
-				tostrCount++
-				if tostrCount > 2 {
-					return fmt.Errorf("gjson @tostr modifier count exceeds max limit 2")
-				}
-			case "group":
-				hasGroup = true
+				i = argEnd - 1
 			}
 		}
+	}
+	if inStr || parenDepth != 0 {
+		return fmt.Errorf("gjson path contains unclosed query or string")
 	}
 	stages = append(stages, jpath[stageStart:])
 
@@ -176,39 +233,58 @@ func validateGJSONPath(jsonStr, jpath string) error {
 	return nil
 }
 
-func scanModifierArgEnd(jpath string, start int) int {
-	inStr := false
-	depth := 0
+func scanModifierArgEnd(jpath string, start int) (int, bool) {
+	if start >= len(jpath) {
+		return start, true
+	}
+	// JSON object/array/string modifier argument (matching gjson execModifier).
+	if jpath[start] == '{' || jpath[start] == '[' || jpath[start] == '"' {
+		inStr := jpath[start] == '"'
+		depth := 0
+		if !inStr {
+			depth = 1
+		}
+		for i := start + 1; i < len(jpath); i++ {
+			c := jpath[i]
+			if c == '\\' {
+				i++
+				continue
+			}
+			if inStr {
+				if c == '"' {
+					inStr = false
+					if depth == 0 {
+						return i + 1, true
+					}
+				}
+				continue
+			}
+			switch c {
+			case '"':
+				inStr = true
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+		}
+		return len(jpath), false
+	}
+	// Simple non-JSON modifier argument terminated by `|`, `,`, `]`, `}`, or `)`.
 	for i := start; i < len(jpath); i++ {
 		c := jpath[i]
 		if c == '\\' {
 			i++
 			continue
 		}
-		if inStr {
-			if c == '"' {
-				inStr = false
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inStr = true
-		case '{', '[', '(':
-			depth++
-		case '}', ']', ')':
-			if depth > 0 {
-				depth--
-			} else {
-				return i
-			}
-		case '|', ',':
-			if depth == 0 {
-				return i
-			}
+		if c == '|' || c == ',' || c == ']' || c == '}' || c == ')' {
+			return i, true
 		}
 	}
-	return len(jpath)
+	return len(jpath), true
 }
 
 func gjsonStageFanout(stage string) (branches int, nested bool, err error) {
@@ -230,39 +306,43 @@ func gjsonStageFanout(stage string) (branches int, nested bool, err error) {
 		}
 		switch c {
 		case '"':
-			inStr = true
+			if parenDepth > 0 {
+				inStr = true
+			}
 		case '(':
-			parenDepth++
+			if i > 0 && stage[i-1] == '#' {
+				parenDepth++
+			}
 		case ')':
 			if parenDepth > 0 {
 				parenDepth--
 			}
 		case '@':
-			// Skip modifier option payload (e.g. @pretty:{"sortKeys":true})
-			// so its JSON object braces are not counted as a multipath.
-			j := i + 1
-			for j < len(stage) && ((stage[j] >= 'a' && stage[j] <= 'z') || (stage[j] >= 'A' && stage[j] <= 'Z') || (stage[j] >= '0' && stage[j] <= '9') || stage[j] == '_') {
-				j++
-			}
-			if j < len(stage) && stage[j] == ':' {
-				i = scanModifierArgEnd(stage, j+1) - 1
+			// Skip validated modifier option payload (e.g. @pretty:{"sortKeys":true})
+			// only for known GJSON modifiers so unknown keys like `@foo:{` cannot
+			// swallow subsequent multipaths or pipes.
+			modName, nameEnd := scanGJSONModName(stage, i)
+			if isKnownGJSONModifier(modName) && nameEnd < len(stage) && stage[nameEnd] == ':' {
+				argEnd, closed := scanModifierArgEnd(stage, nameEnd+1)
+				if !closed {
+					return 0, nested, fmt.Errorf("gjson modifier argument is unclosed")
+				}
+				i = argEnd - 1
 			}
 		case '[', '{':
-			if parenDepth == 0 {
-				if len(stack) > 0 {
-					nested = true
-				}
-				stack = append(stack, 1)
+			if len(stack) > 0 {
+				nested = true
 			}
+			stack = append(stack, 1)
 		case ',':
-			if parenDepth == 0 && len(stack) > 0 {
+			if len(stack) > 0 {
 				stack[len(stack)-1]++
 				if stack[len(stack)-1] > maxGJSONMultipathBranches {
 					return 0, nested, fmt.Errorf("gjson multipath fan-out exceeds max limit %d", maxGJSONMultipathBranches)
 				}
 			}
 		case ']', '}':
-			if parenDepth == 0 && len(stack) > 0 {
+			if len(stack) > 0 {
 				cnt := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
 				if len(stack) > 0 {
@@ -279,6 +359,9 @@ func gjsonStageFanout(stage string) (branches int, nested bool, err error) {
 				}
 			}
 		}
+	}
+	if inStr || parenDepth != 0 {
+		return 0, nested, fmt.Errorf("gjson path contains unclosed query or string")
 	}
 	for len(stack) > 0 {
 		cnt := stack[len(stack)-1]
@@ -344,9 +427,13 @@ func checkFlatMultipathBudget(jsonStr, stage string, maxBytes int) error {
 		}
 		switch c {
 		case '"':
-			inStr = true
+			if parenDepth > 0 {
+				inStr = true
+			}
 		case '(':
-			parenDepth++
+			if i > 0 && inner[i-1] == '#' {
+				parenDepth++
+			}
 		case ')':
 			if parenDepth > 0 {
 				parenDepth--
@@ -359,6 +446,9 @@ func checkFlatMultipathBudget(jsonStr, stage string, maxBytes int) error {
 				start = i + 1
 			}
 		}
+	}
+	if inStr || parenDepth != 0 {
+		return fmt.Errorf("gjson path contains unclosed query or string")
 	}
 	return evalPart(inner[start:])
 }
@@ -380,9 +470,13 @@ func splitMultipathAlias(part string) (key, path string, ok bool) {
 		}
 		switch c {
 		case '"':
-			inStr = true
+			if parenDepth > 0 {
+				inStr = true
+			}
 		case '(':
-			parenDepth++
+			if i > 0 && part[i-1] == '#' {
+				parenDepth++
+			}
 		case ')':
 			if parenDepth > 0 {
 				parenDepth--

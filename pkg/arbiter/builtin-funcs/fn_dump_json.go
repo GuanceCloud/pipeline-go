@@ -73,8 +73,8 @@ func dumpJSONBounded(val any, indent string) (string, bool, error) {
 	if len(indent) > maxDumpJSONIndentBytes {
 		return "", false, fmt.Errorf("dump_json indent exceeds max size %d bytes", maxDumpJSONIndentBytes)
 	}
-	_, cyclic, exceeds := inspectContainerSize(val, maxDumpJSONOutputBytes, len(indent), false)
-	if cyclic {
+	_, cyclic, exceeds, nonJSON := inspectContainerSize(val, maxDumpJSONOutputBytes, len(indent), false)
+	if cyclic || nonJSON {
 		return "", false, nil
 	}
 	if exceeds {

@@ -650,4 +650,97 @@ func TestArbiterRedTeamPreAllocBombsLowMemory(t *testing.T) {
 		require.True(t, ok)
 		assert.Contains(t, res.Raw, `"f10":"j"`)
 	})
+
+	t.Run("round2_nan_container_verb_amplification", func(t *testing.T) {
+		nanInts := make([]any, 101)
+		nanInts[0] = math.NaN()
+		for i := 1; i < len(nanInts); i++ {
+			nanInts[i] = int64(1)
+		}
+		var err error
+		alloc := measureAllocDelta(func() {
+			_, err = boundedFormat("strfmt", "%1000000v", []any{nanInts})
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output exceeds max size")
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		nanFloats := make([]any, 101)
+		nanFloats[0] = math.NaN()
+		for i := 1; i < len(nanFloats); i++ {
+			nanFloats[i] = 1.5
+		}
+		alloc = measureAllocDelta(func() {
+			_, err = boundedFormat("strfmt", "%.1000000f", []any{nanFloats})
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output exceeds max size")
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		nanHexMap := map[string]any{"x": math.NaN(), "s": strings.Repeat("a", 5<<20)}
+		alloc = measureAllocDelta(func() {
+			_, err = boundedFormat("strfmt", "%# x", []any{nanHexMap})
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output exceeds max size")
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+
+		nanKeyMap := map[string]any{"x": math.NaN()}
+		for i := range 20 {
+			nanKeyMap[strings.Repeat("k", i+1)] = int64(i)
+		}
+		alloc = measureAllocDelta(func() {
+			_, err = boundedFormat("strfmt", "%1000000v", []any{nanKeyMap})
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "output exceeds max size")
+		assert.Less(t, alloc, uint64(maxRejectedAlloc))
+	})
+
+	t.Run("round2_gjson_bare_paren_quote_dotpipe_query_bypasses", func(t *testing.T) {
+		pipe22 := strings.Repeat("[@this,@this]|", 22) + "@this"
+		dotPipe22 := strings.Repeat("[@this,@this].", 22) + "[@this,@this]"
+		cases := []struct {
+			name, doc, path string
+		}{
+			{"bare_paren_pipe", `{"(": "0123456789abcdef"}`, "(|" + pipe22},
+			{"bare_quote_pipe", `{"\"": "0123456789abcdef"}`, `"` + "|" + pipe22},
+			{"query_smuggled_pipe", `[{"a":"0123456789abcdef"}]`, `#(` + pipe22 + `=="x")`},
+			{"dot_pipe_chain", `{"a":"0123456789abcdef"}`, dotPipe22},
+			{"unknown_mod_brace_pipe", `{"@foo:{": "0123456789abcdef"}`, "@foo:{|" + pipe22},
+			{"unclosed_mod_arg", `{"a":"0123456789abcdef"}`, `@this:{"x":"|` + pipe22},
+			{"unclosed_query_paren", `{"a":1}`, `#(a=="unclosed|` + pipe22},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var err error
+				alloc := measureAllocDelta(func() {
+					_, _, err = gjsonGetBounded(tc.doc, tc.path)
+				})
+				require.Error(t, err)
+				assert.Less(t, alloc, uint64(maxRejectedAlloc))
+			})
+		}
+
+		// Legitimate bare `(`, bare `"`, `#(name=="a|b")`, and `@pretty:{...}` still succeed.
+		res, ok, err := gjsonGetBounded(`{"(": 1, "\"": 2}`, "(")
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, int64(1), res.Int())
+
+		res, ok, err = gjsonGetBounded(`{"(": 1, "\"": 2}`, `"`)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, int64(2), res.Int())
+
+		res, ok, err = gjsonGetBounded(`{"friends":[{"name":"a|b","age":44}]}`, `friends.#(name=="a|b").age`)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, int64(44), res.Int())
+
+		res, ok, err = gjsonGetBounded(`{"a":1,"b":2}`, `{a,b}|@pretty:{"sortKeys":true,"indent":"  "}`)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Contains(t, res.Raw, `"a": 1`)
+	})
 }

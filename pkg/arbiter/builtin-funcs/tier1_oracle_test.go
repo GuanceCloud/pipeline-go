@@ -636,6 +636,41 @@ printf("%%v:%%v|%%v:%%v|%%v:%%v|%%v:%%v", ok1, value_type(v1), ok2, value_type(v
 				script:  fmt.Sprintf(`v, ok = gjson('{"a":"0123456789abcdef"}', %q)`, strings.TrimSuffix(strings.Repeat("[@this,@this]|", 10), "|")),
 				wantErr: "gjson path exceeds max pipe stages",
 			},
+			{
+				name:    "strfmt_nan_list_width_amplification",
+				script:  `a = [cast("NaN", "float")]; for i = 0; i < 30; i += 1 { a = append(a, 1) }; s = strfmt("%1000000v", a)`,
+				wantErr: "strfmt output exceeds max size",
+			},
+			{
+				name:    "strfmt_nan_list_prec_amplification",
+				script:  `a = [cast("NaN", "float")]; for i = 0; i < 30; i += 1 { a = append(a, 1.5) }; s = strfmt("%.1000000f", a)`,
+				wantErr: "strfmt output exceeds max size",
+			},
+			{
+				name:    "strfmt_nan_map_alt_space_hex",
+				script:  `s = "a"; for i = 0; i < 22; i += 1 { s = str_join([s, s], "") }; m = {"x": cast("NaN", "float"), "s": s}; out = strfmt("%# x", m)`,
+				wantErr: "strfmt output exceeds max size",
+			},
+			{
+				name:    "gjson_bare_paren_pipe_bypass",
+				script:  fmt.Sprintf(`v, ok = gjson('{"(": "0123456789abcdef"}', %q)`, "(|"+strings.Repeat("[@this,@this]|", 22)+"@this"),
+				wantErr: "gjson path exceeds max pipe stages",
+			},
+			{
+				name:    "gjson_bare_quote_pipe_bypass",
+				script:  fmt.Sprintf(`v, ok = gjson(%q, %q)`, `{"\"": "0123456789abcdef"}`, `"`+"|"+strings.Repeat("[@this,@this]|", 22)+"@this"),
+				wantErr: "gjson path exceeds max pipe stages",
+			},
+			{
+				name:    "gjson_query_smuggled_pipe_bypass",
+				script:  fmt.Sprintf(`v, ok = gjson('[{"a":"0123456789abcdef"}]', %q)`, "#("+strings.Repeat("[@this,@this]|", 22)+"@this==\"x\")"),
+				wantErr: "gjson path exceeds max pipe stages",
+			},
+			{
+				name:    "gjson_dot_pipe_bypass",
+				script:  fmt.Sprintf(`v, ok = gjson('{"a":"0123456789abcdef"}', %q)`, strings.Repeat("[@this,@this].", 22)+"[@this,@this]"),
+				wantErr: "gjson path exceeds max pipe stages",
+			},
 		}
 
 		for _, tc := range cases {

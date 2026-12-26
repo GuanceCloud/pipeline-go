@@ -174,19 +174,20 @@ func jsonStringLenBounded(s string, limit int) int {
 	return total
 }
 
-// inspectContainerSize checks whether v contains a reference cycle or exceeds
-// maxBytes when serialized as JSON (goSyntax=false) or Go %#v syntax (goSyntax=true).
+// inspectContainerSize checks whether v contains a reference cycle, non-JSON
+// float values (NaN/Inf), or exceeds maxBytes when serialized as JSON
+// (goSyntax=false) or Go %#v syntax (goSyntax=true).
 // Shared non-cyclic DAG aliases are memoized so exponential DAGs (2^k doublings)
 // are rejected in O(unique nodes) with negligible allocations.
-func inspectContainerSize(v any, maxBytes, indentLen int, goSyntax bool) (size int, cyclic, exceedsBudget bool) {
+func inspectContainerSize(v any, maxBytes, indentLen int, goSyntax bool) (size int, cyclic, exceedsBudget, nonJSON bool) {
 	inStack := make(map[containerPtr]bool, 4)
 	memo := make(map[containerMemoKey]int, 4)
 	estBytes := 0
-	cyclic, exceedsBudget = inspectContainerRec(v, 0, maxBytes, indentLen, goSyntax, &estBytes, inStack, memo)
-	return estBytes, cyclic, exceedsBudget
+	cyclic, exceedsBudget = inspectContainerRec(v, 0, maxBytes, indentLen, goSyntax, &estBytes, &nonJSON, inStack, memo)
+	return estBytes, cyclic, exceedsBudget, nonJSON
 }
 
-func inspectContainerRec(v any, depth, maxBytes, indentLen int, goSyntax bool, estBytes *int, inStack map[containerPtr]bool, memo map[containerMemoKey]int) (cyclic, exceedsBudget bool) {
+func inspectContainerRec(v any, depth, maxBytes, indentLen int, goSyntax bool, estBytes *int, nonJSON *bool, inStack map[containerPtr]bool, memo map[containerMemoKey]int) (cyclic, exceedsBudget bool) {
 	switch x := v.(type) {
 	case nil:
 		delta := 4
@@ -223,6 +224,9 @@ func inspectContainerRec(v any, depth, maxBytes, indentLen int, goSyntax bool, e
 		*estBytes += delta
 		return false, false
 	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			*nonJSON = true
+		}
 		delta := float64JSONLen(x)
 		if delta > maxBytes-*estBytes {
 			return false, true
@@ -291,7 +295,7 @@ func inspectContainerRec(v any, depth, maxBytes, indentLen int, goSyntax bool, e
 		}
 		*estBytes += len(x) * perElem
 		for _, elem := range x {
-			c, ex := inspectContainerRec(elem, depth+1, maxBytes, indentLen, goSyntax, estBytes, inStack, memo)
+			c, ex := inspectContainerRec(elem, depth+1, maxBytes, indentLen, goSyntax, estBytes, nonJSON, inStack, memo)
 			if c || ex {
 				return c, ex
 			}
@@ -360,7 +364,7 @@ func inspectContainerRec(v any, depth, maxBytes, indentLen int, goSyntax bool, e
 				return false, true
 			}
 			*estBytes += kLen
-			c, ex := inspectContainerRec(elem, depth+1, maxBytes, indentLen, goSyntax, estBytes, inStack, memo)
+			c, ex := inspectContainerRec(elem, depth+1, maxBytes, indentLen, goSyntax, estBytes, nonJSON, inStack, memo)
 			if c || ex {
 				return c, ex
 			}
@@ -381,7 +385,7 @@ func inspectContainerRec(v any, depth, maxBytes, indentLen int, goSyntax bool, e
 // validateContainer rejects both reference cycles and containers whose expanded
 // serialization would exceed maxBytes (such as exponential DAGs).
 func validateContainer(label string, v any, maxBytes, indentLen int) error {
-	_, cyclic, exceeds := inspectContainerSize(v, maxBytes, indentLen, false)
+	_, cyclic, exceeds, _ := inspectContainerSize(v, maxBytes, indentLen, false)
 	if cyclic {
 		return fmt.Errorf("%s contains cyclic container", label)
 	}
@@ -537,6 +541,7 @@ func convUsedFmtArgsBounded(fnName string, args []any, used []bool, maxBytes int
 	// within the shared cumulative budget BEFORE calling json.Marshal.
 	remaining := maxBytes
 	hasContainer := false
+	var skipMarshal []bool
 	for i := range args {
 		switch v := args[i].(type) {
 		case map[string]any, []any:
@@ -544,12 +549,18 @@ func convUsedFmtArgsBounded(fnName string, args []any, used []bool, maxBytes int
 			if i >= len(used) || !used[i] {
 				continue
 			}
-			sz, cyclic, exceeds := inspectContainerSize(v, remaining, 0, false)
+			sz, cyclic, exceeds, nonJSON := inspectContainerSize(v, remaining, 0, false)
 			if cyclic {
 				return nil, fmt.Errorf("%s argument contains cyclic container", fnName)
 			}
 			if exceeds || sz > remaining {
 				return nil, fmt.Errorf("%s output exceeds max size %d bytes", fnName, maxBytes)
+			}
+			if nonJSON {
+				if skipMarshal == nil {
+					skipMarshal = make([]bool, len(args))
+				}
+				skipMarshal[i] = true
 			}
 			remaining -= sz
 		}
@@ -569,6 +580,11 @@ func convUsedFmtArgsBounded(fnName string, args []any, used []bool, maxBytes int
 			if i >= len(used) || !used[i] {
 				// Unreferenced container: substitute nil so fmt.Sprintf never touches it.
 				newArgs[i] = nil
+				continue
+			}
+			if skipMarshal != nil && skipMarshal[i] {
+				// Contains NaN/Inf: json.Marshal is guaranteed to fail, so skip
+				// allocating an intermediate buffer and keep the raw container.
 				continue
 			}
 			var key containerPtr
@@ -874,6 +890,211 @@ func estimateIntFmtLen(n int64, verb rune, prec int, precPresent, sharp, alwaysS
 	return est
 }
 
+func estimateStringFmtLen(s string, verb rune, wid, prec int, precPresent, sharp, plus, space bool, rem int) (int, bool) {
+	var argEst int
+	switch verb {
+	case 'T':
+		argEst = 6 // "string"
+	case 's':
+		argEst = len(s)
+		if precPresent && prec < argEst {
+			argEst = prec
+		}
+	case 'v':
+		if sharp {
+			argEst = quotedLenBounded(s, false, rem)
+		} else {
+			argEst = len(s)
+		}
+	case 'q':
+		trunc := s
+		if precPresent {
+			if prec == 0 {
+				trunc = ""
+			} else if len(trunc) > prec*utf8.UTFMax {
+				count := 0
+				for idx := range trunc {
+					if count == prec {
+						trunc = trunc[:idx]
+						break
+					}
+					count++
+				}
+			}
+		}
+		if sharp && !plus && strconv.CanBackquote(trunc) {
+			argEst = len(trunc) + 2
+		} else {
+			argEst = quotedLenBounded(trunc, plus, rem)
+		}
+	case 'x', 'X':
+		n := len(s)
+		if precPresent && prec < n {
+			n = prec
+		}
+		mult := 2
+		extra := 0
+		if sharp && space {
+			mult = 5 // "0xXX " per byte
+		} else if space {
+			mult = 3 // "XX " per byte
+		} else if sharp && n > 0 {
+			extra = 2 // "0x" prefix
+		}
+		if extra > rem || n > (rem-extra)/mult {
+			return 0, false
+		}
+		argEst = n*mult + extra
+	default:
+		// Bad verb on string (including %p) prints %!x(string=...).
+		if len(s) > rem-12 {
+			return 0, false
+		}
+		argEst = len(s) + 12
+	}
+	if wid > argEst {
+		argEst = wid
+	}
+	if argEst > rem {
+		return 0, false
+	}
+	return argEst, true
+}
+
+// estimateFmtContainerSize bounds the output size of Go fmt.Sprintf formatting
+// a raw []any or map[string]any (fallback when json.Marshal failed, e.g., NaN/Inf).
+// Go's fmt applies width, precision, and flags recursively to every leaf element
+// and map key; memoization ensures exponential DAGs reject in O(unique nodes).
+func estimateFmtContainerSize(v any, verb rune, wid, prec int, precPresent, sharp, plus, space bool, maxBytes int) (size int, cyclic, exceedsBudget bool) {
+	inStack := make(map[containerPtr]bool, 4)
+	memo := make(map[containerPtr]int, 4)
+	estBytes := 0
+	cyclic, exceedsBudget = estimateFmtContainerRec(v, 0, verb, wid, prec, precPresent, sharp, plus, space, maxBytes, &estBytes, inStack, memo)
+	return estBytes, cyclic, exceedsBudget
+}
+
+func estimateFmtContainerRec(v any, depth int, verb rune, wid, prec int, precPresent, sharp, plus, space bool, maxBytes int, estBytes *int, inStack map[containerPtr]bool, memo map[containerPtr]int) (cyclic, exceedsBudget bool) {
+	rem := maxBytes - *estBytes
+	switch x := v.(type) {
+	case string:
+		delta, ok := estimateStringFmtLen(x, verb, wid, prec, precPresent, sharp, plus, space, rem)
+		if !ok {
+			return false, true
+		}
+		*estBytes += delta
+		return false, false
+	case []any:
+		overhead := 2 // []
+		sepLen := 1   // ' '
+		if sharp && verb == 'v' {
+			overhead = 16 // []interface {}{}
+			sepLen = 2    // ", "
+		}
+		if len(x) == 0 {
+			if overhead > rem {
+				return false, true
+			}
+			*estBytes += overhead
+			return false, false
+		}
+		if depth >= maxContainerInspectDepth {
+			return false, true
+		}
+		key := containerPtr{ptr: reflect.ValueOf(x).Pointer(), length: len(x), isMap: false}
+		if key.ptr != 0 {
+			if inStack[key] {
+				return true, false
+			}
+			if cached, ok := memo[key]; ok {
+				if cached > rem {
+					return false, true
+				}
+				*estBytes += cached
+				return false, false
+			}
+			inStack[key] = true
+			defer delete(inStack, key)
+		}
+		startBytes := *estBytes
+		if overhead > rem || (len(x)-1) > (rem-overhead)/sepLen {
+			return false, true
+		}
+		*estBytes += overhead + (len(x)-1)*sepLen
+		for _, elem := range x {
+			c, ex := estimateFmtContainerRec(elem, depth+1, verb, wid, prec, precPresent, sharp, plus, space, maxBytes, estBytes, inStack, memo)
+			if c || ex {
+				return c, ex
+			}
+		}
+		if key.ptr != 0 {
+			memo[key] = *estBytes - startBytes
+		}
+		return false, false
+	case map[string]any:
+		overhead := 5 // map[]
+		entrySep := 2 // ':' and ' '
+		if sharp && verb == 'v' {
+			overhead = 25 // map[string]interface {}{}
+			entrySep = 3  // ':' and ", "
+		}
+		if len(x) == 0 {
+			if overhead > rem {
+				return false, true
+			}
+			*estBytes += overhead
+			return false, false
+		}
+		if depth >= maxContainerInspectDepth {
+			return false, true
+		}
+		key := containerPtr{ptr: reflect.ValueOf(x).Pointer(), isMap: true}
+		if key.ptr != 0 {
+			if inStack[key] {
+				return true, false
+			}
+			if cached, ok := memo[key]; ok {
+				if cached > rem {
+					return false, true
+				}
+				*estBytes += cached
+				return false, false
+			}
+			inStack[key] = true
+			defer delete(inStack, key)
+		}
+		startBytes := *estBytes
+		if overhead > rem || len(x) > (rem-overhead)/entrySep {
+			return false, true
+		}
+		*estBytes += overhead + len(x)*entrySep
+		for k, elem := range x {
+			kEst, ok := estimateStringFmtLen(k, verb, wid, prec, precPresent, sharp, plus, space, maxBytes-*estBytes)
+			if !ok {
+				return false, true
+			}
+			*estBytes += kEst
+			c, ex := estimateFmtContainerRec(elem, depth+1, verb, wid, prec, precPresent, sharp, plus, space, maxBytes, estBytes, inStack, memo)
+			if c || ex {
+				return c, ex
+			}
+		}
+		if key.ptr != 0 {
+			memo[key] = *estBytes - startBytes
+		}
+		return false, false
+	default:
+		leafEst := estimateScalarFmtLen(v, verb, prec, precPresent, sharp, plus, space)
+		if wid > leafEst {
+			leafEst = wid
+		}
+		if leafEst > rem {
+			return false, true
+		}
+		*estBytes += leafEst
+		return false, false
+	}
+}
+
 // validateFmtSpec mirrors Go fmt.pp.doPrintf to reject giant literal/dynamic
 // widths and precisions, cumulative width/precision bombs, argument-reuse
 // amplification, %q/%x/%# x/%f expansion bombs, and oversized extra/missing
@@ -1042,72 +1263,17 @@ func validateFmtSpec(fnName, format string, args []any) error {
 
 			verbEst := wid
 			if s, ok := arg.(string); ok {
-				var argEst int
-				switch verb {
-				case 'T':
-					argEst = 6 // "string"
-				case 's':
-					argEst = len(s)
-					if precPresent && prec < argEst {
-						argEst = prec
-					}
-				case 'v':
-					if sharp {
-						argEst = quotedLenBounded(s, false, maxFmtOutputBytes-estBytes)
-					} else {
-						argEst = len(s)
-					}
-				case 'q':
-					trunc := s
-					if precPresent {
-						if prec == 0 {
-							trunc = ""
-						} else if len(trunc) > prec*utf8.UTFMax {
-							count := 0
-							for idx := range trunc {
-								if count == prec {
-									trunc = trunc[:idx]
-									break
-								}
-								count++
-							}
-						}
-					}
-					if sharp && !plus && strconv.CanBackquote(trunc) {
-						argEst = len(trunc) + 2
-					} else {
-						argEst = quotedLenBounded(trunc, plus, maxFmtOutputBytes-estBytes)
-					}
-				case 'x', 'X':
-					n := len(s)
-					if precPresent && prec < n {
-						n = prec
-					}
-					mult := 2
-					extra := 0
-					if sharp && space {
-						mult = 5 // "0xXX " per byte
-					} else if space {
-						mult = 3 // "XX " per byte
-					} else if sharp && n > 0 {
-						extra = 2 // "0x" prefix
-					}
-					rem := maxFmtOutputBytes - estBytes
-					if extra > rem || n > (rem-extra)/mult {
-						return fmt.Errorf("%s output exceeds max size %d bytes", fnName, maxFmtOutputBytes)
-					}
-					argEst = n*mult + extra
-				default:
-					// Bad verb on string (including %p) prints %!x(string=...).
-					argEst = len(s) + 12
+				argEst, within := estimateStringFmtLen(s, verb, wid, prec, precPresent, sharp, plus, space, maxFmtOutputBytes-estBytes)
+				if !within {
+					return fmt.Errorf("%s output exceeds max size %d bytes", fnName, maxFmtOutputBytes)
 				}
-				if argEst > verbEst {
-					verbEst = argEst
-				}
+				verbEst = argEst
 			} else {
 				switch arg.(type) {
 				case map[string]any, []any:
 					// Fallback container when json.Marshal failed (e.g., NaN/Inf).
+					// Go fmt propagates verb, width, precision, and flags to every
+					// leaf element and map key.
 					if verb == 'T' {
 						if 24 > verbEst {
 							verbEst = 24
@@ -1117,8 +1283,7 @@ func validateFmtSpec(fnName, format string, args []any) error {
 							verbEst = 18
 						}
 					} else {
-						goSyntax := sharp || verb == 'q'
-						sz, cyc, ex := inspectContainerSize(arg, maxFmtOutputBytes-estBytes, 0, goSyntax)
+						sz, cyc, ex := estimateFmtContainerSize(arg, verb, wid, prec, precPresent, sharp, plus, space, maxFmtOutputBytes-estBytes)
 						if cyc {
 							return fmt.Errorf("%s argument contains cyclic container", fnName)
 						}
@@ -1157,7 +1322,7 @@ func validateFmtSpec(fnName, format string, args []any) error {
 				}
 				delta = len(ex) + 10
 			case map[string]any, []any:
-				sz, cyc, over := inspectContainerSize(ex, maxFmtOutputBytes-estBytes-26, 0, false)
+				sz, cyc, over := estimateFmtContainerSize(ex, 'v', 0, 0, false, false, false, false, maxFmtOutputBytes-estBytes-26)
 				if cyc {
 					return fmt.Errorf("%s argument contains cyclic container", fnName)
 				}
