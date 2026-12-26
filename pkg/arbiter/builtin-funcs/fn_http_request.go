@@ -75,6 +75,16 @@ func FnHTTPRequest(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	if err != nil {
 		return err
 	}
+	switch b := body.(type) {
+	case string:
+		if len(b) > maxFmtOutputBytes {
+			return runtimev2.NewRunError(ctx, fmt.Sprintf("http_request body exceeds max size %d bytes", maxFmtOutputBytes), expr.NamePos)
+		}
+	case map[string]any, []any:
+		if vErr := validateContainer("http_request body", b, maxFmtOutputBytes, 0); vErr != nil {
+			return runtimev2.NewRunError(ctx, vErr.Error(), expr.NamePos)
+		}
+	}
 	headers, err := runtimev2.GetParamMap(ctx, expr, FnHTTPRequestDesc.Params, 3)
 	if err != nil {
 		return err

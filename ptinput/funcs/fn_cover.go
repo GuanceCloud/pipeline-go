@@ -112,6 +112,19 @@ func Cover(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
+	masked, ok := coverString(cont, start, end)
+	if !ok {
+		l.Debug("invalid cover range")
+		return nil
+	}
+
+	_ = addKey2PtWithVal(ctx.InData(), key, masked,
+		ast.String, ptinput.KindPtDefault)
+
+	return nil
+}
+
+func coverString(cont string, start, end int) (string, bool) {
 	ascii := true
 	for i := 0; i < len(cont); i++ {
 		if cont[i] >= utf8.RuneSelf {
@@ -140,9 +153,7 @@ func Cover(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	// unreasonable subscript
 	if start > end {
-		l.Debug("invalid cover range")
-		return nil
-		// return runtime.NewRunError(ctx, "invalid cover range", funcExpr.Param[1].StartPos())
+		return "", false
 	}
 
 	lo := start - 1
@@ -154,10 +165,10 @@ func Cover(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		hi = runeCount
 	}
 
-	var masked string
 	if lo >= hi {
-		masked = cont
-	} else if ascii {
+		return cont, true
+	}
+	if ascii {
 		var b strings.Builder
 		b.Grow(len(cont))
 		b.WriteString(cont[:lo])
@@ -165,38 +176,33 @@ func Cover(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			b.WriteByte('*')
 		}
 		b.WriteString(cont[hi:])
-		masked = b.String()
-	} else {
-		var b strings.Builder
-		b.Grow(len(cont))
-		runeIdx := 0
-		bytePos := 0
-		for bytePos < len(cont) && runeIdx < lo {
-			_, size := utf8.DecodeRuneInString(cont[bytePos:])
-			bytePos += size
-			runeIdx++
-		}
-		if bytePos > 0 {
-			b.WriteString(cont[:bytePos])
-		}
-		for bytePos < len(cont) && runeIdx < hi {
-			r, size := utf8.DecodeRuneInString(cont[bytePos:])
-			if r >= utf8.RuneSelf && unicode.Is(unicode.Han, r) {
-				b.WriteString("＊")
-			} else {
-				b.WriteByte('*')
-			}
-			bytePos += size
-			runeIdx++
-		}
-		if bytePos < len(cont) {
-			b.WriteString(cont[bytePos:])
-		}
-		masked = b.String()
+		return b.String(), true
 	}
 
-	_ = addKey2PtWithVal(ctx.InData(), key, masked,
-		ast.String, ptinput.KindPtDefault)
-
-	return nil
+	var b strings.Builder
+	b.Grow(len(cont))
+	runeIdx := 0
+	bytePos := 0
+	for bytePos < len(cont) && runeIdx < lo {
+		_, size := utf8.DecodeRuneInString(cont[bytePos:])
+		bytePos += size
+		runeIdx++
+	}
+	if bytePos > 0 {
+		b.WriteString(cont[:bytePos])
+	}
+	for bytePos < len(cont) && runeIdx < hi {
+		r, size := utf8.DecodeRuneInString(cont[bytePos:])
+		if r >= utf8.RuneSelf && unicode.Is(unicode.Han, r) {
+			b.WriteString("＊")
+		} else {
+			b.WriteByte('*')
+		}
+		bytePos += size
+		runeIdx++
+	}
+	if bytePos < len(cont) {
+		b.WriteString(cont[bytePos:])
+	}
+	return b.String(), true
 }

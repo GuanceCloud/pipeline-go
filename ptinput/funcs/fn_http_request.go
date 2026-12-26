@@ -15,8 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/goccy/go-json"
-
 	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
@@ -44,7 +42,22 @@ func isInternalIP(ip net.IP) bool {
 		ip.IsPrivate() ||
 		ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
 		ip.IsUnspecified()
+}
+
+func normalizeFilterHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
+func hostInWhitelist(host string, hostWhite []string) bool {
+	norm := normalizeFilterHost(host)
+	for _, allowed := range hostWhite {
+		if norm == normalizeFilterHost(allowed) {
+			return true
+		}
+	}
+	return false
 }
 
 // policyDialContext enforces gNetFilterPolicy on the exact IP dialed,
@@ -60,10 +73,8 @@ func policyDialContext(ctx context.Context, network, addr string) (net.Conn, err
 		return nil, err
 	}
 
-	for _, allowed := range policy.hostWhitelist {
-		if host == allowed {
-			return baseDialer.DialContext(ctx, network, addr)
-		}
+	if hostInWhitelist(host, policy.hostWhitelist) {
+		return baseDialer.DialContext(ctx, network, addr)
 	}
 
 	var ips []net.IP
@@ -166,10 +177,8 @@ func requestURLBlocked(target string) bool {
 
 func filterHost(host string, disableInternal bool, cidrsWhite, hostWhite []string, lookup func(string) ([]net.IP, error)) bool {
 	// host whitelist
-	for i := range hostWhite {
-		if host == hostWhite[i] {
-			return false
-		}
+	if hostInWhitelist(host, hostWhite) {
+		return false
 	}
 
 	var ips []net.IP
@@ -250,6 +259,9 @@ func HTTPRequestChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.Pl
 }
 
 func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 2 {
+		return runtime.NewRunError(ctx, "func http_request expects at least 2 args", funcExpr.NamePos)
+	}
 	// Acquire params
 	method, methodType, err := runtime.RunStmt(ctx, funcExpr.Param[0])
 	if err != nil {
@@ -259,8 +271,13 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return runtime.NewRunError(ctx, "param data type expect string",
 			funcExpr.Param[0].StartPos())
 	}
+	methodStr, ok := method.(string)
+	if !ok {
+		return runtime.NewRunError(ctx, "param data type expect string",
+			funcExpr.Param[0].StartPos())
+	}
 
-	url, urlType, err := runtime.RunStmt(ctx, funcExpr.Param[1])
+	urlVal, urlType, err := runtime.RunStmt(ctx, funcExpr.Param[1])
 	if err != nil {
 		return err
 	}
@@ -268,9 +285,14 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return runtime.NewRunError(ctx, "param data type expect string",
 			funcExpr.Param[1].StartPos())
 	}
+	urlStr, ok := urlVal.(string)
+	if !ok {
+		return runtime.NewRunError(ctx, "param data type expect string",
+			funcExpr.Param[1].StartPos())
+	}
 
 	var prefix string
-	if funcExpr.Param[4] != nil {
+	if len(funcExpr.Param) > 4 && funcExpr.Param[4] != nil {
 		prefixVal, prefixType, errP := runtime.RunStmt(ctx, funcExpr.Param[4])
 		if errP != nil {
 			return errP
@@ -279,16 +301,16 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			return runtime.NewRunError(ctx, "param data type expect string",
 				funcExpr.Param[4].StartPos())
 		}
-		prefix = prefixVal.(string)
+		prefix, _ = prefixVal.(string)
 	}
 
-	if requestURLBlocked(url.(string)) {
+	if requestURLBlocked(urlStr) {
 		ctx.Regs.ReturnAppend(nil, ast.Nil)
 		return nil
 	}
 
 	var headers any
-	if funcExpr.Param[2] != nil {
+	if len(funcExpr.Param) > 2 && funcExpr.Param[2] != nil {
 		var headersType ast.DType
 		headers, headersType, err = runtime.RunStmt(ctx, funcExpr.Param[2])
 		if err != nil {
@@ -301,10 +323,14 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	var reqBody io.Reader
-	if funcExpr.Param[3] != nil {
+	if len(funcExpr.Param) > 3 && funcExpr.Param[3] != nil {
 		val, _, err := runtime.RunStmt(ctx, funcExpr.Param[3])
 		if err != nil {
 			return err
+		}
+		if errB := checkCompositeBounds(val, maxStrfmtArgDepth, maxStrfmtArgNodes, int(defaultMaxHTTPReqBodySize)); errB != nil {
+			return runtime.NewRunError(ctx, fmt.Sprintf("http_request body invalid: %s", errB.Error()),
+				funcExpr.Param[3].StartPos())
 		}
 		reqBody = buildBody(val)
 	}
@@ -328,13 +354,13 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		},
 	}
 
-	req, errR := http.NewRequestWithContext(reqCtx, method.(string), url.(string), reqBody)
+	req, errR := http.NewRequestWithContext(reqCtx, methodStr, urlStr, reqBody)
 	if errR != nil {
 		ctx.Regs.ReturnAppend(nil, ast.Nil)
 		return nil
 	}
-	if headers != nil {
-		for k, v := range headers.(map[string]any) {
+	if hm, ok := headers.(map[string]any); ok {
+		for k, v := range hm {
 			if v, ok := v.(string); ok {
 				req.Header.Set(k, v)
 			}
@@ -423,12 +449,12 @@ func buildBody(val any) io.Reader {
 	case string:
 		return strings.NewReader(val)
 	case []any:
-		if val, err := json.Marshal(val); err == nil {
-			return bytes.NewReader(val)
+		if b, err := boundedJSONMarshal(val, int(defaultMaxHTTPReqBodySize)); err == nil {
+			return bytes.NewReader(b)
 		}
 	case map[string]any:
-		if val, err := json.Marshal(val); err == nil {
-			return bytes.NewReader(val)
+		if b, err := boundedJSONMarshal(val, int(defaultMaxHTTPReqBodySize)); err == nil {
+			return bytes.NewReader(b)
 		}
 	case float64:
 		return strings.NewReader(strconv.FormatFloat(val, 'f', -1, 64))

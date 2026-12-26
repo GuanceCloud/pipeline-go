@@ -11,7 +11,6 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
-	"github.com/tidwall/gjson"
 )
 
 func ValidJSONChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
@@ -23,6 +22,10 @@ func ValidJSONChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlEr
 }
 
 func ValidJSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) != 1 {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"func %s expects 1 arg", funcExpr.Name), funcExpr.NamePos)
+	}
 	val, _, err := runtime.RunStmt(ctx, funcExpr.Param[0])
 	if err != nil {
 		return err
@@ -30,7 +33,7 @@ func ValidJSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	if val != nil {
 		if v, ok := val.(string); ok {
-			valid := gjson.Valid(v)
+			valid := safeJSONValid(v)
 			ctx.Regs.ReturnAppend(valid, ast.Bool)
 			return nil
 		}

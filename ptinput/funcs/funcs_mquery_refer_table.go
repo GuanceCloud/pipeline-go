@@ -69,6 +69,9 @@ func MQueryReferTableChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errcha
 }
 
 func MQueryReferTableMulti(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 3 {
+		return runtime.NewRunError(ctx, "func mquery_refer_table expects 3 args", funcExpr.NamePos)
+	}
 	var tableName string
 
 	tname, dtype, err := runtime.RunStmt(ctx, funcExpr.Param[0])
@@ -80,7 +83,12 @@ func MQueryReferTableMulti(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.
 			funcExpr.Param[0].StartPos())
 	}
 
-	tableName = tname.(string)
+	var ok bool
+	tableName, ok = tname.(string)
+	if !ok {
+		return runtime.NewRunError(ctx, "param expect string",
+			funcExpr.Param[0].StartPos())
+	}
 
 	var colName []string
 
@@ -124,6 +132,9 @@ func MQueryReferTableMulti(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.
 				err := fmt.Errorf("unsupported column name value type %s", val.DType)
 				l.Error(err)
 				return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[1].StartPos())
+			}
+			if len(cols) > maxReferTableQueryCols {
+				return runtime.NewRunError(ctx, fmt.Sprintf("mquery_refer_table column count exceeds max %d", maxReferTableQueryCols), funcExpr.Param[1].StartPos())
 			}
 			for _, col := range cols {
 				colStr, ok := col.(string)

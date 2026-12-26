@@ -6,12 +6,71 @@
 package funcs
 
 import (
+	"fmt"
 	"regexp"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
+
+const (
+	maxMatchCount       = 10000
+	maxMatchTotalCells  = 100000
+	maxMatchOutputBytes = 16 << 20 // 16 MiB total captured bytes
+)
+
+// boundedMatchSubmatch runs re.FindAllStringSubmatch while bounding match
+// count, total submatch cells, and total matched byte volume before unbounded
+// allocations occur (e.g., zero-width regexes on multi-MiB inputs).
+func boundedMatchSubmatch(re *regexp.Regexp, val string, n int64) ([][]string, error) {
+	if n == 0 {
+		return nil, nil
+	}
+
+	numGroups := re.NumSubexp() + 1
+	if numGroups <= 0 {
+		numGroups = 1
+	}
+	hardCap := maxMatchCount
+	if cellCap := maxMatchTotalCells / numGroups; cellCap < hardCap {
+		hardCap = cellCap
+	}
+
+	if hardCap == 0 {
+		matches := re.FindAllStringSubmatch(val, 1)
+		if len(matches) > 0 {
+			return nil, fmt.Errorf("match total submatch count exceeds max limit %d", maxMatchTotalCells)
+		}
+		return nil, nil
+	}
+
+	var probeN int
+	if n < 0 || n > int64(hardCap) {
+		probeN = hardCap + 1
+	} else {
+		probeN = int(n)
+	}
+
+	matches := re.FindAllStringSubmatch(val, probeN)
+	if len(matches) > maxMatchCount {
+		return nil, fmt.Errorf("match count exceeds max limit %d", maxMatchCount)
+	}
+	if len(matches) > hardCap {
+		return nil, fmt.Errorf("match total submatch count exceeds max limit %d", maxMatchTotalCells)
+	}
+
+	totalBytes := 0
+	for _, row := range matches {
+		for _, s := range row {
+			if len(s) > maxMatchOutputBytes-totalBytes {
+				return nil, fmt.Errorf("match output exceeds max size %d bytes", maxMatchOutputBytes)
+			}
+			totalBytes += len(s)
+		}
+	}
+	return matches, nil
+}
 
 var FnMatchDesc = runtimev2.FnDesc{
 	Name: "match",
@@ -89,14 +148,20 @@ func FnMatch(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		re = r
 	}
 
+	r, matchErr := boundedMatchSubmatch(re, val, n)
+	if matchErr != nil {
+		return runtimev2.NewRunError(ctx, matchErr.Error(), funcExpr.NamePos)
+	}
+
 	var result []any
-	if r := re.FindAllStringSubmatch(val, int(n)); len(r) > 0 {
+	if len(r) > 0 {
+		result = make([]any, len(r))
 		for i := range r {
 			rLi := make([]any, len(r[i]))
 			for j := range r[i] {
 				rLi[j] = r[i][j]
 			}
-			result = append(result, rLi)
+			result[i] = rLi
 		}
 	}
 

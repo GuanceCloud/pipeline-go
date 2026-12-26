@@ -48,7 +48,7 @@ func (p *JSONPlan) Extract(doc string, dst []JSONPlanResult) error {
 	if len(dst) < len(p.paths) {
 		return fmt.Errorf("json plan dst len %d < %d", len(dst), len(p.paths))
 	}
-	if !gjson.Valid(doc) {
+	if !safeJSONValid(doc) {
 		return fmt.Errorf("invalid json")
 	}
 

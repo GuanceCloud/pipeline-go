@@ -16,10 +16,23 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
 
+const maxSQLCoverInputBytes = 4 << 20 // 4 MiB SQL input cap
+
 var sqlObfuscatorPool = sync.Pool{
 	New: func() any {
 		return obfuscate.NewObfuscator(obfuscate.Config{})
 	},
+}
+
+func sqlCoverBounded(val string) (string, bool, error) {
+	if len(val) > maxSQLCoverInputBytes {
+		return "", false, fmt.Errorf("sql_cover input exceeds max size %d bytes", maxSQLCoverInputBytes)
+	}
+	v, err := obfuscatedResource("sql", val)
+	if err != nil {
+		return "", false, nil
+	}
+	return v, true, nil
 }
 
 var FnSQLCoverDesc = runtimev2.FnDesc{
@@ -54,18 +67,14 @@ func FnSQLCover(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	if v, errObfuscate := obfuscatedResource("sql", val); errObfuscate != nil {
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: "", T: ast.String},
-			runtimev2.V{V: false, T: ast.Bool},
-		)
-		return nil
-	} else {
-		ctx.Regs.ReturnAppend(
-			runtimev2.V{V: v, T: ast.String},
-			runtimev2.V{V: true, T: ast.Bool},
-		)
+	v, ok, capErr := sqlCoverBounded(val)
+	if capErr != nil {
+		return runtimev2.NewRunError(ctx, capErr.Error(), funcExpr.NamePos)
 	}
+	ctx.Regs.ReturnAppend(
+		runtimev2.V{V: v, T: ast.String},
+		runtimev2.V{V: ok, T: ast.Bool},
+	)
 	return nil
 }
 
@@ -86,8 +95,7 @@ func obfuscatedResource(typ, resource string) (string, error) {
 	}
 	oq, err := o.ObfuscateSQLString(resource)
 	if err != nil {
-		err = fmt.Errorf("error obfuscating stats group resource %q: %w", resource, err)
-		return "", err
+		return "", fmt.Errorf("error obfuscating sql resource: %w", err)
 	}
 	return oq.Query, nil
 }

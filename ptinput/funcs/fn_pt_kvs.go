@@ -571,9 +571,12 @@ func ptKvsPatternMatchersFromListLiteral(node *ast.Node) ([]*regexp.Regexp, erro
 }
 
 func ptKvsCompilePatterns(patterns []string) ([]*regexp.Regexp, bool, error) {
+	if len(patterns) > maxWildcardPatternCount {
+		return nil, true, fmt.Errorf("key_patterns count %d exceeds max %d", len(patterns), maxWildcardPatternCount)
+	}
 	matchers := make([]*regexp.Regexp, 0, len(patterns))
 	for _, pattern := range patterns {
-		re, err := regexp.Compile("^" + ptKvsWildcardToRegexp(pattern) + "$")
+		re, err := compileWildcardPatternCached(pattern)
 		if err != nil {
 			return nil, true, err
 		}
@@ -596,13 +599,19 @@ func ptKvsKeyMatched(key string, exactKeys map[string]struct{}, patterns []*rege
 
 func ptKvsWildcardToRegexp(pattern string) string {
 	var b strings.Builder
+	prevStar := false
 	for _, r := range pattern {
 		switch r {
 		case '*':
-			b.WriteString(".*")
+			if !prevStar {
+				b.WriteString(".*")
+				prevStar = true
+			}
 		case '?':
+			prevStar = false
 			b.WriteByte('.')
 		default:
+			prevStar = false
 			b.WriteString(regexp.QuoteMeta(string(r)))
 		}
 	}
@@ -631,7 +640,11 @@ func ptKvsKeys(ctx *runtime.Task, funcExpr *ast.CallExpr, vals ...any) *errchain
 }
 
 func ptKvsKeyList(pt ptinput.PlInputPt, tags, fields bool) []any {
-	kvs := pt.Point().KVs()
+	rawPt := pt.Point()
+	if rawPt == nil {
+		return []any{}
+	}
+	kvs := rawPt.KVs()
 	keyList := make([]any, 0, len(kvs))
 	for _, kv := range kvs {
 		if includePtKvsKey(kv, tags, fields) {

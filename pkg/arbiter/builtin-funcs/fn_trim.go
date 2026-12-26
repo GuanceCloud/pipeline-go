@@ -7,6 +7,7 @@ package funcs
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
@@ -47,14 +48,68 @@ func FnTrimCheck(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError 
 	return runtimev2.CheckPassParam(ctx, funcExpr, FnTrimDesc.Params)
 }
 
-var spaceCut = func() string {
-	s := []rune{'\t', '\n', '\v', '\f', '\r', ' ', 0x85, 0xA0}
-	var str string
-	for _, v := range s {
-		str += string(v)
+func isDefaultTrimSpace(r rune) bool {
+	return r == ' ' || (r >= '\t' && r <= '\r') || r == 0x85 || r == 0xA0
+}
+
+func trimDefaultLeft(s string) string {
+	for len(s) > 0 {
+		b := s[0]
+		if b < utf8.RuneSelf {
+			if b != ' ' && (b < '\t' || b > '\r') {
+				return s
+			}
+			s = s[1:]
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s)
+		if !isDefaultTrimSpace(r) {
+			return s
+		}
+		s = s[size:]
 	}
-	return str
-}()
+	return s
+}
+
+func trimDefaultRight(s string) string {
+	for len(s) > 0 {
+		b := s[len(s)-1]
+		if b < utf8.RuneSelf {
+			if b != ' ' && (b < '\t' || b > '\r') {
+				return s
+			}
+			s = s[:len(s)-1]
+			continue
+		}
+		r, size := utf8.DecodeLastRuneInString(s)
+		if !isDefaultTrimSpace(r) {
+			return s
+		}
+		s = s[:len(s)-size]
+	}
+	return s
+}
+
+func trimString(val, cutset string, side int64) string {
+	if cutset == "" {
+		switch side {
+		case 1:
+			return trimDefaultLeft(val)
+		case 2:
+			return trimDefaultRight(val)
+		default:
+			return trimDefaultRight(trimDefaultLeft(val))
+		}
+	}
+	switch side {
+	case 1:
+		return strings.TrimLeft(val, cutset)
+	case 2:
+		return strings.TrimRight(val, cutset)
+	default:
+		return strings.Trim(val, cutset)
+	}
+}
 
 func FnTrim(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	val, err := runtimev2.GetParamString(ctx, funcExpr, FnTrimDesc.Params, 0)
@@ -67,23 +122,12 @@ func FnTrim(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	if cutset == "" {
-		cutset = spaceCut
-	}
-
 	side, err := runtimev2.GetParamInt(ctx, funcExpr, FnTrimDesc.Params, 2)
 	if err != nil {
 		return err
 	}
 
-	switch side {
-	case 1:
-		val = strings.TrimLeft(val, cutset)
-	case 2:
-		val = strings.TrimRight(val, cutset)
-	default:
-		val = strings.Trim(val, cutset)
-	}
+	val = trimString(val, cutset, side)
 
 	ctx.Regs.ReturnAppend(
 		runtimev2.V{V: val, T: ast.String},

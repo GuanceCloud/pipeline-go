@@ -47,9 +47,16 @@ func CreatePointChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.Pl
 }
 
 func CreatePoint(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 3 {
+		return runtime.NewRunError(ctx, "func create_point expects at least 3 args", funcExpr.NamePos)
+	}
 	ptIn, errg := getPoint(ctx.InData())
 	if errg != nil {
 		return nil
+	}
+	if len(ptIn.GetSubPoint()) >= maxSubPointsPerPoint {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"create_point sub-point count exceeds max limit %d", maxSubPointsPerPoint), funcExpr.NamePos)
 	}
 
 	var ptName string
@@ -123,7 +130,8 @@ func CreatePoint(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	var ptTime time.Time
-	if arg := funcExpr.Param[3]; arg != nil {
+	if len(funcExpr.Param) > 3 && funcExpr.Param[3] != nil {
+		arg := funcExpr.Param[3]
 		if pTS, _, err := runtime.RunStmt(ctx, arg); err != nil {
 			return err
 		} else if pTS != nil {
@@ -139,7 +147,8 @@ func CreatePoint(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		}
 	}
 
-	if arg := funcExpr.Param[4]; arg != nil {
+	if len(funcExpr.Param) > 4 && funcExpr.Param[4] != nil {
+		arg := funcExpr.Param[4]
 		if catName, _, err := runtime.RunStmt(ctx, arg); err != nil {
 			return err
 		} else if catName != nil {
@@ -170,7 +179,7 @@ func CreatePoint(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			plpt.SetPtWinPool(wp.GetPtWinPool())
 		}
 	}
-	if arg := funcExpr.Param[5]; arg != nil {
+	if len(funcExpr.Param) > 5 && funcExpr.Param[5] != nil {
 		if refCall, ok := funcExpr.PrivateData.(*ast.CallExpr); ok {
 			if srcipt, ok := refCall.PrivateData.(*runtime.Script); ok {
 				if err := srcipt.Run(plpt, ctx.Signal()); err != nil {

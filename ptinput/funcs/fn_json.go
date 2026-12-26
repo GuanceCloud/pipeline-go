@@ -250,6 +250,12 @@ func compileJSONCallData(funcExpr *ast.CallExpr) *compiledJSONCall {
 }
 
 func GsonGet(s string, node *ast.Node, deleteAfter bool) (any, string, error) {
+	if len(s) > maxJSONInputBytes {
+		return "", "", fmt.Errorf("json input exceeds max size %d bytes", maxJSONInputBytes)
+	}
+	if !checkJSONDepth(s, maxJSONNestingDepth) {
+		return "", "", fmt.Errorf("json input exceeds max nesting depth %d", maxJSONNestingDepth)
+	}
 	var m any
 
 	err := json.Unmarshal([]byte(s), &m)
@@ -274,7 +280,7 @@ func GsonGet(s string, node *ast.Node, deleteAfter bool) (any, string, error) {
 }
 
 func GJSONGet(s string, node *ast.Node, compiled *compiledGJSONPath) (any, ast.DType, error) {
-	if !gjson.Valid(s) {
+	if !safeJSONValid(s) {
 		return nil, ast.Invalid, fmt.Errorf("invalid json")
 	}
 
@@ -295,7 +301,7 @@ func GJSONGet(s string, node *ast.Node, compiled *compiledGJSONPath) (any, ast.D
 }
 
 func gjsonGetForPt(s string, node *ast.Node, compiled *compiledGJSONPath) (any, ast.DType, error) {
-	if !gjson.Valid(s) {
+	if !safeJSONValid(s) {
 		return nil, ast.Invalid, fmt.Errorf("invalid json")
 	}
 

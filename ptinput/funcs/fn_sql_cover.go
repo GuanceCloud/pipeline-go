@@ -50,6 +50,10 @@ func SQLCover(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		l.Debugf("key `%v' not exist, ignored", key)
 		return nil //nolint:nilerr
 	}
+	if len(cont) > maxSQLCoverInputBytes {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"sql_cover input exceeds max size %d bytes", maxSQLCoverInputBytes), funcExpr.NamePos)
+	}
 
 	Type := "sql"
 

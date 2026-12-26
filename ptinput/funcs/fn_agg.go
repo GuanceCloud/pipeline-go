@@ -16,6 +16,8 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
 
+const minAggInterval = 10 * time.Millisecond
+
 func AggCreateChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if err := normalizeFuncArgsDeprecated(funcExpr, []string{
 		"bucket", "on_interval", "on_count",
@@ -41,6 +43,10 @@ func AggCreateChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlEr
 				return runtime.NewRunError(ctx, fmt.Sprintf("parse on_interval: %s", err.Error()),
 					arg.StartPos())
 			} else {
+				if v > 0 && v < minAggInterval {
+					return runtime.NewRunError(ctx, fmt.Sprintf("param `on_interval` must be >= %s when positive", minAggInterval),
+						arg.StartPos())
+				}
 				interval = v
 			}
 		default:
@@ -78,6 +84,9 @@ func AggCreateChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlEr
 }
 
 func AggCreate(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 1 || funcExpr.Param[0] == nil || funcExpr.Param[0].NodeType != ast.TypeStringLiteral {
+		return runtime.NewRunError(ctx, "param `bucket` expect StringLiteral", funcExpr.NamePos)
+	}
 	pt, err := getPoint(ctx.InData())
 	if err != nil {
 		return nil
@@ -89,7 +98,8 @@ func AggCreate(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	ptCat := point.Metric
-	if arg := funcExpr.Param[5]; arg != nil {
+	if len(funcExpr.Param) > 5 && funcExpr.Param[5] != nil {
+		arg := funcExpr.Param[5]
 		if catName, _, err := runtime.RunStmt(ctx, arg); err != nil {
 			return nil
 		} else if catName != nil {
@@ -100,7 +110,7 @@ func AggCreate(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 				}
 			} else {
 				return runtime.NewRunError(ctx, fmt.Sprintf(
-					"type of parameter expected to be int64, got %s",
+					"type of parameter expected to be string, got %s",
 					reflect.TypeOf(catName)), arg.StartPos())
 			}
 		}
@@ -115,21 +125,25 @@ func AggCreate(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	count := 0
 	keepValue := false
 
-	if arg := funcExpr.Param[1]; arg != nil {
-		interval, _ = time.ParseDuration(arg.StringLiteral().Val)
+	if len(funcExpr.Param) > 1 && funcExpr.Param[1] != nil && funcExpr.Param[1].NodeType == ast.TypeStringLiteral {
+		interval, _ = time.ParseDuration(funcExpr.Param[1].StringLiteral().Val)
+		if interval > 0 && interval < minAggInterval {
+			return runtime.NewRunError(ctx, fmt.Sprintf("param `on_interval` must be >= %s when positive", minAggInterval),
+				funcExpr.Param[1].StartPos())
+		}
 	}
 
-	if arg := funcExpr.Param[2]; arg != nil {
-		count = int(arg.IntegerLiteral().Val)
+	if len(funcExpr.Param) > 2 && funcExpr.Param[2] != nil && funcExpr.Param[2].NodeType == ast.TypeIntegerLiteral {
+		count = int(funcExpr.Param[2].IntegerLiteral().Val)
 	}
 
-	if arg := funcExpr.Param[3]; arg != nil {
-		keepValue = arg.BoolLiteral().Val
+	if len(funcExpr.Param) > 3 && funcExpr.Param[3] != nil && funcExpr.Param[3].NodeType == ast.TypeBoolLiteral {
+		keepValue = funcExpr.Param[3].BoolLiteral().Val
 	}
 
 	constTags := map[string]string{}
-	if arg := funcExpr.Param[4]; arg != nil {
-		if v, _, err := runtime.RunStmt(ctx, arg); err == nil {
+	if len(funcExpr.Param) > 4 && funcExpr.Param[4] != nil {
+		if v, _, err := runtime.RunStmt(ctx, funcExpr.Param[4]); err == nil {
 			if v, ok := v.(map[string]any); ok {
 				for k, v := range v {
 					if v, ok := v.(string); ok {
@@ -213,6 +227,13 @@ func AggAddMetricChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.P
 }
 
 func AggAddMetric(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 5 ||
+		funcExpr.Param[0] == nil || funcExpr.Param[0].NodeType != ast.TypeStringLiteral ||
+		funcExpr.Param[1] == nil || funcExpr.Param[1].NodeType != ast.TypeStringLiteral ||
+		funcExpr.Param[2] == nil || funcExpr.Param[2].NodeType != ast.TypeStringLiteral ||
+		funcExpr.Param[4] == nil || funcExpr.Param[4].NodeType != ast.TypeStringLiteral {
+		return runtime.NewRunError(ctx, "invalid agg_metric parameters", funcExpr.NamePos)
+	}
 	pt, err := getPoint(ctx.InData())
 	if err != nil {
 		return nil
@@ -233,7 +254,8 @@ func AggAddMetric(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	ptCat := point.Metric
-	if arg := funcExpr.Param[5]; arg != nil {
+	if len(funcExpr.Param) > 5 && funcExpr.Param[5] != nil {
+		arg := funcExpr.Param[5]
 		if catName, _, err := runtime.RunStmt(ctx, arg); err != nil {
 			return nil
 		} else if catName != nil {
@@ -244,7 +266,7 @@ func AggAddMetric(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 				}
 			} else {
 				return runtime.NewRunError(ctx, fmt.Sprintf(
-					"type of parameter expected to be int64, got %s",
+					"type of parameter expected to be string, got %s",
 					reflect.TypeOf(catName)), arg.StartPos())
 			}
 		}

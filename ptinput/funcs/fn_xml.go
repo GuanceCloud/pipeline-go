@@ -95,6 +95,10 @@ func XML(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		l.Debugf("xml input exceeds max size %d bytes", maxXMLInputBytes)
 		return nil
 	}
+	if !checkXMLDepth(cont, maxXMLNestingDepth) {
+		l.Debugf("xml input exceeds max nesting depth %d", maxXMLNestingDepth)
+		return nil
+	}
 
 	doc, err := xmlquery.Parse(strings.NewReader(cont))
 	if err != nil {

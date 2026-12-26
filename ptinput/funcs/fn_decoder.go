@@ -46,6 +46,10 @@ func NewDecoder(enc string) (*Decoder, error) {
 }
 
 func Decode(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) != 2 {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"func %s expected 2", funcExpr.Name), funcExpr.NamePos)
+	}
 	var codeType string
 
 	key, err := getKeyName(funcExpr.Param[0])
@@ -57,6 +61,10 @@ func Decode(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if err != nil {
 		l.Debug(err)
 		return nil
+	}
+	if len(keyVal) > maxDecodeInputBytes {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"decode input exceeds max size %d bytes", maxDecodeInputBytes), funcExpr.NamePos)
 	}
 	switch funcExpr.Param[1].NodeType { //nolint:exhaustive
 	case ast.TypeAttrExpr, ast.TypeIdentifier:

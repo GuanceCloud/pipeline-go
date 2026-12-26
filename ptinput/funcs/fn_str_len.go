@@ -18,6 +18,10 @@ func StrLenChecking(ctx *runtime.Task, fn *ast.CallExpr) *errchain.PlError {
 }
 
 func StrLen(ctx *runtime.Task, fn *ast.CallExpr) *errchain.PlError {
+	if len(fn.Param) != 1 {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"func `%s` expect 1 arg", fn.Name), fn.NamePos)
+	}
 	val, dtype, err := runtime.RunStmt(ctx, fn.Param[0])
 	if err != nil {
 		return err
@@ -26,7 +30,12 @@ func StrLen(ctx *runtime.Task, fn *ast.CallExpr) *errchain.PlError {
 		return runtime.NewRunError(ctx, "param data type expect string",
 			fn.Param[0].StartPos())
 	}
-	lenStr := utf8.RuneCountInString(val.(string))
+	s, ok := val.(string)
+	if !ok {
+		return runtime.NewRunError(ctx, "param data type expect string",
+			fn.Param[0].StartPos())
+	}
+	lenStr := utf8.RuneCountInString(s)
 
 	ctx.Regs.ReturnAppend(int64(lenStr), ast.Int)
 	return nil

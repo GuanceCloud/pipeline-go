@@ -15,7 +15,7 @@ import (
 
 func doAppendChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if len(funcExpr.Param) != 2 {
-		return runtime.NewRunError(ctx, "func %s expects 2 args", funcExpr.NamePos)
+		return runtime.NewRunError(ctx, fmt.Sprintf("func %s expects 2 args", funcExpr.Name), funcExpr.NamePos)
 	}
 	if funcExpr.Param[0].NodeType != ast.TypeIdentifier {
 		return runtime.NewRunError(ctx, fmt.Sprintf(
@@ -59,12 +59,18 @@ func Append(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
+	if len(arr) >= maxAppendListLen {
+		return runtime.NewRunError(ctx, fmt.Sprintf("append list length exceeds max limit %d", maxAppendListLen), funcExpr.NamePos)
+	}
+
 	elem, _, errR := runtime.RunStmt(ctx, funcExpr.Param[1])
 	if errR != nil {
 		return errR
 	}
 
-	arr = append(arr, elem)
-	ctx.Regs.ReturnAppend(arr, ast.List)
+	out := make([]any, len(arr)+1)
+	copy(out, arr)
+	out[len(arr)] = elem
+	ctx.Regs.ReturnAppend(out, ast.List)
 	return nil
 }

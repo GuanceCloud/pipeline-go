@@ -55,11 +55,17 @@ func Strfmt(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	outdata := make([]interface{}, 0, len(funcExpr.Param)-2)
 	for i := 2; i < len(funcExpr.Param); i++ {
-		v, _, _ := runtime.RunStmt(ctx, funcExpr.Param[i])
+		v, _, errR := runtime.RunStmt(ctx, funcExpr.Param[i])
+		if errR != nil {
+			return errR
+		}
 		outdata = append(outdata, v)
 	}
 
-	strfmt := fmt.Sprintf(fmts, outdata...)
+	strfmt, errFmt := safeSprintf(fmts, outdata)
+	if errFmt != nil {
+		return runtime.NewRunError(ctx, errFmt.Error(), funcExpr.NamePos)
+	}
 	_ = addKey2PtWithVal(ctx.InData(), key, strfmt, ast.String, ptinput.KindPtDefault)
 
 	return nil

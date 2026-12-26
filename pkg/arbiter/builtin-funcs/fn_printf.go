@@ -1,10 +1,7 @@
 package funcs
 
 import (
-	"encoding/json"
-	"fmt"
 	"io"
-	"strings"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
@@ -50,33 +47,11 @@ func FnPrintf(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	if len(args) == 0 && !strings.Contains(format, "%") {
-		_, _ = io.WriteString(stdout, format)
-		return nil
+	out, fmtErr := boundedFormat("printf", format, args)
+	if fmtErr != nil {
+		return runtimev2.NewRunError(ctx, fmtErr.Error(), expr.NamePos)
 	}
-
-	newArgs := convFmtArgs(args)
-	_, _ = fmt.Fprintf(stdout, format, newArgs...)
+	_, _ = io.WriteString(stdout, out)
 
 	return nil
-}
-
-func convFmtArgs(args []any) []any {
-	var newArgs []any
-	for i := range args {
-		switch v := args[i].(type) {
-		case map[string]any, []any:
-			if val, err := json.Marshal(v); err == nil {
-				if newArgs == nil {
-					newArgs = make([]any, len(args))
-					copy(newArgs, args)
-				}
-				newArgs[i] = string(val)
-			}
-		}
-	}
-	if newArgs == nil {
-		return args
-	}
-	return newArgs
 }

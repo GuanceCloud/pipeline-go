@@ -24,6 +24,9 @@ func ParseIntChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErr
 }
 
 func ParseInt(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 2 {
+		return runtime.NewRunError(ctx, "func parse_int expects 2 args", funcExpr.NamePos)
+	}
 	val, _, err := runtime.RunStmt(ctx, funcExpr.Param[0])
 	if err != nil {
 		return err
@@ -55,6 +58,10 @@ func ParseInt(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		ctx.Regs.ReturnAppend(int64(0), ast.Int)
 		return nil
 	}
+	if baseInt != 0 && (baseInt < 2 || baseInt > 36) {
+		ctx.Regs.ReturnAppend(int64(0), ast.Int)
+		return nil
+	}
 
 	v, _ := strconv.ParseInt(valStr, int(baseInt), 64)
 	ctx.Regs.ReturnAppend(v, ast.Int)
@@ -72,19 +79,22 @@ func FormatIntChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlEr
 }
 
 func FormatInt(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 2 {
+		return runtime.NewRunError(ctx, "func format_int expects 2 args", funcExpr.NamePos)
+	}
 	val, _, err := runtime.RunStmt(ctx, funcExpr.Param[0])
 	if err != nil {
 		return err
 	}
 
 	if val == nil {
-		ctx.Regs.ReturnAppend("", ast.Int)
+		ctx.Regs.ReturnAppend("", ast.String)
 		return nil
 	}
 
 	valStr, ok := val.(int64)
 	if !ok {
-		ctx.Regs.ReturnAppend("", ast.Int)
+		ctx.Regs.ReturnAppend("", ast.String)
 		return nil
 	}
 
@@ -94,13 +104,13 @@ func FormatInt(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	if base == nil {
-		ctx.Regs.ReturnAppend("", ast.Int)
+		ctx.Regs.ReturnAppend("", ast.String)
 		return nil
 	}
 
 	baseInt, ok := base.(int64)
-	if !ok {
-		ctx.Regs.ReturnAppend("", ast.Int)
+	if !ok || baseInt < 2 || baseInt > 36 {
+		ctx.Regs.ReturnAppend("", ast.String)
 		return nil
 	}
 

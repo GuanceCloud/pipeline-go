@@ -1,8 +1,6 @@
 package funcs
 
 import (
-	"fmt"
-
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
@@ -45,8 +43,10 @@ func FnStrFmt(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	if err != nil {
 		return err
 	}
-	newArgs := convFmtArgs(args)
-	s := fmt.Sprintf(format, newArgs...)
+	s, fmtErr := boundedFormat("strfmt", format, args)
+	if fmtErr != nil {
+		return runtimev2.NewRunError(ctx, fmtErr.Error(), expr.NamePos)
+	}
 	ctx.Regs.ReturnAppend(runtimev2.V{V: s, T: ast.String})
 	return nil
 }

@@ -22,6 +22,10 @@ func LenChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 }
 
 func Len(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) != 1 {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"func %s expected 1", funcExpr.Name), funcExpr.NamePos)
+	}
 	val, dtype, err := runtime.RunStmt(ctx, funcExpr.Param[0])
 	if err != nil {
 		return err
@@ -29,11 +33,23 @@ func Len(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 
 	switch dtype { //nolint:exhaustive
 	case ast.Map:
-		ctx.Regs.ReturnAppend(int64(len(val.(map[string]any))), ast.Int)
+		if m, ok := val.(map[string]any); ok {
+			ctx.Regs.ReturnAppend(int64(len(m)), ast.Int)
+		} else {
+			ctx.Regs.ReturnAppend(int64(0), ast.Int)
+		}
 	case ast.List:
-		ctx.Regs.ReturnAppend(int64(len(val.([]any))), ast.Int)
+		if l, ok := val.([]any); ok {
+			ctx.Regs.ReturnAppend(int64(len(l)), ast.Int)
+		} else {
+			ctx.Regs.ReturnAppend(int64(0), ast.Int)
+		}
 	case ast.String:
-		ctx.Regs.ReturnAppend(int64(len(val.(string))), ast.Int)
+		if s, ok := val.(string); ok {
+			ctx.Regs.ReturnAppend(int64(len(s)), ast.Int)
+		} else {
+			ctx.Regs.ReturnAppend(int64(0), ast.Int)
+		}
 	default:
 		ctx.Regs.ReturnAppend(int64(0), ast.Int)
 	}

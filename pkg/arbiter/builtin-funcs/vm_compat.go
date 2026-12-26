@@ -192,6 +192,9 @@ func (out dqlOutput) write(host *vm.VM, result map[string]any) {
 
 func toDQLVMValue(host *vm.VM, result map[string]any) vm.Value {
 	value := host.Objects.FromAny(result, ast.Map)
+	if result == nil {
+		return typedNil(host, value)
+	}
 	if _, ok := result["status_code"].(int); ok {
 		s := shapes(host, true)
 		if s.intStatus == nil {
@@ -214,8 +217,14 @@ func toDQLVMValue(host *vm.VM, result map[string]any) vm.Value {
 		}
 		groups, _ := host.Objects.ListSlice(list)
 		for i, group := range series {
+			if i >= len(groups) {
+				break
+			}
 			points, _ := host.Objects.ListSlice(groups[i])
 			for j, point := range getList(group) {
+				if j >= len(points) {
+					break
+				}
 				if tags, ok := getMap(point)["tags"].(map[string]any); ok && tags == nil {
 					row, _ := host.Objects.GetMap(points[j].Ref)
 					typedNil(host, row["tags"])

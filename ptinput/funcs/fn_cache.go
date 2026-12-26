@@ -98,12 +98,21 @@ func CacheGetChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErr
 }
 
 func CacheGet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) != 1 {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"func %s expects 1 arg", funcExpr.Name), funcExpr.NamePos)
+	}
 	val, dtype, err := runtime.RunStmt(ctx, funcExpr.Param[0])
 	if err != nil {
 		return err
 	}
 
 	if dtype != ast.String {
+		return runtime.NewRunError(ctx, "param data type expect string",
+			funcExpr.Param[0].StartPos())
+	}
+	keyStr, ok := val.(string)
+	if !ok {
 		return runtime.NewRunError(ctx, "param data type expect string",
 			funcExpr.Param[0].StartPos())
 	}
@@ -120,7 +129,7 @@ func CacheGet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil
 	}
 
-	v, exist, errG := c.Get(val.(string))
+	v, exist, errG := c.Get(keyStr)
 	if !exist || errG != nil {
 		ctx.Regs.ReturnAppend(nil, ast.Nil)
 		return nil
@@ -152,6 +161,9 @@ func CacheSetChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErr
 }
 
 func CacheSet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
+	if len(funcExpr.Param) < 2 {
+		return runtime.NewRunError(ctx, "func cache_set expects at least 2 args", funcExpr.NamePos)
+	}
 	key, keyType, err := runtime.RunStmt(ctx, funcExpr.Param[0])
 	if err != nil {
 		return err
@@ -160,14 +172,26 @@ func CacheSet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return runtime.NewRunError(ctx, "param data type expect string",
 			funcExpr.Param[0].StartPos())
 	}
+	keyStr, ok := key.(string)
+	if !ok {
+		return runtime.NewRunError(ctx, "param data type expect string",
+			funcExpr.Param[0].StartPos())
+	}
+	if len(keyStr) > maxCacheStringBytes {
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"cache_set key exceeds max size %d bytes", maxCacheStringBytes), funcExpr.Param[0].StartPos())
+	}
 
 	value, valType, err := runtime.RunStmt(ctx, funcExpr.Param[1])
 	if err != nil {
 		return err
 	}
+	if errB := checkCompositeBounds(value, maxCacheCloneDepth, maxCacheCloneNodes, maxCacheStringBytes); errB != nil {
+		return runtime.NewRunError(ctx, fmt.Sprintf("cache_set value invalid: %s", errB.Error()), funcExpr.Param[1].StartPos())
+	}
 
 	var expiration int64 = 100
-	if funcExpr.Param[2] != nil {
+	if len(funcExpr.Param) > 2 && funcExpr.Param[2] != nil {
 		exp, expType, err := runtime.RunStmt(ctx, funcExpr.Param[2])
 		if err != nil {
 			return err
@@ -176,7 +200,15 @@ func CacheSet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			return runtime.NewRunError(ctx, "param data type expect int or nil",
 				funcExpr.Param[2].StartPos())
 		}
-		expiration = exp.(int64)
+		expVal, ok := exp.(int64)
+		if !ok {
+			return runtime.NewRunError(ctx, "param data type expect int or nil",
+				funcExpr.Param[2].StartPos())
+		}
+		expiration = expVal
+	}
+	if expiration > maxCacheExpirationSeconds {
+		expiration = maxCacheExpirationSeconds
 	}
 
 	pt, errP := getPoint(ctx.InData())
@@ -188,7 +220,7 @@ func CacheSet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if c == nil {
 		return nil
 	}
-	_ = c.Set(key.(string), cachedValue{val: cloneCacheValue(value, valType), dtype: valType}, time.Second*time.Duration(expiration))
+	_ = c.Set(keyStr, cachedValue{val: cloneCacheValue(value, valType), dtype: valType}, time.Second*time.Duration(expiration))
 
 	return nil
 }

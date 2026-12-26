@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/tidwall/gjson"
 
@@ -20,12 +19,7 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
 
-const maxJSONAllPatternCacheSize = 256
-
 var (
-	jsonAllPatternCacheMu sync.RWMutex
-	jsonAllPatternCache   = make(map[string]*regexp.Regexp, 32)
-
 	jsonAllArrayIdxCache = [32]string{
 		"[0]", "[1]", "[2]", "[3]", "[4]", "[5]", "[6]", "[7]",
 		"[8]", "[9]", "[10]", "[11]", "[12]", "[13]", "[14]", "[15]",
@@ -131,7 +125,7 @@ func JSONAll(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	filterInclude := includeProvided || patternsProvided
-	if !filterInclude {
+	if !filterInclude || (len(includeKeys) == 0 && len(keyPatterns) == 0) {
 		return nil
 	}
 
@@ -140,7 +134,7 @@ func JSONAll(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		l.Debug(err)
 		return nil
 	}
-	if !gjson.Valid(cont) {
+	if !safeJSONValid(cont) {
 		l.Debug("invalid json")
 		return nil
 	}
@@ -278,36 +272,17 @@ func jsonAllStringSet(keys []string) map[string]struct{} {
 	return set
 }
 
-func compileJSONAllPatternCached(pattern string) (*regexp.Regexp, error) {
-	jsonAllPatternCacheMu.RLock()
-	re, ok := jsonAllPatternCache[pattern]
-	jsonAllPatternCacheMu.RUnlock()
-	if ok {
-		return re, nil
-	}
-
-	compiled, err := regexp.Compile("^" + ptKvsWildcardToRegexp(pattern) + "$")
-	if err != nil {
-		return nil, err
-	}
-
-	jsonAllPatternCacheMu.Lock()
-	if len(jsonAllPatternCache) >= maxJSONAllPatternCacheSize {
-		jsonAllPatternCache = make(map[string]*regexp.Regexp, 32)
-	}
-	jsonAllPatternCache[pattern] = compiled
-	jsonAllPatternCacheMu.Unlock()
-	return compiled, nil
-}
-
 func compileJSONAllKeyPatterns(patterns []string) ([]*regexp.Regexp, error) {
 	if patterns == nil {
 		return nil, nil
 	}
+	if len(patterns) > maxWildcardPatternCount {
+		return nil, fmt.Errorf("key_patterns count %d exceeds max %d", len(patterns), maxWildcardPatternCount)
+	}
 
 	compiled := make([]*regexp.Regexp, 0, len(patterns))
 	for _, pattern := range patterns {
-		re, err := compileJSONAllPatternCached(pattern)
+		re, err := compileWildcardPatternCached(pattern)
 		if err != nil {
 			return nil, err
 		}

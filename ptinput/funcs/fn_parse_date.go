@@ -47,54 +47,67 @@ func ParseDate(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[0].StartPos())
 	}
 
+	paramAt := func(i int) *ast.Node {
+		if i < len(funcExpr.Param) {
+			return funcExpr.Param[i]
+		}
+		return nil
+	}
+
 	// year
-	if x := getArgStrConv2Int(ctx, funcExpr.Param[1]); true {
+	if p := paramAt(1); true {
+		x := getArgStrConv2Int(ctx, p)
 		yy, err = fixYear(now, x)
 		if err != nil {
-			return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[1].StartPos())
+			return runtime.NewRunError(ctx, err.Error(), p.StartPos())
 		}
 	}
 
 	// month
-	if x := getArgStr(ctx, funcExpr.Param[2]); true {
+	if p := paramAt(2); true {
+		x := getArgStr(ctx, p)
 		MM, err = fixMonth(now, x)
 		if err != nil {
-			return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[2].StartPos())
+			return runtime.NewRunError(ctx, err.Error(), p.StartPos())
 		}
 	}
 
 	// day
-	if x := getArgStrConv2Int(ctx, funcExpr.Param[3]); true {
+	if p := paramAt(3); true {
+		x := getArgStrConv2Int(ctx, p)
 		dd, err = fixDay(now, x)
 		if err != nil {
-			return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[3].StartPos())
+			return runtime.NewRunError(ctx, err.Error(), p.StartPos())
 		}
 	}
 
 	// hour
-	if x := getArgStrConv2Int(ctx, funcExpr.Param[4]); true {
+	if p := paramAt(4); true {
+		x := getArgStrConv2Int(ctx, p)
 		hh, err = fixHour(now, x)
 		if err != nil {
-			return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[4].StartPos())
+			return runtime.NewRunError(ctx, err.Error(), p.StartPos())
 		}
 	}
 	// mm
-	if x := getArgStrConv2Int(ctx, funcExpr.Param[5]); true {
+	if p := paramAt(5); true {
+		x := getArgStrConv2Int(ctx, p)
 		mm, err = fixMinute(now, x)
 		if err != nil {
-			return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[5].StartPos())
+			return runtime.NewRunError(ctx, err.Error(), p.StartPos())
 		}
 	}
 
 	// ss
-	if x := getArgStrConv2Int(ctx, funcExpr.Param[6]); true {
+	if p := paramAt(6); true {
+		x := getArgStrConv2Int(ctx, p)
 		ss, err = fixSecond(x)
 		if err != nil {
-			return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[6].StartPos())
+			return runtime.NewRunError(ctx, err.Error(), p.StartPos())
 		}
 	}
 	// ms
-	if x := getArgStrConv2Int(ctx, funcExpr.Param[7]); true {
+	if x := getArgStrConv2Int(ctx, paramAt(7)); true {
 		if x == DefaultInt {
 			ms = 0
 		} else {
@@ -103,7 +116,7 @@ func ParseDate(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	// us
-	if x := getArgStrConv2Int(ctx, funcExpr.Param[8]); true {
+	if x := getArgStrConv2Int(ctx, paramAt(8)); true {
 		if x == DefaultInt {
 			us = 0
 		} else {
@@ -112,7 +125,7 @@ func ParseDate(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	// ns
-	if x := getArgStrConv2Int(ctx, funcExpr.Param[9]); true {
+	if x := getArgStrConv2Int(ctx, paramAt(9)); true {
 		if x == DefaultInt {
 			ns = 0
 		} else {
@@ -120,13 +133,14 @@ func ParseDate(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		}
 	}
 
-	if x := getArgStr(ctx, funcExpr.Param[10]); true {
+	if p := paramAt(10); true {
+		x := getArgStr(ctx, p)
 		if x == "" {
 			zone = time.UTC
 		} else {
 			zone, err = tz(x)
 			if err != nil {
-				return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[10].StartPos())
+				return runtime.NewRunError(ctx, err.Error(), p.StartPos())
 			}
 		}
 	}
