@@ -76,12 +76,9 @@ func FnCIDRCheck(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError 
 		return err
 	}
 
-	if len(funcExpr.Param) > 1 && funcExpr.Param[1] != nil {
-		paramNode := funcExpr.Param[1]
-		if paramNode.NodeType == ast.TypeAssignmentExpr && len(paramNode.AssignmentExpr().RHS) > 0 {
-			paramNode = paramNode.AssignmentExpr().RHS[0]
-		}
-		if paramNode != nil && paramNode.NodeType == ast.TypeStringLiteral {
+	if len(funcExpr.ParamNormalized) > 1 && funcExpr.ParamNormalized[1] != nil {
+		paramNode := funcExpr.ParamNormalized[1]
+		if paramNode.NodeType == ast.TypeStringLiteral {
 			if network, err := netip.ParsePrefix(paramNode.StringLiteral().Val); err == nil {
 				funcExpr.PrivateData = &compiledArbiterCIDRPrefix{prefix: network, valid: true}
 			} else {

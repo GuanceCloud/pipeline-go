@@ -408,3 +408,39 @@ func TestRequestSlowLorisTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestBodyBoundsAndCycleProtection(t *testing.T) {
+	defer SetTransport(nil)
+	d := NewFilteringDialer(NewHostFilter(nil, nil, nil, nil, 0, 0))
+	d.dial = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("should not dial")
+	}
+	SetTransport(d)
+	cli := NewHTTPClient(time.Second)
+
+	// Cyclic container rejected before json.Marshal / dial.
+	cyc := map[string]any{}
+	cyc["self"] = cyc
+	_, err := cli.Request("POST", "http://192.0.2.1/api", nil, cyc)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cyclic")
+
+	// Exponential DAG body rejected before json.Marshal OOM.
+	dag := []any{"0123456789abcdef"}
+	for range 21 {
+		dag = []any{dag, dag}
+	}
+	_, err = cli.Request("POST", "http://192.0.2.1/api", nil, dag)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds max size")
+
+	// HTML-escaping expansion bomb (`<` -> `\u003c`) rejected before json.Marshal.
+	_, err = cli.Request("POST", "http://192.0.2.1/api", nil, map[string]any{"s": strings.Repeat("<", 4<<20)})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds max size")
+
+	// Oversized string body rejected.
+	_, err = cli.Request("POST", "http://192.0.2.1/api", nil, strings.Repeat("a", maxHTTPRequestBodyBytes+1))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds max size")
+}

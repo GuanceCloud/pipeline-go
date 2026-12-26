@@ -258,7 +258,12 @@ func parseFastISO8601(s string, loc *time.Location) (int64, bool) {
 	return 0, false
 }
 
+const maxParseDateInputBytes = 1024
+
 func TimestampHandle(value, tz string) (int64, error) {
+	if len(value) > maxParseDateInputBytes {
+		return 0, errDateNoMatch
+	}
 	timezone, err := loadLocationCached(tz)
 	if err != nil {
 		return 0, err

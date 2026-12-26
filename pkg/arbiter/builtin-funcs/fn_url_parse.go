@@ -6,12 +6,64 @@
 package funcs
 
 import (
+	"fmt"
 	"net/url"
+	"strings"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 )
+
+const (
+	maxURLParseInputBytes = 4 << 20 // 4 MiB URL input cap
+	maxURLQueryParams     = 10000
+)
+
+func parseURLBounded(urlStr string) (*url.URL, bool, error) {
+	if len(urlStr) > maxURLParseInputBytes {
+		return nil, false, fmt.Errorf("url_parse input exceeds max size %d bytes", maxURLParseInputBytes)
+	}
+	uu, err := url.Parse(urlStr)
+	if err != nil {
+		return nil, false, nil
+	}
+	if uu.RawQuery != "" && strings.Count(uu.RawQuery, "&") >= maxURLQueryParams {
+		return nil, false, fmt.Errorf("url_parse query parameters exceed max limit %d", maxURLQueryParams)
+	}
+	return uu, true, nil
+}
+
+func parseURLQueryVM(v *vm.VM, query string) vm.Value {
+	ref, params := v.Objects.AllocMap(0)
+	for query != "" {
+		var key string
+		key, query, _ = strings.Cut(query, "&")
+		if strings.Contains(key, ";") || key == "" {
+			continue
+		}
+		key, value, _ := strings.Cut(key, "=")
+		var err error
+		key, err = url.QueryUnescape(key)
+		if err != nil {
+			continue
+		}
+		value, err = url.QueryUnescape(value)
+		if err != nil {
+			continue
+		}
+		if existing, ok := params[key]; ok {
+			list, _ := v.Objects.GetList(existing.Ref)
+			list = append(list, vm.StringValue(value))
+			v.Objects.SetList(existing.Ref, list)
+		} else {
+			listRef := v.Objects.PutList([]vm.Value{vm.StringValue(value)})
+			params[key] = vm.ListRefValue(listRef)
+		}
+	}
+	return vm.MapRefValue(ref)
+}
 
 var FnURLParseDesc = runtimev2.FnDesc{
 	Name: "url_parse",
@@ -44,8 +96,11 @@ func FnURLParse(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if err != nil {
 		return err
 	}
-	uu, errParse := url.Parse(urlStr)
-	if errParse != nil {
+	uu, ok, capErr := parseURLBounded(urlStr)
+	if capErr != nil {
+		return runtimev2.NewRunError(ctx, capErr.Error(), funcExpr.NamePos)
+	}
+	if !ok {
 		ctx.Regs.ReturnAppend(
 			runtimev2.V{V: (map[string]any)(nil), T: ast.Map},
 			runtimev2.V{V: false, T: ast.Bool},
