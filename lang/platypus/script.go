@@ -7,6 +7,7 @@
 package platypus
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -677,7 +678,7 @@ func (script *PlScript) runBatchLegacy(
 	return res
 }
 
-type batchPointObserver func(idx int, hadErr, dropped bool, subs []ptinput.PlInputPt)
+type batchPointObserver func(idx int, vmErr error, dropped bool, subs []ptinput.PlInputPt)
 
 func (script *PlScript) runBatchShadowOracle(
 	pts []*point.Point,
@@ -704,19 +705,19 @@ func (script *PlScript) runBatchShadowOracle(
 	}
 
 	type vmOutcome struct {
-		hadErr  bool
+		vmErr   error
 		dropped bool
 		subs    []ptinput.PlInputPt
 	}
 	outcomes := make([]vmOutcome, len(pts))
 
-	res = script.runBatchVM(pts, signal, opt, env, startTime, res, func(idx int, hadErr, dropped bool, subs []ptinput.PlInputPt) {
+	res = script.runBatchVM(pts, signal, opt, env, startTime, res, func(idx int, vmErr error, dropped bool, subs []ptinput.PlInputPt) {
 		var subCopy []ptinput.PlInputPt
 		if len(subs) > 0 {
 			subCopy = append([]ptinput.PlInputPt(nil), subs...)
 		}
 		outcomes[idx] = vmOutcome{
-			hadErr:  hadErr,
+			vmErr:   vmErr,
 			dropped: dropped,
 			subs:    subCopy,
 		}
@@ -734,6 +735,14 @@ func (script *PlScript) runBatchShadowOracle(
 		if shadow == nil {
 			continue
 		}
+		out := outcomes[i]
+		// Legacy runtime has no deterministic Fuel budget; skip shadow
+		// comparison on points intentionally halted by vm.ErrFuelExhausted.
+		// Note: VM wraps fuel exhaustion via errchain.NewErr(..., ErrFuelExhausted.Error()).
+		if env.Fuel > 0 && out.vmErr != nil &&
+			(errors.Is(out.vmErr, vm.ErrFuelExhausted) || strings.Contains(out.vmErr.Error(), vm.ErrFuelExhausted.Error())) {
+			continue
+		}
 		legErr := script.proc.Run(shadow, signal)
 		if legErr == nil {
 			if isLogging && shadow.GetStatusMapping() {
@@ -745,13 +754,12 @@ func (script *PlScript) runBatchShadowOracle(
 			sub.KeyTime2Time()
 		}
 
-		out := outcomes[i]
 		vmWrap := ptinput.PtWrap(script.opt.Cat, pts[i])
 		vmWrap.MarkDrop(out.dropped)
 		for _, sub := range out.subs {
 			vmWrap.AppendSubPoint(sub)
 		}
-		if out.hadErr != (legErr != nil) || !shadowPointsEqual(vmWrap, shadow) {
+		if (out.vmErr != nil) != (legErr != nil) || !shadowPointsEqual(vmWrap, shadow) {
 			script.shadowMismatches.Add(1)
 		}
 	}
@@ -789,9 +797,11 @@ func (script *PlScript) runBatchVM(
 		env.RefTable,
 	)
 
-	// Fast path for empty compiled programs: skip VM acquisition/dispatch while
-	// preserving exact logging status mapping, time normalization, and metrics.
-	if len(script.vmProg.Code) == 0 {
+	// Fast path for empty compiled programs (0 instructions or lone OpHalt):
+	// skip VM acquisition/dispatch while preserving exact logging status mapping,
+	// time normalization, and metrics.
+	if len(script.vmProg.Code) == 0 ||
+		(len(script.vmProg.Code) == 1 && script.vmProg.Code[0].Op() == vm.OpHalt) {
 		for i, pt := range pts {
 			if pt == nil {
 				continue
@@ -805,7 +815,7 @@ func (script *PlScript) runBatchVM(
 			pv.KeyTime2Time()
 			pv.Commit()
 			if observe != nil {
-				observe(i, false, dropped, nil)
+				observe(i, nil, dropped, nil)
 			}
 			if dropped {
 				res.Dropped++
@@ -850,7 +860,7 @@ func (script *PlScript) runBatchVM(
 		}
 		pv.RebindBatchPoint(pt)
 		if err := v.Execute(script.vmProg, execOpts); err != nil {
-			finishBatchVMPointError(pv, pt, i, &res, observe)
+			finishBatchVMPointError(pv, pt, i, err, &res, observe)
 			continue
 		}
 		if isLogging && pv.GetStatusMapping() {
@@ -870,7 +880,7 @@ func (script *PlScript) runBatchVM(
 			}
 		}
 		if observe != nil {
-			observe(i, false, dropped, subs)
+			observe(i, nil, dropped, subs)
 		}
 		if dropped {
 			res.Dropped++
@@ -887,6 +897,7 @@ func finishBatchVMPointError(
 	pv *ptinput.PointView,
 	pt *point.Point,
 	origIdx int,
+	vmErr error,
 	res *BatchRunResult,
 	observe batchPointObserver,
 ) {
@@ -904,7 +915,7 @@ func finishBatchVMPointError(
 		}
 	}
 	if observe != nil {
-		observe(origIdx, true, pv.Dropped(), subs)
+		observe(origIdx, vmErr, pv.Dropped(), subs)
 	}
 }
 

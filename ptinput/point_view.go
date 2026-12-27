@@ -967,12 +967,10 @@ func (pv *PointView) RenameSlot(fromSlot, toSlot FieldSlot) {
 		pv.dirtyList = append(pv.dirtyList, toSlot)
 	}
 	if fc.kv != nil {
-		// Preserve the exact physical *point.Field (Field_A, Field_D, Field_U,
-		// metadata) regardless of whether GetSlotValue cached a scalar vmVal.
-		cp := *fc.kv
-		cp.Key = pv.schema.names[toSlot]
-		cp.IsTag = tagFlag != 0
-		tc.kv = &cp
+		// Preserve exact physical *point.Field (Field_A, Field_D, Field_U,
+		// metadata) while detaching mutable scalar Val wrappers so a later
+		// in-place update on fromSlot cannot corrupt toSlot.
+		tc.kv = clonePointFieldRenamed(fc.kv, pv.schema.names[toSlot], tagFlag != 0)
 		tc.val = nil
 		tc.vmVal = vm.Value{}
 		tc.dtype = uint8(ast.Nil)

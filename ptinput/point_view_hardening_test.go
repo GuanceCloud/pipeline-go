@@ -273,3 +273,73 @@ func TestPointViewPrepareBatchEnvMutatedGuard(t *testing.T) {
 	pv.SetCache(nil)
 	assert.True(t, pv.EnvMutated())
 }
+
+func TestPointViewRenameSlotNoScalarAliasingAndCanUpdateInvariant(t *testing.T) {
+	// 1) canUpdatePointFieldVM must match updatePointFieldVM strictly: non-string
+	// vm.Value with asTag=true must return false to avoid slab undercounting.
+	tagKV := point.NewKV("t", "old")
+	tagKV.IsTag = true
+	assert.False(t, canUpdatePointFieldVM(tagKV, vm.IntValue(42), true))
+	assert.False(t, updatePointFieldVM(tagKV, vm.IntValue(42), true))
+	assert.True(t, canUpdatePointFieldVM(tagKV, vm.StringValue("new"), true))
+
+	// 2) RenameSlot + SetSlotValue(fromSlot) must never alias Field_S/I/F/B (both
+	// with and without PointPool).
+	runCase := func(t *testing.T) {
+		schema := NewFieldSchema("s", "s_out", "i", "i_out", "f", "f_out", "b", "b_out", "t", "t_out")
+		kvs := point.KVs{
+			point.NewKV("s", "orig_s"),
+			point.NewKV("i", int64(11)),
+			point.NewKV("f", float64(2.5)),
+			point.NewKV("b", true),
+		}
+		kvs = kvs.SetTag("t", "orig_tag")
+		pt := point.NewPoint("m", kvs)
+
+		pv := AcquirePointView()
+		defer ReleasePointView(pv)
+		pv.Bind(pt, point.Logging, schema)
+
+		slot := func(name string) FieldSlot {
+			s, ok := schema.Lookup(name)
+			require.True(t, ok)
+			return s
+		}
+
+		pv.RenameSlot(slot("s"), slot("s_out"))
+		pv.SetSlotValue(slot("s"), vm.StringValue("clobber_s"), false)
+
+		pv.RenameSlot(slot("i"), slot("i_out"))
+		pv.SetSlotValue(slot("i"), vm.IntValue(999), false)
+
+		pv.RenameSlot(slot("f"), slot("f_out"))
+		pv.SetSlotValue(slot("f"), vm.FloatValue(99.5), false)
+
+		pv.RenameSlot(slot("b"), slot("b_out"))
+		pv.SetSlotValue(slot("b"), vm.BoolValue(false), false)
+
+		pv.RenameSlot(slot("t"), slot("t_out"))
+		pv.SetSlotValue(slot("t"), vm.StringValue("clobber_tag"), true)
+
+		pv.Commit()
+
+		assert.Equal(t, "orig_s", pt.Get("s_out"))
+		assert.Equal(t, "clobber_s", pt.Get("s"))
+		assert.Equal(t, int64(11), pt.Get("i_out"))
+		assert.Equal(t, int64(999), pt.Get("i"))
+		assert.Equal(t, float64(2.5), pt.Get("f_out"))
+		assert.Equal(t, float64(99.5), pt.Get("f"))
+		assert.Equal(t, true, pt.Get("b_out"))
+		assert.Equal(t, false, pt.Get("b"))
+		assert.Equal(t, "orig_tag", pt.GetTag("t_out"))
+		assert.Equal(t, "clobber_tag", pt.GetTag("t"))
+	}
+
+	t.Run("no_point_pool", runCase)
+	t.Run("with_point_pool", func(t *testing.T) {
+		pool := point.NewReservedCapPointPool(128)
+		point.SetPointPool(pool)
+		defer point.ClearPointPool()
+		runCase(t)
+	})
+}

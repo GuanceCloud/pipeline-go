@@ -479,10 +479,6 @@ func canUpdatePointFieldVM(existing *point.Field, v vm.Value, asTag bool) bool {
 	if existing == nil || existing.IsTag != asTag {
 		return false
 	}
-	if asTag {
-		_, ok := existing.Val.(*point.Field_S)
-		return ok
-	}
 	switch v.Kind {
 	case vm.KindString:
 		_, ok := existing.Val.(*point.Field_S)
@@ -499,6 +495,59 @@ func canUpdatePointFieldVM(existing *point.Field, v vm.Value, asTag bool) bool {
 	default:
 		return false
 	}
+}
+
+// clonePointFieldRenamed returns a renamed copy of src whose mutable scalar Val
+// wrappers (Field_S/I/F/B) are detached from src so subsequent in-place updates
+// on the source slot in pt.KVs() cannot silently overwrite the renamed destination.
+// Physical Field_A/Field_D/Field_U wrappers are preserved verbatim (never mutated in place).
+func clonePointFieldRenamed(src *point.Field, newKey string, asTag bool) *point.Field {
+	if point.GetPointPool() == nil {
+		switch v := src.Val.(type) {
+		case *point.Field_S:
+			w := &fieldWithS{f: *src, v: *v}
+			w.f.Key = newKey
+			w.f.IsTag = asTag
+			w.f.Val = &w.v
+			return &w.f
+		case *point.Field_I:
+			w := &fieldWithI{f: *src, v: *v}
+			w.f.Key = newKey
+			w.f.IsTag = asTag
+			w.f.Val = &w.v
+			return &w.f
+		case *point.Field_F:
+			w := &fieldWithF{f: *src, v: *v}
+			w.f.Key = newKey
+			w.f.IsTag = asTag
+			w.f.Val = &w.v
+			return &w.f
+		case *point.Field_B:
+			w := &fieldWithB{f: *src, v: *v}
+			w.f.Key = newKey
+			w.f.IsTag = asTag
+			w.f.Val = &w.v
+			return &w.f
+		}
+	}
+	cp := *src
+	cp.Key = newKey
+	cp.IsTag = asTag
+	switch v := src.Val.(type) {
+	case *point.Field_S:
+		sv := *v
+		cp.Val = &sv
+	case *point.Field_I:
+		iv := *v
+		cp.Val = &iv
+	case *point.Field_F:
+		fv := *v
+		cp.Val = &fv
+	case *point.Field_B:
+		bv := *v
+		cp.Val = &bv
+	}
+	return &cp
 }
 
 func updatePointFieldVM(existing *point.Field, v vm.Value, asTag bool) bool {

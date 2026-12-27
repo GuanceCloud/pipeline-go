@@ -470,6 +470,86 @@ if code >= 500 {
 		assert.Empty(t, resAllNil.Kept)
 	})
 
+	t.Run("rename_followed_by_rewrite_and_chained_rename_no_aliasing", func(t *testing.T) {
+		arr, err := point.NewAnyArray("x", "y")
+		require.NoError(t, err)
+
+		// 1) Logging 1-line rename(raw_status, status): ProcLoggingStatus must not
+		// overwrite raw_status when writing normalized status back into the source slot.
+		assertBatchMatchesSingle(
+			t,
+			map[string]string{"ren_status.p": `rename(raw_status, status)`},
+			"ren_status.p",
+			point.Logging,
+			[]*point.Point{
+				point.NewPoint("log", point.NewKVs(map[string]any{"status": "ERR", "message": "m1"}), point.WithTime(ts)),
+				point.NewPoint("log", point.NewKVs(map[string]any{"status": "OK", "message": "m2"}), point.WithTime(ts)),
+				point.NewPoint("log", point.NewKVs(map[string]any{"message": "m3"}).SetTag("status", "WARN"), point.WithTime(ts)),
+			},
+			nil,
+		)
+
+		// 2) Rename + immediate rewrite across str/int/float/bool/tag, chained renames,
+		// physical Field_A/Field_D/Field_U, and across use("child.p").
+		scripts := map[string]string{
+			"child_ren.p": `
+rename(child_dst, child_src)
+add_key(child_src, "NEW_CHILD_SRC")
+`,
+			"ren.p": `
+rename(dst_s, src_s)
+add_key(src_s, "NEW_S")
+
+rename(dst_i, src_i)
+add_key(src_i, 999)
+
+rename(dst_f, src_f)
+add_key(src_f, 9.5)
+
+rename(dst_b, src_b)
+add_key(src_b, false)
+
+rename(dst_t, src_t)
+set_tag(src_t, "NEW_TAG")
+
+rename(mid_c, chain_a)
+rename(end_c, mid_c)
+add_key(chain_a, "CLOBBER_A")
+add_key(mid_c, "CLOBBER_MID")
+
+rename(arr_out, arr_in)
+add_key(arr_in, "NEW_ARR_STR")
+
+rename(bin_out, bin_in)
+add_key(bin_in, "NEW_BIN_STR")
+
+rename(u64_out, u64_in)
+add_key(u64_in, 123)
+
+use("child_ren.p")
+`,
+		}
+
+		mk := func(suffix string) *point.Point {
+			kvs := point.KVs{
+				point.NewKV("src_s", "ORIG_S_"+suffix),
+				point.NewKV("src_i", int64(42)),
+				point.NewKV("src_f", float64(3.25)),
+				point.NewKV("src_b", true),
+				point.NewKV("chain_a", "ORIG_CHAIN_"+suffix),
+				point.NewKV("mid_c", "PREEXISTING_MID_"+suffix),
+				point.NewKV("arr_in", arr),
+				point.NewKV("bin_in", []byte{0xde, 0xad, 0xbe, 0xef}),
+				point.NewKV("u64_in", uint64(math.MaxUint64)),
+				point.NewKV("child_src", "ORIG_CHILD_"+suffix),
+			}
+			kvs = kvs.SetTag("src_t", "ORIG_TAG_"+suffix)
+			return point.NewPoint("app", kvs, point.WithTime(ts))
+		}
+
+		assertBatchMatchesSingle(t, scripts, "ren.p", point.Logging, []*point.Point{mk("1"), mk("2")}, nil)
+	})
+
 	t.Run("all_errors_and_error_positions", func(t *testing.T) {
 		scripts := map[string]string{
 			"errpos.p": `
@@ -858,6 +938,36 @@ set_tag(env, "prod")
 		assert.Len(t, res.Kept, 3)
 		assert.Len(t, res.SubPoints, 1)
 		assert.Equal(t, uint64(0), sc.ShadowMismatches())
+	})
+
+	t.Run("shadow_oracle_with_fuel_skips_fuel_exhausted_mismatch", func(t *testing.T) {
+		scripts, errs := platypus.NewScripts(
+			map[string]string{
+				"shadow_fuel.p": `
+add_key(started, true)
+total = 0
+for i = 0; i < iters; i += 1 {
+    total += 1
+}
+add_key(total, total)
+`,
+			},
+			lang.WithCat(point.Logging),
+			lang.WithBackend(lang.BackendShadowOracle),
+		)
+		require.Empty(t, errs)
+		sc := scripts["shadow_fuel.p"]
+		defer sc.Cleanup()
+
+		pts := []*point.Point{
+			point.NewPoint("m", point.NewKVs(map[string]any{"iters": int64(10000)}), point.WithTime(ts)),
+			point.NewPoint("m", point.NewKVs(map[string]any{"iters": int64(5)}), point.WithTime(ts)),
+		}
+		res := sc.RunBatchWithEnv(pts, nil, nil, platypus.BatchEnv{Fuel: 100})
+		assert.Equal(t, 2, res.Processed)
+		assert.Equal(t, 1, res.Errors)
+		assert.Equal(t, int64(5), pts[1].Get("total"))
+		assert.Equal(t, uint64(0), sc.ShadowMismatches(), "Fuel-exhausted points must not count as spurious shadow mismatches")
 	})
 
 	t.Run("side_effect_script_skips_duplicate_shadow_writes", func(t *testing.T) {
