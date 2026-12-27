@@ -134,10 +134,31 @@ func Grok(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		}
 	}
 
+	if len(val) > maxGrokInputBytes {
+		if observer := currentGrokRunObserver(); observer != nil {
+			observeGrokRejected(observer, ctx.Name(), funcExpr.NamePos.Ln, funcExpr.NamePos.Col, grokRe.PatternHash(), len(val), "input_too_large")
+		}
+		ctx.Regs.ReturnAppend(false, ast.Bool)
+		return runtime.NewRunError(ctx, fmt.Sprintf(
+			"grok input exceeds max size %d bytes", maxGrokInputBytes), funcExpr.NamePos)
+	}
+
 	observer := currentGrokRunObserver()
 	var start time.Time
 	if observer != nil {
 		start = time.Now()
+	}
+
+	if grokRe.MatchCount() == 0 {
+		if observer != nil {
+			var meta grok.RunMeta
+			_, err = grokRe.RunToWithMeta(val, trimSpace, nil, &meta)
+			observeGrokRun(observer, ctx.Name(), funcExpr.NamePos.Ln, funcExpr.NamePos.Col, meta, len(val), err == nil, start)
+		} else {
+			_, err = grokRe.RunTo(val, trimSpace, nil)
+		}
+		ctx.Regs.ReturnAppend(err == nil, ast.Bool)
+		return nil
 	}
 
 	if grokRe.WithTypeInfo() {
@@ -146,7 +167,7 @@ func Grok(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		if observer != nil {
 			var meta grok.RunMeta
 			result, err = grokRe.RunWithTypeInfoToWithMeta(val, trimSpace, buf, &meta)
-			observeGrokRun(observer, ctx.Name(), funcExpr.NamePos.Ln, funcExpr.NamePos.Col, meta, start)
+			observeGrokRun(observer, ctx.Name(), funcExpr.NamePos.Ln, funcExpr.NamePos.Col, meta, len(val), err == nil, start)
 		} else {
 			result, err = grokRe.RunWithTypeInfoTo(val, trimSpace, buf)
 		}
@@ -187,7 +208,7 @@ func Grok(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		if observer != nil {
 			var meta grok.RunMeta
 			result, err = grokRe.RunToWithMeta(val, trimSpace, buf, &meta)
-			observeGrokRun(observer, ctx.Name(), funcExpr.NamePos.Ln, funcExpr.NamePos.Col, meta, start)
+			observeGrokRun(observer, ctx.Name(), funcExpr.NamePos.Ln, funcExpr.NamePos.Col, meta, len(val), err == nil, start)
 		} else {
 			result, err = grokRe.RunTo(val, trimSpace, buf)
 		}

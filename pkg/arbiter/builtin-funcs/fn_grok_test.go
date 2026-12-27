@@ -6,8 +6,10 @@
 package funcs
 
 import (
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine"
@@ -147,6 +149,41 @@ func BenchmarkFnGrokFastPathHit(b *testing.B) {
 	}
 	// Warm up cache.
 	if err := s.Run(nil, runtimev2.WithPrivate(map[runtimev2.TaskP]any{})); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := s.Run(nil, runtimev2.WithPrivate(map[runtimev2.TaskP]any{})); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestArbiterGrokOversizedBlobFastReject(t *testing.T) {
+	task := runtimev2.GetTask("grok_cap.p", Funcs)
+	defer runtimev2.PutTask(task)
+
+	huge := strings.Repeat("unmatched-blob ", (20<<20)/len("unmatched-blob ")+1)
+	expr := &ast.CallExpr{
+		Name: "grok",
+		ParamNormalized: []*ast.Node{
+			ast.WrapStringLiteral(&ast.StringLiteral{Val: huge}),
+			ast.WrapStringLiteral(&ast.StringLiteral{Val: "%{COMMONAPACHELOG}"}),
+			nil,
+			nil,
+		},
+	}
+	start := time.Now()
+	err := FnGrok(task, expr)
+	assert.Less(t, time.Since(start), time.Second)
+	require.NotNil(t, err)
+	assert.Contains(t, err.Error(), "grok input exceeds max size")
+}
+
+func BenchmarkFnGrokStaticExtraPatterns(b *testing.B) {
+	s, err := engine.ParseV2("bench_grok_extra.p", `v, ok = grok("123-456", "%{A:a:int}-%{B:b}", {"A": "[0-9]+", "B": "[0-9]+"})`, Funcs)
+	if err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
