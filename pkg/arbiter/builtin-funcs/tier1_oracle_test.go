@@ -829,4 +829,24 @@ r, ok = grok(s + "b", "%{NONEXISTENT_PAT}")
 		require.Empty(t, gotOverBad.CompileErr)
 		assert.Contains(t, gotOverBad.RunErr, "grok input exceeds max size")
 	})
+
+	t.Run("runeach_typed_duplicate_optional_and_large_capture_parity", func(t *testing.T) {
+		script := `
+r1, ok1 = grok("42 3.25 true hi nope", "^%{INT:i:int} %{NUMBER:f:float} %{WORD:b:bool} %{WORD:s:str} %{WORD:bad:int}$")
+r2, ok2 = grok("onlykey", "^%{WORD:k}(?:=%{INT:opt_n:int})?$")
+r3, ok3 = grok("b=987", "^(?:a=(?P<v>[a-z]+)|b=(?P<v>[0-9]+))$")
+r4, ok4 = grok("b=987", "^(?:a=%{WORD:v}|b=%{INT:v:int})$")
+r5, ok5 = grok(" pad | 7 ", "^%{DATA:raw}\\|%{DATA:num:int}$", {}, false)
+r6, ok6 = grok(" pad | 7 ", "^%{DATA:raw}\\|%{DATA:num:int}$", {}, true)
+dynExtra = {"D": "[0-9]+"}
+r7, ok7 = grok("x=55", "x=%{D:n:int}", dynExtra)
+r8, ok8 = grok("1 2 3 4 5 6 7 8 9 10 11 12 13 14", "%{INT:f1:int} %{INT:f2:int} %{INT:f3:int} %{INT:f4:int} %{INT:f5:int} %{INT:f6:int} %{INT:f7:int} %{INT:f8:int} %{INT:f9:int} %{INT:f10:int} %{INT:f11:int} %{INT:f12:int} %{INT:f13:int} %{INT:f14:int}")
+printf("%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v",
+	r1, ok1, r2, ok2, r3, ok3, r4, ok4, r5, ok5, r6, ok6, r7, ok7, len(r8), ok8)
+`
+		got := compareLegacyAndVM(t, script)
+		require.Empty(t, got.CompileErr)
+		require.Empty(t, got.RunErr)
+		assert.Contains(t, got.Stdout, "|14|true")
+	})
 }

@@ -191,11 +191,9 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		case vm.KindString:
 			n = len(x.Str)
 		case vm.KindList:
-			l, _ := v.Objects.ListSlice(x)
-			n = len(l)
+			n, _ = v.Objects.ListLen(x)
 		case vm.KindMap:
-			m, _ := v.Objects.GetMap(x.Ref)
-			n = len(m)
+			n, _ = v.Objects.MapLen(x.Ref)
 		default:
 			return 0, errors.New("unsupported type for len")
 		}
@@ -222,9 +220,7 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		}
 		return one(dst, vm.ListRefValue(v.Objects.PutList(parts)))
 	case "delete":
-		if m, ok := v.Objects.GetMap(x.Ref); ok {
-			delete(m, y.Str)
-		}
+		v.Objects.MapDelete(x.Ref, y.Str)
 		return 0, nil
 	case "time_now":
 		return one(dst, vm.IntValue(currentTimestamp(x.Str)))
@@ -384,15 +380,18 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		if compiled, ok := site.ConstData.(*compiledArbiterGrok); ok && compiled != nil {
 			re = compiled.re
 		} else {
-			m, _ := v.Objects.GetMap(a[2].Ref)
 			var extra map[string]string
-			for k, elem := range m {
-				if elem.Kind == vm.KindString {
-					if extra == nil {
-						extra = make(map[string]string, len(m))
+			if a[2].Ref != 0 {
+				v.Objects.MapRange(a[2].Ref, func(k string, elem vm.Value) bool {
+					if elem.Kind == vm.KindString {
+						if extra == nil {
+							n, _ := v.Objects.MapLen(a[2].Ref)
+							extra = make(map[string]string, n)
+						}
+						extra[k] = elem.Str
 					}
-					extra[k] = elem.Str
-				}
+					return true
+				})
 			}
 			re, err = lookupGrok(y.Str, extra)
 			if err != nil {
@@ -400,36 +399,30 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 			}
 		}
 		if re != nil {
-			if re.MatchCount() == 0 {
-				if _, err := re.RunTo(x.Str, a[3].Bool(), nil); err == nil {
-					ref, _ := v.Objects.AllocMap(0)
+			matchCount := re.MatchCount()
+			if matchCount == 0 {
+				if err := re.RunEach(x.Str, a[3].Bool(), nil); err == nil {
+					ref := v.Objects.AllocSmallMap(0)
 					return pair(dst, vm.MapRefValue(ref), true)
 				}
-			} else if re.WithTypeInfo() {
-				bufPtr, buf := acquireArbiterGrokAnyBuf()
-				if fields, err := re.RunWithTypeInfoTo(x.Str, a[3].Bool(), buf); err == nil {
-					ref, result := v.Objects.AllocMap(len(fields))
-					for i, fv := range fields {
-						result[re.MatchName(i)] = arbiterGrokScalarToVM(fv)
-					}
-					releaseArbiterGrokAnyBuf(bufPtr, fields)
-					return pair(dst, vm.MapRefValue(ref), true)
-				}
-				releaseArbiterGrokAnyBuf(bufPtr, buf)
 			} else {
-				bufPtr, buf := acquireArbiterGrokStrBuf()
-				if fields, err := re.RunTo(x.Str, a[3].Bool(), buf); err == nil {
-					ref, result := v.Objects.AllocMap(len(fields))
-					for i, fv := range fields {
-						result[re.MatchName(i)] = vm.StringValue(fv)
+				var ref uint32
+				err := re.RunEach(x.Str, a[3].Bool(), func(_ int, name string, raw string, kind grok.ValueKind) bool {
+					if ref == 0 {
+						ref = v.Objects.AllocSmallMap(matchCount)
 					}
-					releaseArbiterGrokStrBuf(bufPtr, fields)
+					v.Objects.MapSet(ref, name, arbiterGrokRawToVM(raw, kind))
+					return true
+				})
+				if err == nil {
+					if ref == 0 {
+						ref = v.Objects.AllocSmallMap(0)
+					}
 					return pair(dst, vm.MapRefValue(ref), true)
 				}
-				releaseArbiterGrokStrBuf(bufPtr, buf)
 			}
 		}
-		ref, _ := v.Objects.AllocMap(0)
+		ref := v.Objects.AllocSmallMap(0)
 		return pair(dst, typedNil(v, vm.MapRefValue(ref)), false)
 	case "dql_series_get", "dql_series_first":
 		return one(dst, vmSeries(v, x, y.Str, site.Name == "dql_series_first"))
@@ -826,17 +819,15 @@ func castVM(x vm.Value, target string) vm.Value {
 	return vm.NilValue()
 }
 
-func arbiterGrokScalarToVM(fv any) vm.Value {
-	switch val := fv.(type) {
-	case string:
-		return vm.StringValue(val)
-	case int64:
-		return vm.IntValue(val)
-	case float64:
-		return vm.FloatValue(val)
-	case bool:
-		return vm.BoolValue(val)
+func arbiterGrokRawToVM(raw string, kind grok.ValueKind) vm.Value {
+	switch kind {
+	case grok.ValueKindInt:
+		return vm.IntValue(grok.ParseInt(raw))
+	case grok.ValueKindFloat:
+		return vm.FloatValue(grok.ParseFloat(raw))
+	case grok.ValueKindBool:
+		return vm.BoolValue(grok.ParseBool(raw))
 	default:
-		return vm.NilValue()
+		return vm.StringValue(raw)
 	}
 }

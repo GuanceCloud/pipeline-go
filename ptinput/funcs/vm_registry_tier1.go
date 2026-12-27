@@ -1414,11 +1414,7 @@ func specDelete() vm.FunctionSpec {
 						default:
 							return 0, nil
 						}
-						mp, ok := v.Objects.GetMap(cur.Ref)
-						if !ok {
-							return 0, nil
-						}
-						next, exists := mp[k]
+						next, exists := v.Objects.MapGet(cur.Ref, k)
 						if !exists {
 							return 0, nil
 						}
@@ -1455,9 +1451,7 @@ func specDelete() vm.FunctionSpec {
 				}
 			}
 			if cur.Kind == vm.KindMap {
-				if mp, ok := v.Objects.GetMap(cur.Ref); ok {
-					delete(mp, cd.keyDel)
-				}
+				v.Objects.MapDelete(cur.Ref, cd.keyDel)
 			}
 			return 0, nil
 		},

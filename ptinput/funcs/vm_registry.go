@@ -1397,12 +1397,12 @@ func specLen() vm.FunctionSpec {
 			case vm.KindString:
 				n = int64(len(args[0].Str))
 			case vm.KindList:
-				if l, ok := v.Objects.ListSlice(args[0]); ok {
-					n = int64(len(l))
+				if l, ok := v.Objects.ListLen(args[0]); ok {
+					n = int64(l)
 				}
 			case vm.KindMap:
-				if m, ok := v.Objects.GetMap(args[0].Ref); ok {
-					n = int64(len(m))
+				if m, ok := v.Objects.MapLen(args[0].Ref); ok {
+					n = int64(m)
 				}
 			}
 			if len(dst) > 0 {
@@ -1864,10 +1864,10 @@ func specGrok() vm.FunctionSpec {
 				var err error
 				if observer != nil {
 					var meta grok.RunMeta
-					_, err = grokRe.RunToWithMeta(val, cd.trimSpace, nil, &meta)
+					err = grokRe.RunEachWithMeta(val, cd.trimSpace, &meta, nil)
 					observeGrokRun(observer, v.Program().Name, site.Pos.Ln, site.Pos.Col, meta, len(val), err == nil, start)
 				} else {
-					_, err = grokRe.RunTo(val, cd.trimSpace, nil)
+					err = grokRe.RunEach(val, cd.trimSpace, nil)
 				}
 				v.SetCallResult(site, 0, vm.BoolValue(err == nil))
 				return 1, nil
@@ -1880,94 +1880,49 @@ func specGrok() vm.FunctionSpec {
 				}
 			}
 
-			if grokRe.WithTypeInfo() {
-				bufPtr, buf := acquireGrokAnyBuf()
-				var (
-					result []any
-					err    error
-				)
-				if observer != nil {
-					var meta grok.RunMeta
-					result, err = grokRe.RunWithTypeInfoToWithMeta(val, cd.trimSpace, buf, &meta)
-					observeGrokRun(observer, v.Program().Name, site.Pos.Ln, site.Pos.Col, meta, len(val), err == nil, start)
-				} else {
-					result, err = grokRe.RunWithTypeInfoTo(val, cd.trimSpace, buf)
+			writeOK := true
+			emit := func(i int, _ string, raw string, kind grok.ValueKind) bool {
+				mv := grokRawToVMValue(raw, kind)
+				if fastPV != nil && i < len(cd.matchSlots) && cd.matchSlots[i] != noFieldSlot {
+					fastPV.SetSlotValue(cd.matchSlots[i], mv, false)
+					return true
 				}
-				if err != nil {
-					releaseGrokAnyBuf(bufPtr, buf)
-					v.SetCallResult(site, 0, vm.BoolValue(false))
-					return 1, nil
+				if !vmSetPointVal(v, cd.matchNorm[i], mv, false, false) {
+					writeOK = false
+					return false
 				}
-				for i, normName := range cd.matchNorm {
-					var mv vm.Value
-					if result[i] == nil {
-						mv = vm.NilValue()
-					} else {
-						switch rv := result[i].(type) {
-						case int64:
-							mv = vm.IntValue(rv)
-						case float64:
-							mv = vm.FloatValue(rv)
-						case string:
-							mv = vm.StringValue(rv)
-						case bool:
-							mv = vm.BoolValue(rv)
-						default:
-							continue
-						}
-					}
-					if fastPV != nil && i < len(cd.matchSlots) && cd.matchSlots[i] != noFieldSlot {
-						fastPV.SetSlotValue(cd.matchSlots[i], mv, false)
-					} else if !vmSetPointVal(v, normName, mv, false, false) {
-						releaseGrokAnyBuf(bufPtr, result)
-						v.SetCallResult(site, 0, vm.BoolValue(false))
-						return 1, nil
-					}
-				}
-				releaseGrokAnyBuf(bufPtr, result)
+				return true
+			}
+
+			var err error
+			if observer != nil {
+				var meta grok.RunMeta
+				err = grokRe.RunEachWithMeta(val, cd.trimSpace, &meta, emit)
+				observeGrokRun(observer, v.Program().Name, site.Pos.Ln, site.Pos.Col, meta, len(val), err == nil, start)
 			} else {
-				bufPtr, buf := acquireGrokStrBuf()
-				var (
-					result []string
-					err    error
-				)
-				if observer != nil {
-					var meta grok.RunMeta
-					result, err = grokRe.RunToWithMeta(val, cd.trimSpace, buf, &meta)
-					observeGrokRun(observer, v.Program().Name, site.Pos.Ln, site.Pos.Col, meta, len(val), err == nil, start)
-				} else {
-					result, err = grokRe.RunTo(val, cd.trimSpace, buf)
-				}
-				if err != nil {
-					releaseGrokStrBuf(bufPtr, buf)
-					v.SetCallResult(site, 0, vm.BoolValue(false))
-					return 1, nil
-				}
-				if fastPV != nil && len(cd.matchSlots) == len(cd.matchNorm) {
-					for i, slot := range cd.matchSlots {
-						if slot != noFieldSlot {
-							fastPV.SetSlotValue(slot, vm.StringValue(result[i]), false)
-						} else if !vmSetPointVal(v, cd.matchNorm[i], vm.StringValue(result[i]), false, false) {
-							releaseGrokStrBuf(bufPtr, result)
-							v.SetCallResult(site, 0, vm.BoolValue(false))
-							return 1, nil
-						}
-					}
-				} else {
-					for i, normName := range cd.matchNorm {
-						if !vmSetPointVal(v, normName, vm.StringValue(result[i]), false, false) {
-							releaseGrokStrBuf(bufPtr, result)
-							v.SetCallResult(site, 0, vm.BoolValue(false))
-							return 1, nil
-						}
-					}
-				}
-				releaseGrokStrBuf(bufPtr, result)
+				err = grokRe.RunEach(val, cd.trimSpace, emit)
+			}
+			if err != nil || !writeOK {
+				v.SetCallResult(site, 0, vm.BoolValue(false))
+				return 1, nil
 			}
 
 			v.SetCallResult(site, 0, vm.BoolValue(true))
 			return 1, nil
 		},
+	}
+}
+
+func grokRawToVMValue(raw string, kind grok.ValueKind) vm.Value {
+	switch kind {
+	case grok.ValueKindInt:
+		return vm.IntValue(grok.ParseInt(raw))
+	case grok.ValueKindFloat:
+		return vm.FloatValue(grok.ParseFloat(raw))
+	case grok.ValueKindBool:
+		return vm.BoolValue(grok.ParseBool(raw))
+	default:
+		return vm.StringValue(raw)
 	}
 }
 

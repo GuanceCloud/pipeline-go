@@ -517,3 +517,89 @@ func TestGrokZeroCaptureAndObserverParity(t *testing.T) {
 		assert.Nil(t, currentGrokRunObserver(), "nil observer must clear pointer completely")
 	})
 }
+
+func TestGrokRunEachTypedDuplicateAndTrimLegacyVMParity(t *testing.T) {
+	cases := []struct {
+		name   string
+		script string
+		msg    string
+		checks map[string]any
+	}{
+		{
+			name:   "all_typed_kinds_and_invalid_parses",
+			script: `ok = grok(_, "^%{INT:i:int} %{NUMBER:f:float} %{WORD:b:bool} %{WORD:s:str} %{WORD:bad_i:int} %{WORD:bad_f:float} %{WORD:bad_b:bool}$"); add_key(matched, ok)`,
+			msg:    "42 3.25 true hello nope nope nope",
+			checks: map[string]any{
+				"matched": true,
+				"i":       int64(42),
+				"f":       float64(3.25),
+				"b":       true,
+				"s":       "hello",
+				"bad_i":   int64(0),
+				"bad_f":   float64(0),
+				"bad_b":   false,
+			},
+		},
+		{
+			name:   "optional_unmatched_typed_group",
+			script: `ok = grok(_, "^%{WORD:k}(?:=%{INT:opt_n:int})?$"); add_key(matched, ok)`,
+			msg:    "onlykey",
+			checks: map[string]any{
+				"matched": true,
+				"k":       "onlykey",
+				"opt_n":   int64(0),
+			},
+		},
+		{
+			name:   "duplicate_capture_names_untyped",
+			script: `ok = grok(_, "^(?:a=(?P<val>[a-z]+)|b=(?P<val>[0-9]+))$"); add_key(matched, ok)`,
+			msg:    "b=987",
+			checks: map[string]any{
+				"matched": true,
+				"val":     "987",
+			},
+		},
+		{
+			name:   "duplicate_capture_names_typed",
+			script: `ok = grok(_, "^(?:a=%{WORD:val}|b=%{INT:val:int})$"); add_key(matched, ok)`,
+			msg:    "b=987",
+			checks: map[string]any{
+				"matched": true,
+				"val":     int64(987),
+			},
+		},
+		{
+			name:   "trim_space_false_vs_true_typed",
+			script: `ok = grok(_, "^%{DATA:raw}\\|%{DATA:num:int}$", false); add_key(matched, ok)`,
+			msg:    " pad | 7 ",
+			checks: map[string]any{
+				"matched": true,
+				"raw":     " pad ",
+				"num":     int64(0), // untrimmed " 7 " fails ParseInt -> 0 identically on Legacy & VM
+			},
+		},
+		{
+			name:   "trim_space_true_typed",
+			script: `ok = grok(_, "^%{DATA:raw}\\|%{DATA:num:int}$", true); add_key(matched, ok)`,
+			msg:    " pad | 7 ",
+			checks: map[string]any{
+				"matched": true,
+				"raw":     "pad",
+				"num":     int64(7),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			legErr, vmErr, ptLeg, ptVM := runLegacyAndVM(t, tc.script, map[string]any{"message": tc.msg}, nil)
+			require.NoError(t, legErr)
+			require.NoError(t, vmErr)
+			assert.Equal(t, ptLeg.Fields(), ptVM.Fields())
+			for k, want := range tc.checks {
+				assert.Equal(t, want, ptLeg.Fields()[k], "legacy key=%s", k)
+				assert.Equal(t, want, ptVM.Fields()[k], "vm key=%s", k)
+			}
+		})
+	}
+}
