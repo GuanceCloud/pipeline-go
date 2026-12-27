@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/GuanceCloud/pipeline-go/internal/grokpatterns"
 	"github.com/mssola/user_agent"
 	"github.com/tidwall/gjson"
 )
@@ -40,6 +41,7 @@ const (
 	maxURLInputBytes          = 16 << 20 // 16 MiB
 	maxURLQueryParams         = 10000
 	maxDecodeInputBytes       = 16 << 20 // 16 MiB
+	maxGrokInputBytes         = grokpatterns.MaxGrokInputBytes
 	maxSQLCoverInputBytes     = 4 << 20  // 4 MiB
 	maxUserAgentInputBytes    = 64 << 10 // 64 KiB
 	maxDateTimeFmtLen         = 4096

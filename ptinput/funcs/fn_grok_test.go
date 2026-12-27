@@ -6,12 +6,15 @@
 package funcs
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/point"
 	tu "github.com/GuanceCloud/cliutils/testutil"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGrok(t *testing.T) {
@@ -267,6 +270,12 @@ grok(_, "%{NOTSPACE:client_ip} %{NOTSPACE:http_ident} %{NOTSPACE:http_auth} \\[%
 		if info.Cost <= 0 {
 			t.Fatalf("expected positive cost, got %s", info.Cost)
 		}
+		if !info.Matched {
+			t.Fatal("expected Matched=true on matching grok run")
+		}
+		if info.InputBytes == 0 {
+			t.Fatal("expected positive InputBytes")
+		}
 	default:
 		t.Fatal("expected grok observer event")
 	}
@@ -374,4 +383,137 @@ grok(_, "^prefix:%{ANY:item}:suffix$")`,
 			tu.Equals(t, tc.expected, v)
 		})
 	}
+}
+
+func TestGrokInputSizeGuardLegacyVMParity(t *testing.T) {
+	const script = `ok = grok(_, "^%{WORD:head}"); add_key(matched, ok)`
+
+	t.Run("exact_cap_succeeds", func(t *testing.T) {
+		msg := "hello " + strings.Repeat("a", maxGrokInputBytes-len("hello "))
+		require.Equal(t, maxGrokInputBytes, len(msg))
+
+		legErr, vmErr, ptLeg, ptVM := runLegacyAndVM(t, script, map[string]any{"message": msg}, nil)
+		require.NoError(t, legErr)
+		require.NoError(t, vmErr)
+		assert.Equal(t, "hello", ptLeg.Fields()["head"])
+		assert.Equal(t, "hello", ptVM.Fields()["head"])
+		assert.Equal(t, true, ptLeg.Fields()["matched"])
+		assert.Equal(t, true, ptVM.Fields()["matched"])
+	})
+
+	t.Run("cap_plus_one_rejected_identically", func(t *testing.T) {
+		msg := "hello " + strings.Repeat("a", maxGrokInputBytes-len("hello ")+1)
+		require.Equal(t, maxGrokInputBytes+1, len(msg))
+
+		legErr, vmErr, ptLeg, ptVM := runLegacyAndVM(t, script, map[string]any{"message": msg}, nil)
+		require.Error(t, legErr)
+		require.Error(t, vmErr)
+		assert.Contains(t, legErr.Error(), "grok input exceeds max size")
+		assert.Contains(t, vmErr.Error(), "grok input exceeds max size")
+		assert.Nil(t, ptLeg.Fields()["head"])
+		assert.Nil(t, ptVM.Fields()["head"])
+	})
+
+	t.Run("huge_20mib_blob_aborts_immediately", func(t *testing.T) {
+		blob := strings.Repeat("unmatched-log-blob ", (20<<20)/len("unmatched-log-blob ")+1)
+		start := time.Now()
+		legErr, vmErr, _, _ := runLegacyAndVM(t, `grok(_, "%{COMMONAPACHELOG}")`, map[string]any{"message": blob}, nil)
+		assert.Less(t, time.Since(start), 2*time.Second)
+		require.Error(t, legErr)
+		require.Error(t, vmErr)
+		assert.Contains(t, legErr.Error(), "grok input exceeds max size")
+		assert.Contains(t, vmErr.Error(), "grok input exceeds max size")
+	})
+}
+
+func TestGrokZeroCaptureAndObserverParity(t *testing.T) {
+	t.Run("zero_capture_match_and_mismatch_parity", func(t *testing.T) {
+		const script = `ok = grok(_, "hello [0-9]+"); add_key(matched, ok)`
+		for _, tc := range []struct {
+			msg  string
+			want bool
+		}{
+			{"prefix hello 42 suffix", true},
+			{"no match here", false},
+		} {
+			legErr, vmErr, ptLeg, ptVM := runLegacyAndVM(t, script, map[string]any{"message": tc.msg}, nil)
+			require.NoError(t, legErr)
+			require.NoError(t, vmErr)
+			assert.Equal(t, tc.want, ptLeg.Fields()["matched"])
+			assert.Equal(t, tc.want, ptVM.Fields()["matched"])
+		}
+	})
+
+	t.Run("observer_reports_match_mismatch_and_oversized_on_both_backends", func(t *testing.T) {
+		var events []GrokRunInfo
+		SetGrokRunObserver(func(info GrokRunInfo) {
+			events = append(events, info)
+		})
+		defer SetGrokRunObserver(nil)
+
+		const script = `ok = grok(_, "^%{WORD:w} %{INT:n:int}$"); add_key(matched, ok)`
+
+		// Match on both Legacy and VM
+		legErr, vmErr, _, _ := runLegacyAndVM(t, script, map[string]any{"message": "abc 123"}, nil)
+		require.NoError(t, legErr)
+		require.NoError(t, vmErr)
+		require.Len(t, events, 2)
+		for _, ev := range events {
+			assert.True(t, ev.Matched)
+			assert.Equal(t, len("abc 123"), ev.InputBytes)
+			assert.Equal(t, "none", ev.FallbackReason)
+			assert.NotZero(t, ev.PatternHash)
+		}
+
+		// Mismatch on both Legacy and VM
+		events = events[:0]
+		legErr, vmErr, _, _ = runLegacyAndVM(t, script, map[string]any{"message": "nope"}, nil)
+		require.NoError(t, legErr)
+		require.NoError(t, vmErr)
+		require.Len(t, events, 2)
+		for _, ev := range events {
+			assert.False(t, ev.Matched)
+			assert.Equal(t, len("nope"), ev.InputBytes)
+			assert.Equal(t, "none", ev.FallbackReason)
+			assert.NotZero(t, ev.PatternHash)
+		}
+
+		// Oversized rejection on both Legacy and VM
+		events = events[:0]
+		over := strings.Repeat("x", maxGrokInputBytes+1)
+		legErr, vmErr, _, _ = runLegacyAndVM(t, script, map[string]any{"message": over}, nil)
+		require.Error(t, legErr)
+		require.Error(t, vmErr)
+		require.Len(t, events, 2)
+		for _, ev := range events {
+			assert.False(t, ev.Matched)
+			assert.Equal(t, maxGrokInputBytes+1, ev.InputBytes)
+			assert.Equal(t, "input_too_large", ev.FallbackReason)
+			assert.NotZero(t, ev.PatternHash)
+		}
+	})
+
+	t.Run("slow_grok_observer_threshold_and_clear", func(t *testing.T) {
+		var count int
+		SetSlowGrokObserver(time.Hour, func(info GrokRunInfo) {
+			count++
+		})
+		defer SetGrokRunObserver(nil)
+
+		legErr, vmErr, _, _ := runLegacyAndVM(t, `grok(_, "%{WORD:w}")`, map[string]any{"message": "fast"}, nil)
+		require.NoError(t, legErr)
+		require.NoError(t, vmErr)
+		assert.Equal(t, 0, count, "fast run must not fire slow observer")
+
+		SetSlowGrokObserver(0, func(info GrokRunInfo) {
+			count++
+		})
+		legErr, vmErr, _, _ = runLegacyAndVM(t, `grok(_, "%{WORD:w}")`, map[string]any{"message": "fast"}, nil)
+		require.NoError(t, legErr)
+		require.NoError(t, vmErr)
+		assert.Equal(t, 2, count)
+
+		SetSlowGrokObserver(time.Millisecond, nil)
+		assert.Nil(t, currentGrokRunObserver(), "nil observer must clear pointer completely")
+	})
 }

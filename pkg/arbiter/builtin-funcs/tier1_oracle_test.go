@@ -753,3 +753,80 @@ printf("%s|%s|%s|%s|%s", s, u["port"], d, ua["browser"], sq)
 		})
 	}
 }
+
+func TestArbiterGrokGuardAndStaticPrecompileOracleParity(t *testing.T) {
+	t.Run("static_dynamic_zero_capture_and_extra_patterns", func(t *testing.T) {
+		script := `
+r1, ok1 = grok("123", "%{INT:x:int}")
+r2, ok2 = grok("123", "%{MY:x:int}", {"MY": "[0-9]+"})
+r3, ok3 = grok("abc", "%{MY:x}", {"MY": "[0-9]+", "MY": "[a-z]+"})
+r4, ok4 = grok("123", "%{INT:x}", {"UNUSED": "a", "UNUSED": 999})
+r5, ok5 = grok("hello 42", "hello [0-9]+")
+r6, ok6 = grok("nope", "hello [0-9]+")
+dyn = "%{WORD:w}"
+r7, ok7 = grok("alpha", dyn)
+r8, ok8 = grok("  hi  ", "%{WORD:w}", {}, false)
+r9, ok9 = grok("2001:db8::1 - frank [15/Jun/2026:13:55:36 -0700] \"GET /ok HTTP/1.1\" 200 42", "%{COMMONAPACHELOG}")
+if false {
+	bad, badok = grok("x", "%{DOES_NOT_EXIST}")
+}
+printf("%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v",
+	r1, ok1, r2, ok2, r3, ok3, r4, ok4, r5, ok5, r6, ok6, r7, ok7, r8, ok8, r9["clientip"], ok9)
+`
+		got := compareLegacyAndVM(t, script)
+		require.Empty(t, got.CompileErr)
+		require.Empty(t, got.RunErr)
+		assert.Contains(t, got.Stdout, "2001:db8::1|true")
+	})
+
+	t.Run("duplicate_key_non_string_override_in_extra_patterns", func(t *testing.T) {
+		// {"MY": "[0-9]+", "MY": 123} leaves MY as non-string at runtime, so
+		// "%{MY:x}" must fail with missing pattern identically on Legacy and VM.
+		script := `r, ok = grok("123", "%{MY:x}", {"MY": "[0-9]+", "MY": 123})`
+		got := compareLegacyAndVM(t, script)
+		require.Empty(t, got.CompileErr)
+		assert.Contains(t, got.RunErr, "no pattern found")
+	})
+
+	t.Run("oversized_grok_input_guard_parity", func(t *testing.T) {
+		const maxCap = 4 << 20
+
+		// Build a 4 MiB string inside script via exponential doubling (2^22 = 4 MiB).
+		exactScript := `
+s = "a"
+for i = 0; i < 22; i += 1 {
+	s = s + s
+}
+r, ok = grok(s, "^%{WORD:w}")
+printf("%d|%v", len(r["w"]), ok)
+`
+		gotExact := compareLegacyAndVM(t, exactScript)
+		require.Empty(t, gotExact.CompileErr)
+		require.Empty(t, gotExact.RunErr)
+		assert.Equal(t, fmt.Sprintf("%d|true", maxCap), gotExact.Stdout)
+
+		// 4 MiB + 1 byte must be rejected identically on Legacy and VM.
+		overScript := `
+s = "a"
+for i = 0; i < 22; i += 1 {
+	s = s + s
+}
+r, ok = grok(s + "b", "%{COMMONAPACHELOG}")
+`
+		gotOver := compareLegacyAndVM(t, overScript)
+		require.Empty(t, gotOver.CompileErr)
+		assert.Contains(t, gotOver.RunErr, "grok input exceeds max size")
+
+		// Oversized input with invalid pattern must reject identically on Legacy and VM.
+		overBadPat := `
+s = "a"
+for i = 0; i < 22; i += 1 {
+	s = s + s
+}
+r, ok = grok(s + "b", "%{NONEXISTENT_PAT}")
+`
+		gotOverBad := compareLegacyAndVM(t, overBadPat)
+		require.Empty(t, gotOverBad.CompileErr)
+		assert.Contains(t, gotOverBad.RunErr, "grok input exceeds max size")
+	})
+}

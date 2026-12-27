@@ -1816,10 +1816,10 @@ func specGrok() vm.FunctionSpec {
 			}
 
 			ctx.RecordInputKey(vmNormKey(key))
-			names := gRe.MatchNames()
-			matchNorm := make([]string, len(names))
-			for i, name := range names {
-				norm := vmNormKey(name)
+			matchCount := gRe.MatchCount()
+			matchNorm := make([]string, matchCount)
+			for i := 0; i < matchCount; i++ {
+				norm := vmNormKey(gRe.MatchName(i))
 				matchNorm[i] = norm
 				ctx.RecordOutputKey(norm)
 			}
@@ -1845,10 +1845,32 @@ func specGrok() vm.FunctionSpec {
 				return 1, nil
 			}
 
+			if len(val) > maxGrokInputBytes {
+				if observer := currentGrokRunObserver(); observer != nil {
+					observeGrokRejected(observer, v.Program().Name, site.Pos.Ln, site.Pos.Col, grokRe.PatternHash(), len(val), "input_too_large")
+				}
+				v.SetCallResult(site, 0, vm.BoolValue(false))
+				return 1, errchain.NewErr(v.Program().Name, site.Pos,
+					fmt.Sprintf("grok input exceeds max size %d bytes", maxGrokInputBytes))
+			}
+
 			observer := currentGrokRunObserver()
 			var start time.Time
 			if observer != nil {
 				start = time.Now()
+			}
+
+			if len(cd.matchNorm) == 0 {
+				var err error
+				if observer != nil {
+					var meta grok.RunMeta
+					_, err = grokRe.RunToWithMeta(val, cd.trimSpace, nil, &meta)
+					observeGrokRun(observer, v.Program().Name, site.Pos.Ln, site.Pos.Col, meta, len(val), err == nil, start)
+				} else {
+					_, err = grokRe.RunTo(val, cd.trimSpace, nil)
+				}
+				v.SetCallResult(site, 0, vm.BoolValue(err == nil))
+				return 1, nil
 			}
 
 			var fastPV *ptinput.PointView
@@ -1867,7 +1889,7 @@ func specGrok() vm.FunctionSpec {
 				if observer != nil {
 					var meta grok.RunMeta
 					result, err = grokRe.RunWithTypeInfoToWithMeta(val, cd.trimSpace, buf, &meta)
-					observeGrokRun(observer, v.Program().Name, site.Pos.Ln, site.Pos.Col, meta, start)
+					observeGrokRun(observer, v.Program().Name, site.Pos.Ln, site.Pos.Col, meta, len(val), err == nil, start)
 				} else {
 					result, err = grokRe.RunWithTypeInfoTo(val, cd.trimSpace, buf)
 				}
@@ -1912,7 +1934,7 @@ func specGrok() vm.FunctionSpec {
 				if observer != nil {
 					var meta grok.RunMeta
 					result, err = grokRe.RunToWithMeta(val, cd.trimSpace, buf, &meta)
-					observeGrokRun(observer, v.Program().Name, site.Pos.Ln, site.Pos.Col, meta, start)
+					observeGrokRun(observer, v.Program().Name, site.Pos.Ln, site.Pos.Col, meta, len(val), err == nil, start)
 				} else {
 					result, err = grokRe.RunTo(val, cd.trimSpace, buf)
 				}

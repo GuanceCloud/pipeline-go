@@ -6,19 +6,28 @@
 package funcs
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/GuanceCloud/grok"
+	"github.com/GuanceCloud/pipeline-go/internal/grokpatterns"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 )
 
-const maxPooledArbiterGrokBufCap = 256
+const (
+	maxPooledArbiterGrokBufCap = 256
+	maxGrokInputBytes          = grokpatterns.MaxGrokInputBytes
+)
+
+type compiledArbiterGrok struct {
+	re *grok.GrokRegexp
+}
 
 var (
 	arbiterGrokStrBufPool = sync.Pool{New: func() any { s := make([]string, 0, 16); return &s }}
@@ -102,8 +111,59 @@ var FnGrokDesc = runtimev2.FnDesc{
 	},
 }
 
+func tryCompileStaticArbiterGrok(funcExpr *ast.CallExpr) *compiledArbiterGrok {
+	if funcExpr == nil || len(funcExpr.ParamNormalized) < 2 {
+		return nil
+	}
+	patNode := funcExpr.ParamNormalized[1]
+	if patNode == nil || patNode.NodeType != ast.TypeStringLiteral {
+		return nil
+	}
+	pattern := patNode.StringLiteral().Val
+
+	var extra map[string]string
+	if len(funcExpr.ParamNormalized) > 2 && funcExpr.ParamNormalized[2] != nil {
+		extraNode := funcExpr.ParamNormalized[2]
+		if extraNode.NodeType != ast.TypeMapLiteral {
+			return nil
+		}
+		kvList := extraNode.MapLiteral().KeyValeList
+		for _, kv := range kvList {
+			if kv[0] == nil || kv[1] == nil || kv[0].NodeType != ast.TypeStringLiteral {
+				return nil
+			}
+			k := kv[0].StringLiteral().Val
+			switch kv[1].NodeType {
+			case ast.TypeStringLiteral:
+				if extra == nil {
+					extra = make(map[string]string, len(kvList))
+				}
+				extra[k] = kv[1].StringLiteral().Val
+			case ast.TypeIntegerLiteral, ast.TypeFloatLiteral, ast.TypeBoolLiteral, ast.TypeNilLiteral:
+				// Match runtime map literal overwrite semantics when a later
+				// duplicate key replaces a string value with a non-string literal.
+				delete(extra, k)
+			default:
+				return nil
+			}
+		}
+	}
+
+	re, err := lookupGrok(pattern, extra)
+	if err != nil || re == nil {
+		return nil
+	}
+	return &compiledArbiterGrok{re: re}
+}
+
 func FnGrokCheck(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
-	return runtimev2.CheckPassParam(ctx, funcExpr, FnGrokDesc.Params)
+	if err := runtimev2.CheckPassParam(ctx, funcExpr, FnGrokDesc.Params); err != nil {
+		return err
+	}
+	if compiled := tryCompileStaticArbiterGrok(funcExpr); compiled != nil {
+		funcExpr.PrivateData = compiled
+	}
+	return nil
 }
 
 var defaultPatterns = runtime.DenormalizedGlobalPatterns
@@ -114,14 +174,22 @@ func FnGrok(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	pattern, err := runtimev2.GetParamString(ctx, funcExpr, FnGrokDesc.Params, 1)
-	if err != nil {
-		return err
-	}
+	var grokRe *grok.GrokRegexp
+	compiled, _ := funcExpr.PrivateData.(*compiledArbiterGrok)
 
-	extraPatterns, err := runtimev2.GetParamMap(ctx, funcExpr, FnGrokDesc.Params, 2)
-	if err != nil {
-		return err
+	var (
+		pattern       string
+		extraPatterns map[string]any
+	)
+	if compiled == nil {
+		pattern, err = runtimev2.GetParamString(ctx, funcExpr, FnGrokDesc.Params, 1)
+		if err != nil {
+			return err
+		}
+		extraPatterns, err = runtimev2.GetParamMap(ctx, funcExpr, FnGrokDesc.Params, 2)
+		if err != nil {
+			return err
+		}
 	}
 
 	trim, err := runtimev2.GetParamBool(ctx, funcExpr, FnGrokDesc.Params, 3)
@@ -129,26 +197,51 @@ func FnGrok(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	var extra map[string]string
-	if len(extraPatterns) > 0 {
-		for k, v := range extraPatterns {
-			if s, ok := v.(string); ok {
-				if extra == nil {
-					extra = make(map[string]string, len(extraPatterns))
-				}
-				extra[k] = s
-			}
-		}
+	if len(val) > maxGrokInputBytes {
+		return runtimev2.NewRunError(ctx, fmt.Sprintf(
+			"grok input exceeds max size %d bytes", maxGrokInputBytes), funcExpr.NamePos)
 	}
 
-	grokRe, runErr := lookupGrok(pattern, extra)
-	if runErr != nil {
-		return runtimev2.NewRunError(ctx, runErr.Error(), funcExpr.NamePos)
+	if compiled != nil {
+		grokRe = compiled.re
+	} else {
+		var extra map[string]string
+		if len(extraPatterns) > 0 {
+			for k, v := range extraPatterns {
+				if s, ok := v.(string); ok {
+					if extra == nil {
+						extra = make(map[string]string, len(extraPatterns))
+					}
+					extra[k] = s
+				}
+			}
+		}
+
+		var runErr error
+		grokRe, runErr = lookupGrok(pattern, extra)
+		if runErr != nil {
+			return runtimev2.NewRunError(ctx, runErr.Error(), funcExpr.NamePos)
+		}
 	}
 	if grokRe == nil {
 		ctx.Regs.ReturnAppend(
 			runtimev2.V{V: map[string]any(nil), T: ast.Map},
 			runtimev2.V{V: false, T: ast.Bool},
+		)
+		return nil
+	}
+
+	if grokRe.MatchCount() == 0 {
+		if _, err := grokRe.RunTo(val, trim, nil); err != nil {
+			ctx.Regs.ReturnAppend(
+				runtimev2.V{V: map[string]any(nil), T: ast.Map},
+				runtimev2.V{V: false, T: ast.Bool},
+			)
+			return nil
+		}
+		ctx.Regs.ReturnAppend(
+			runtimev2.V{V: map[string]any{}, T: ast.Map},
+			runtimev2.V{V: true, T: ast.Bool},
 		)
 		return nil
 	}

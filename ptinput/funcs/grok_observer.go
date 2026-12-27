@@ -22,29 +22,54 @@ type GrokRunInfo struct {
 	FallbackReason string
 	WorkUnits      int
 	Cost           time.Duration
+	InputBytes     int
+	Matched        bool
 }
 
 type GrokRunObserver func(info GrokRunInfo)
 
-var grokRunObserver atomic.Value
+var grokRunObserver atomic.Pointer[GrokRunObserver]
 
-type grokRunObserverHolder struct {
-	observer GrokRunObserver
+// SetGrokRunObserver registers an optional process-wide observer for Grok
+// executions. Passing nil clears the observer so the hot path performs only a
+// single atomic pointer load with zero allocations or timing overhead.
+func SetGrokRunObserver(observer GrokRunObserver) {
+	if observer == nil {
+		grokRunObserver.Store(nil)
+		return
+	}
+	fn := observer
+	grokRunObserver.Store(&fn)
 }
 
-func SetGrokRunObserver(observer GrokRunObserver) {
-	grokRunObserver.Store(grokRunObserverHolder{observer: observer})
+// SetSlowGrokObserver registers an observer that invokes onSlow only when a
+// Grok execution takes at least threshold (or on every run if threshold <= 0).
+// Passing nil clears the active observer with zero hot-path overhead.
+func SetSlowGrokObserver(threshold time.Duration, onSlow GrokRunObserver) {
+	if onSlow == nil {
+		SetGrokRunObserver(nil)
+		return
+	}
+	if threshold <= 0 {
+		SetGrokRunObserver(onSlow)
+		return
+	}
+	SetGrokRunObserver(func(info GrokRunInfo) {
+		if info.Cost >= threshold {
+			onSlow(info)
+		}
+	})
 }
 
 func currentGrokRunObserver() GrokRunObserver {
-	v := grokRunObserver.Load()
-	if v == nil {
+	p := grokRunObserver.Load()
+	if p == nil {
 		return nil
 	}
-	return v.(grokRunObserverHolder).observer
+	return *p
 }
 
-func observeGrokRun(observer GrokRunObserver, scriptName string, line, column int, meta grok.RunMeta, start time.Time) {
+func observeGrokRun(observer GrokRunObserver, scriptName string, line, column int, meta grok.RunMeta, inputBytes int, matched bool, start time.Time) {
 	if observer == nil {
 		return
 	}
@@ -63,5 +88,31 @@ func observeGrokRun(observer GrokRunObserver, scriptName string, line, column in
 		FallbackReason: meta.FallbackReason.String(),
 		WorkUnits:      meta.WorkUnits,
 		Cost:           time.Since(start),
+		InputBytes:     inputBytes,
+		Matched:        matched,
+	})
+}
+
+func observeGrokRejected(observer GrokRunObserver, scriptName string, line, column int, patternHash uint64, inputBytes int, reason string) {
+	if observer == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			l.Errorf("grok run observer panic: %v\n%s", r, debug.Stack())
+		}
+	}()
+
+	observer(GrokRunInfo{
+		ScriptName:     scriptName,
+		Line:           line,
+		Column:         column,
+		PatternHash:    patternHash,
+		Path:           grok.RunPathRegexp.String(),
+		FallbackReason: reason,
+		WorkUnits:      0,
+		Cost:           0,
+		InputBytes:     inputBytes,
+		Matched:        false,
 	})
 }

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GuanceCloud/grok"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/logging"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
@@ -373,27 +374,43 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		}
 		return pair(dst, result, len(matches) > 0)
 	case "grok":
-		m, _ := v.Objects.GetMap(a[2].Ref)
-		var extra map[string]string
-		for k, elem := range m {
-			if elem.Kind == vm.KindString {
-				if extra == nil {
-					extra = make(map[string]string, len(m))
+		if len(x.Str) > maxGrokInputBytes {
+			return 0, fmt.Errorf("grok input exceeds max size %d bytes", maxGrokInputBytes)
+		}
+		var (
+			re  *grok.GrokRegexp
+			err error
+		)
+		if compiled, ok := site.ConstData.(*compiledArbiterGrok); ok && compiled != nil {
+			re = compiled.re
+		} else {
+			m, _ := v.Objects.GetMap(a[2].Ref)
+			var extra map[string]string
+			for k, elem := range m {
+				if elem.Kind == vm.KindString {
+					if extra == nil {
+						extra = make(map[string]string, len(m))
+					}
+					extra[k] = elem.Str
 				}
-				extra[k] = elem.Str
+			}
+			re, err = lookupGrok(y.Str, extra)
+			if err != nil {
+				return 0, err
 			}
 		}
-		re, err := lookupGrok(y.Str, extra)
-		if err != nil {
-			return 0, err
-		}
 		if re != nil {
-			if re.WithTypeInfo() {
+			if re.MatchCount() == 0 {
+				if _, err := re.RunTo(x.Str, a[3].Bool(), nil); err == nil {
+					ref, _ := v.Objects.AllocMap(0)
+					return pair(dst, vm.MapRefValue(ref), true)
+				}
+			} else if re.WithTypeInfo() {
 				bufPtr, buf := acquireArbiterGrokAnyBuf()
 				if fields, err := re.RunWithTypeInfoTo(x.Str, a[3].Bool(), buf); err == nil {
 					ref, result := v.Objects.AllocMap(len(fields))
 					for i, fv := range fields {
-						result[re.MatchName(i)] = v.Objects.FromAny(ast.DectDataType(fv))
+						result[re.MatchName(i)] = arbiterGrokScalarToVM(fv)
 					}
 					releaseArbiterGrokAnyBuf(bufPtr, fields)
 					return pair(dst, vm.MapRefValue(ref), true)
@@ -807,4 +824,19 @@ func castVM(x vm.Value, target string) vm.Value {
 		return vm.StringValue("")
 	}
 	return vm.NilValue()
+}
+
+func arbiterGrokScalarToVM(fv any) vm.Value {
+	switch val := fv.(type) {
+	case string:
+		return vm.StringValue(val)
+	case int64:
+		return vm.IntValue(val)
+	case float64:
+		return vm.FloatValue(val)
+	case bool:
+		return vm.BoolValue(val)
+	default:
+		return vm.NilValue()
+	}
 }
