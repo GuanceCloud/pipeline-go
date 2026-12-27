@@ -37,6 +37,7 @@ type FieldSchema struct {
 	hasLongKey    bool      // true if any schema key has len >= 64
 	firstCharMask [4]uint64 // 256-bit mask of first byte of schema keys
 	hasEmptyKey   bool
+	msgSlot       int32 // slot index of "message", or -1 if absent
 	timeSlot      int32 // slot index of "time", or -1 if absent
 	statusSlot    int32 // slot index of "status", or -1 if absent
 }
@@ -46,6 +47,7 @@ func NewFieldSchema(names ...string) *FieldSchema {
 	fs := &FieldSchema{
 		names:      make([]string, 0, len(names)),
 		index:      make(map[string]FieldSlot, len(names)),
+		msgSlot:    -1,
 		timeSlot:   -1,
 		statusSlot: -1,
 	}
@@ -64,6 +66,8 @@ func NewFieldSchema(names ...string) *FieldSchema {
 		fs.index[name] = slot
 		fs.names = append(fs.names, name)
 		switch name {
+		case Originkey:
+			fs.msgSlot = int32(slot)
 		case "time":
 			fs.timeSlot = int32(slot)
 		case "status":
@@ -121,16 +125,21 @@ const (
 	slotDeleted           // deleted in PointView
 )
 
+const (
+	cellFlagIsTag uint8 = 1 << iota
+	cellFlagLoaded
+	cellFlagHasVMVal
+)
+
+// slotCell is packed to 64 bytes (1 cache line).
 type slotCell struct {
-	vmVal    vm.Value     // zero-boxing scalar value when hasVMVal == true
-	val      any          // boxed value when loaded == true (legacy GetSlot or composite value)
-	kv       *point.Field // non-nil when bound lazily from pt.KVs()
-	dtype    ast.DType
-	kvIdx1   uint32 // 1-based index into pt.KVs() (0 means not yet in pt.KVs()); zero value is slotMissing!
-	isTag    bool
-	loaded   bool
-	hasVMVal bool
-	state    slotState
+	vmVal  vm.Value     // 32B — zero-boxing scalar value when flags&cellFlagHasVMVal != 0
+	val    any          // 16B — boxed value when flags&cellFlagLoaded != 0
+	kv     *point.Field // 8B  — non-nil when bound lazily from pt.KVs() or preserved physical field
+	kvIdx1 uint32       // 4B  — 1-based index into pt.KVs() (0 means not yet in pt.KVs())
+	dtype  uint8        // 1B  — compact ast.DType (values 0..8)
+	state  slotState    // 1B
+	flags  uint8        // 1B  — cellFlagIsTag | cellFlagLoaded | cellFlagHasVMVal
 }
 
 const maxPooledViewSlots = 1024
@@ -173,6 +182,7 @@ type PointView struct {
 	ptWindowPool         *ptwindow.WindowPool
 	winKeyVal            [2][]string
 	ptWindowRegistered   bool
+	envMutated           bool
 
 	slotAdapter pointViewSlotInput
 }
@@ -229,10 +239,13 @@ func (pv *PointView) Reset() {
 	pv.refTable = nil
 	pv.cache = nil
 	pv.ptWindowPool = nil
-	pv.winKeyVal = [2][]string{}
-	pv.ptWindowRegistered = false
-	for i := range pv.subPlpt {
-		pv.subPlpt[i] = nil
+	if pv.ptWindowRegistered {
+		pv.winKeyVal = [2][]string{}
+		pv.ptWindowRegistered = false
+	}
+	pv.envMutated = false
+	if len(pv.subPlpt) > 0 {
+		clear(pv.subPlpt)
 	}
 	if cap(pv.subPlpt) > 64 {
 		pv.subPlpt = nil
@@ -255,20 +268,69 @@ func (pv *PointView) Schema() *FieldSchema {
 // Bind attaches pt to pv under schema using a single linear pass over pt.KVs()
 // to project only the fields referenced by schema into O(1) slots.
 func (pv *PointView) Bind(pt *point.Point, cat point.Category, schema *FieldSchema) {
+	pv.PrepareBatch(cat, schema, nil, nil, nil, nil, nil)
+	pv.RebindBatchPoint(pt)
+}
+
+// PrepareBatch configures batch-constant metadata and script/enrichment
+// dependencies once before iterating over a batch of points with RebindBatchPoint.
+func (pv *PointView) PrepareBatch(
+	cat point.Category,
+	schema *FieldSchema,
+	bkt *plmap.AggBuckets,
+	cache *plcache.Cache,
+	win *ptwindow.WindowPool,
+	db ipdb.IPdb,
+	ref refertable.PlReferTables,
+) {
 	pv.owner = nil
-	pv.disableStatusMapping = false
-	pv.aggBuckets = nil
-	pv.ipdb = nil
-	pv.refTable = nil
-	pv.cache = nil
-	pv.ptWindowPool = nil
-	pv.winKeyVal = [2][]string{}
-	pv.ptWindowRegistered = false
-	for i := range pv.subPlpt {
-		pv.subPlpt[i] = nil
+	pv.category = cat
+	pv.schema = schema
+	pv.aggBuckets = bkt
+	pv.cache = cache
+	pv.ptWindowPool = win
+	pv.ipdb = db
+	pv.refTable = ref
+	pv.envMutated = false
+	pv.slotAdapter.pv = pv
+
+	n := schema.Len()
+	if cap(pv.cells) < n {
+		pv.cells = make([]slotCell, n)
+	} else {
+		pv.cells = pv.cells[:n]
 	}
-	pv.subPlpt = pv.subPlpt[:0]
-	pv.bindPoint(pt, cat, schema)
+	if cap(pv.dirtyList) < n {
+		pv.dirtyList = make([]FieldSlot, 0, n)
+	} else {
+		pv.dirtyList = pv.dirtyList[:0]
+	}
+}
+
+// RebindBatchPoint resets per-point state and projects pt's KVs into the
+// pre-configured batch PointView without rewriting batch-constant pointers.
+func (pv *PointView) RebindBatchPoint(pt *point.Point) {
+	pv.disableStatusMapping = false
+	if pv.ptWindowRegistered {
+		pv.winKeyVal = [2][]string{}
+		pv.ptWindowRegistered = false
+	}
+	if len(pv.subPlpt) > 0 {
+		clear(pv.subPlpt)
+		if cap(pv.subPlpt) > 64 {
+			pv.subPlpt = nil
+		} else {
+			pv.subPlpt = pv.subPlpt[:0]
+		}
+	}
+	pv.bindPoint(pt, pv.category, pv.schema)
+}
+
+// EnvMutated reports whether any batch-constant dependency pointer (AggBuckets,
+// Cache, PtWindowPool, IPDB, ReferTables) was modified via a setter since the
+// last PrepareBatch call.
+func (pv *PointView) EnvMutated() bool {
+	return pv.envMutated
 }
 
 // BindBatch attaches pt to pv for pooled batch execution with script resources.
@@ -280,20 +342,8 @@ func (pv *PointView) BindBatch(
 	cache *plcache.Cache,
 	win *ptwindow.WindowPool,
 ) {
-	pv.owner = nil
-	pv.disableStatusMapping = false
-	pv.aggBuckets = bkt
-	pv.ipdb = nil
-	pv.refTable = nil
-	pv.cache = cache
-	pv.ptWindowPool = win
-	pv.winKeyVal = [2][]string{}
-	pv.ptWindowRegistered = false
-	for i := range pv.subPlpt {
-		pv.subPlpt[i] = nil
-	}
-	pv.subPlpt = pv.subPlpt[:0]
-	pv.bindPoint(pt, cat, schema)
+	pv.PrepareBatch(cat, schema, bkt, cache, win, nil, nil)
+	pv.RebindBatchPoint(pt)
 }
 
 // BindPt attaches an existing *Pt wrapper to pv under schema so single-point
@@ -307,8 +357,11 @@ func (pv *PointView) BindPt(owner *Pt, schema *FieldSchema) {
 	pv.refTable = nil
 	pv.cache = nil
 	pv.ptWindowPool = nil
-	pv.winKeyVal = [2][]string{}
-	pv.ptWindowRegistered = false
+	pv.envMutated = false
+	if pv.ptWindowRegistered {
+		pv.winKeyVal = [2][]string{}
+		pv.ptWindowRegistered = false
+	}
 	pv.bindPoint(owner.pt, owner.category, schema)
 	pv.dropped = owner.drop
 }
@@ -369,6 +422,7 @@ func (pv *PointView) bindPoint(pt *point.Point, cat point.Category, schema *Fiel
 	hasLong := schema.hasLongKey
 	fcMask := schema.firstCharMask
 	hasEmpty := schema.hasEmptyKey
+	msgSlot := schema.msgSlot
 	smallSchema := n <= 8
 	names := schema.names
 	idxMap := schema.index
@@ -379,44 +433,53 @@ func (pv *PointView) bindPoint(pt *point.Point, cat point.Category, schema *Fiel
 			continue
 		}
 		k := kv.Key
-		kl := len(k)
-		if kl == 0 {
-			if !hasEmpty {
-				continue
-			}
+		var slot FieldSlot
+		var found bool
+		if msgSlot >= 0 && k == Originkey {
+			slot = FieldSlot(msgSlot)
+			found = true
 		} else {
-			if kl < 64 {
-				if lenMask&(uint64(1)<<uint(kl)) == 0 {
+			kl := len(k)
+			if kl == 0 {
+				if !hasEmpty {
 					continue
 				}
-			} else if !hasLong {
-				continue
-			}
-			b := k[0]
-			if fcMask[b>>6]&(uint64(1)<<(b&63)) == 0 {
-				continue
-			}
-		}
-
-		var slot FieldSlot
-		found := false
-		if smallSchema {
-			for s := 0; s < n; s++ {
-				if names[s] == k {
-					slot = FieldSlot(s)
-					found = true
-					break
+			} else {
+				if kl < 64 {
+					if lenMask&(uint64(1)<<uint(kl)) == 0 {
+						continue
+					}
+				} else if !hasLong {
+					continue
+				}
+				b := k[0]
+				if fcMask[b>>6]&(uint64(1)<<(b&63)) == 0 {
+					continue
 				}
 			}
-		} else {
-			slot, found = idxMap[k]
+
+			if smallSchema {
+				for s := 0; s < n; s++ {
+					if names[s] == k {
+						slot = FieldSlot(s)
+						found = true
+						break
+					}
+				}
+			} else {
+				slot, found = idxMap[k]
+			}
 		}
 		if found && pv.cells[slot].state == slotMissing {
+			var flags uint8
+			if kv.IsTag {
+				flags = cellFlagIsTag
+			}
 			pv.cells[slot] = slotCell{
 				kv:     kv,
 				kvIdx1: uint32(i + 1),
-				isTag:  kv.IsTag,
 				state:  slotBound,
+				flags:  flags,
 			}
 			remaining--
 			if remaining == 0 {
@@ -435,17 +498,17 @@ func (pv *PointView) GetSlotValue(slot FieldSlot) (vm.Value, bool) {
 	if c.state == slotMissing || c.state == slotDeleted {
 		return vm.Value{}, false
 	}
-	if c.hasVMVal {
+	if c.flags&cellFlagHasVMVal != 0 {
 		return c.vmVal, true
 	}
 	if c.kv != nil {
 		c.vmVal = kvToVMValue(c.kv)
-		c.hasVMVal = true
+		c.flags |= cellFlagHasVMVal
 		return c.vmVal, true
 	}
-	if c.loaded {
-		c.vmVal = anyToScalarVMValue(c.val, c.dtype)
-		c.hasVMVal = true
+	if c.flags&cellFlagLoaded != 0 {
+		c.vmVal = anyToScalarVMValue(c.val, ast.DType(c.dtype))
+		c.flags |= cellFlagHasVMVal
 		return c.vmVal, true
 	}
 	return vm.NilValue(), true
@@ -505,7 +568,7 @@ func (pv *PointView) SetSlotValue(slot FieldSlot, val vm.Value, asTag bool) {
 	if c.state != slotDirty && c.state != slotDeleted {
 		pv.dirtyList = append(pv.dirtyList, slot)
 	}
-	if c.state != slotDeleted && c.isTag {
+	if c.state != slotDeleted && c.flags&cellFlagIsTag != 0 {
 		asTag = true
 	}
 	if asTag && val.Kind != vm.KindString {
@@ -514,10 +577,12 @@ func (pv *PointView) SetSlotValue(slot FieldSlot, val vm.Value, asTag bool) {
 	c.vmVal = val
 	c.val = nil
 	c.kv = nil
-	c.dtype = val.Kind.DType()
-	c.isTag = asTag
-	c.loaded = false
-	c.hasVMVal = true
+	c.dtype = uint8(val.Kind.DType())
+	flags := cellFlagHasVMVal
+	if asTag {
+		flags |= cellFlagIsTag
+	}
+	c.flags = flags
 	c.state = slotDirty
 }
 
@@ -530,21 +595,26 @@ func (pv *PointView) GetSlot(slot FieldSlot) (any, ast.DType, bool) {
 	if c.state == slotMissing || c.state == slotDeleted {
 		return nil, ast.Nil, false
 	}
-	if !c.loaded {
+	if c.flags&cellFlagLoaded == 0 {
 		if c.kv != nil {
-			c.val, c.dtype = getVal(c.kv, false)
-			c.loaded = true
-		} else if c.hasVMVal {
-			c.val, c.dtype = vmValueToAny(c.vmVal)
-			c.loaded = true
+			var dt ast.DType
+			c.val, dt = getVal(c.kv, false)
+			c.dtype = uint8(dt)
+			c.flags |= cellFlagLoaded
+		} else if c.flags&cellFlagHasVMVal != 0 {
+			var dt ast.DType
+			c.val, dt = vmValueToAny(c.vmVal)
+			c.dtype = uint8(dt)
+			c.flags |= cellFlagLoaded
 		}
 	}
-	if c.dtype == ast.Map || c.dtype == ast.List {
-		if s, err := Conv2String(c.val, c.dtype); err == nil {
+	dt := ast.DType(c.dtype)
+	if dt == ast.Map || dt == ast.List {
+		if s, err := Conv2String(c.val, dt); err == nil {
 			return s, ast.String, true
 		}
 	}
-	return c.val, c.dtype, true
+	return c.val, dt, true
 }
 
 // SetSlot updates or inserts a projected field slot in O(1) time, preserving
@@ -557,7 +627,7 @@ func (pv *PointView) SetSlot(slot FieldSlot, val any, dtype ast.DType, asTag boo
 	if c.state != slotDirty && c.state != slotDeleted {
 		pv.dirtyList = append(pv.dirtyList, slot)
 	}
-	if c.state != slotDeleted && c.isTag {
+	if c.state != slotDeleted && c.flags&cellFlagIsTag != 0 {
 		asTag = true
 	}
 	if asTag {
@@ -570,10 +640,12 @@ func (pv *PointView) SetSlot(slot FieldSlot, val any, dtype ast.DType, asTag boo
 	c.val = val
 	c.vmVal = vm.Value{}
 	c.kv = nil
-	c.dtype = dtype
-	c.isTag = asTag
-	c.loaded = true
-	c.hasVMVal = false
+	c.dtype = uint8(dtype)
+	flags := cellFlagLoaded
+	if asTag {
+		flags |= cellFlagIsTag
+	}
+	c.flags = flags
 	c.state = slotDirty
 }
 
@@ -592,10 +664,8 @@ func (pv *PointView) DeleteSlot(slot FieldSlot) {
 	c.val = nil
 	c.vmVal = vm.Value{}
 	c.kv = nil
-	c.dtype = ast.Nil
-	c.isTag = false
-	c.loaded = false
-	c.hasVMVal = false
+	c.dtype = uint8(ast.Nil)
+	c.flags = 0
 	c.state = slotDeleted
 }
 
@@ -761,10 +831,10 @@ func (pv *PointView) GetRaw(key string) (any, ast.DType, error) {
 			v, dt := getVal(c.kv, true)
 			return v, dt, nil
 		}
-		if c.loaded {
-			return c.val, c.dtype, nil
+		if c.flags&cellFlagLoaded != 0 {
+			return c.val, ast.DType(c.dtype), nil
 		}
-		if c.hasVMVal {
+		if c.flags&cellFlagHasVMVal != 0 {
 			v, dt := vmValueToAny(c.vmVal)
 			return v, dt, nil
 		}
@@ -880,6 +950,50 @@ func (pv *PointView) Delete(key string) {
 	pv.DeleteKey(key)
 }
 
+// RenameSlot renames a schema-projected slot to another schema-projected slot
+// in O(1) time, preserving exact physical Field_A/Field_D/Field_U metadata.
+func (pv *PointView) RenameSlot(fromSlot, toSlot FieldSlot) {
+	if fromSlot == toSlot || int(fromSlot) >= len(pv.cells) || int(toSlot) >= len(pv.cells) {
+		return
+	}
+	fc := &pv.cells[fromSlot]
+	if fc.state == slotMissing || fc.state == slotDeleted {
+		return
+	}
+	// Copy value and tag status from `from` onto `to` (overwriting `to`'s previous tag flag).
+	tagFlag := fc.flags & cellFlagIsTag
+	tc := &pv.cells[toSlot]
+	if tc.state != slotDirty && tc.state != slotDeleted {
+		pv.dirtyList = append(pv.dirtyList, toSlot)
+	}
+	if fc.kv != nil {
+		// Preserve exact physical *point.Field (Field_A, Field_D, Field_U,
+		// metadata) while detaching mutable scalar Val wrappers so a later
+		// in-place update on fromSlot cannot corrupt toSlot.
+		tc.kv = clonePointFieldRenamed(fc.kv, pv.schema.names[toSlot], tagFlag != 0)
+		tc.val = nil
+		tc.vmVal = vm.Value{}
+		tc.dtype = uint8(ast.Nil)
+		tc.flags = tagFlag
+		tc.state = slotDirty
+	} else if fc.flags&cellFlagLoaded != 0 {
+		tc.val = fc.val
+		tc.vmVal = vm.Value{}
+		tc.kv = nil
+		tc.dtype = fc.dtype
+		tc.flags = tagFlag | cellFlagLoaded
+		tc.state = slotDirty
+	} else if fc.flags&cellFlagHasVMVal != 0 {
+		tc.vmVal = fc.vmVal
+		tc.val = nil
+		tc.kv = nil
+		tc.dtype = uint8(fc.vmVal.Kind.DType())
+		tc.flags = tagFlag | cellFlagHasVMVal
+		tc.state = slotDirty
+	}
+	pv.DeleteSlot(fromSlot)
+}
+
 func (pv *PointView) RenameKey(from, to string) error {
 	if from == to {
 		return nil
@@ -888,50 +1002,7 @@ func (pv *PointView) RenameKey(from, to string) error {
 	toSlot, toInSchema := pv.schema.Lookup(to)
 
 	if fromInSchema && toInSchema {
-		fc := &pv.cells[fromSlot]
-		if fc.state == slotMissing || fc.state == slotDeleted {
-			return nil
-		}
-		// Copy value and tag status from `from` onto `to` (overwriting `to`'s previous tag flag).
-		fromIsTag := fc.isTag
-		tc := &pv.cells[toSlot]
-		if tc.state != slotDirty && tc.state != slotDeleted {
-			pv.dirtyList = append(pv.dirtyList, toSlot)
-		}
-		if fc.kv != nil {
-			// Preserve the exact physical *point.Field (Field_A, Field_D, Field_U,
-			// metadata) regardless of whether GetSlotValue cached a scalar vmVal.
-			cp := *fc.kv
-			cp.Key = to
-			cp.IsTag = fromIsTag
-			tc.kv = &cp
-			tc.val = nil
-			tc.vmVal = vm.Value{}
-			tc.dtype = ast.Nil
-			tc.isTag = fromIsTag
-			tc.loaded = false
-			tc.hasVMVal = false
-			tc.state = slotDirty
-		} else if fc.loaded {
-			tc.val = fc.val
-			tc.vmVal = vm.Value{}
-			tc.kv = nil
-			tc.dtype = fc.dtype
-			tc.isTag = fromIsTag
-			tc.loaded = true
-			tc.hasVMVal = false
-			tc.state = slotDirty
-		} else if fc.hasVMVal {
-			tc.vmVal = fc.vmVal
-			tc.val = nil
-			tc.kv = nil
-			tc.dtype = fc.vmVal.Kind.DType()
-			tc.isTag = fromIsTag
-			tc.loaded = false
-			tc.hasVMVal = true
-			tc.state = slotDirty
-		}
-		pv.DeleteSlot(fromSlot)
+		pv.RenameSlot(fromSlot, toSlot)
 		return nil
 	}
 
@@ -962,11 +1033,15 @@ func (pv *PointView) RenameKey(from, to string) error {
 		pv.cells[fromSlot] = slotCell{}
 	}
 	if toInSchema {
+		var flags uint8
+		if movedKV.IsTag {
+			flags = cellFlagIsTag
+		}
 		pv.cells[toSlot] = slotCell{
 			kv:     movedKV,
 			kvIdx1: uint32(idxFrom + 1),
-			isTag:  movedKV.IsTag,
 			state:  slotBound,
+			flags:  flags,
 		}
 	}
 	if idxTo >= 0 {
@@ -1093,6 +1168,7 @@ func (pv *PointView) SetAggBuckets(buks *plmap.AggBuckets) {
 		return
 	}
 	pv.aggBuckets = buks
+	pv.envMutated = true
 }
 
 func (pv *PointView) SetPtWinPool(w *ptwindow.WindowPool) {
@@ -1101,6 +1177,14 @@ func (pv *PointView) SetPtWinPool(w *ptwindow.WindowPool) {
 		return
 	}
 	pv.ptWindowPool = w
+	pv.envMutated = true
+}
+
+func (pv *PointView) GetPtWinPool() *ptwindow.WindowPool {
+	if pv.owner != nil {
+		return pv.owner.GetPtWinPool()
+	}
+	return pv.ptWindowPool
 }
 
 func (pv *PointView) PtWinRegister(before, after int, k, v []string) {
@@ -1178,6 +1262,7 @@ func (pv *PointView) SetIPDB(db ipdb.IPdb) {
 		return
 	}
 	pv.ipdb = db
+	pv.envMutated = true
 }
 
 func (pv *PointView) GetPlReferTables() refertable.PlReferTables {
@@ -1193,6 +1278,7 @@ func (pv *PointView) SetPlReferTables(refTable refertable.PlReferTables) {
 		return
 	}
 	pv.refTable = refTable
+	pv.envMutated = true
 }
 
 func (pv *PointView) GetCache() *plcache.Cache {
@@ -1208,6 +1294,7 @@ func (pv *PointView) SetCache(c *plcache.Cache) {
 		return
 	}
 	pv.cache = c
+	pv.envMutated = true
 }
 
 // Commit writes all dirty/deleted slots back to the underlying *point.Point.
@@ -1225,6 +1312,72 @@ func (pv *PointView) Commit() {
 	}
 
 	kvs := pv.pt.KVs()
+	origKVLen := len(kvs)
+	useSlab := point.GetPointPool() == nil
+
+	var newAppends, nS, nI, nF, nB int
+	for _, slot := range pv.dirtyList {
+		c := &pv.cells[slot]
+		if c.state != slotDirty {
+			continue
+		}
+		isAppend := c.kvIdx1 == 0 || int(c.kvIdx1-1) >= origKVLen
+		if isAppend {
+			newAppends++
+		}
+		if !useSlab || c.kv != nil {
+			continue
+		}
+		if c.flags&(cellFlagHasVMVal|cellFlagLoaded) == cellFlagHasVMVal {
+			asTag := c.flags&cellFlagIsTag != 0
+			if !isAppend && canUpdatePointFieldVM(kvs[c.kvIdx1-1], c.vmVal, asTag) {
+				continue
+			}
+			if asTag {
+				nS++
+			} else {
+				switch c.vmVal.Kind {
+				case vm.KindString:
+					nS++
+				case vm.KindInt:
+					nI++
+				case vm.KindFloat:
+					nF++
+				case vm.KindBool:
+					nB++
+				}
+			}
+		}
+	}
+
+	if newAppends > 0 && len(kvs)+newAppends > cap(kvs) {
+		grown := make(point.KVs, len(kvs), len(kvs)+newAppends)
+		copy(grown, kvs)
+		kvs = grown
+	}
+
+	var (
+		slabS                  []fieldWithS
+		slabI                  []fieldWithI
+		slabF                  []fieldWithF
+		slabB                  []fieldWithB
+		idxS, idxI, idxF, idxB int
+	)
+	if useSlab {
+		if nS > 0 {
+			slabS = make([]fieldWithS, nS)
+		}
+		if nI > 0 {
+			slabI = make([]fieldWithI, nI)
+		}
+		if nF > 0 {
+			slabF = make([]fieldWithF, nF)
+		}
+		if nB > 0 {
+			slabB = make([]fieldWithB, nB)
+		}
+	}
+
 	hasDeletes := false
 
 	for _, slot := range pv.dirtyList {
@@ -1232,12 +1385,13 @@ func (pv *PointView) Commit() {
 		key := pv.schema.names[slot]
 		switch c.state {
 		case slotDirty:
+			asTag := c.flags&cellFlagIsTag != 0
 			if c.kv != nil {
 				// Preserved physical *point.Field (e.g. from RenameKey): commit
 				// verbatim even if GetSlotValue cached a scalar vmVal representation.
 				kv := c.kv
 				kv.Key = key
-				kv.IsTag = c.isTag
+				kv.IsTag = asTag
 				if c.kvIdx1 > 0 && int(c.kvIdx1-1) < len(kvs) {
 					kvs[c.kvIdx1-1] = kv
 				} else {
@@ -1248,30 +1402,81 @@ func (pv *PointView) Commit() {
 				continue
 			}
 
-			if c.hasVMVal && !c.loaded {
+			if c.flags&(cellFlagHasVMVal|cellFlagLoaded) == cellFlagHasVMVal {
+				existingIdx := -1
 				if c.kvIdx1 > 0 && int(c.kvIdx1-1) < len(kvs) {
-					idx := int(c.kvIdx1 - 1)
-					if updatePointFieldVM(kvs[idx], c.vmVal, c.isTag) {
-						c.kv = kvs[idx]
+					existingIdx = int(c.kvIdx1 - 1)
+					if updatePointFieldVM(kvs[existingIdx], c.vmVal, asTag) {
+						c.kv = kvs[existingIdx]
 						c.state = slotBound
 						continue
 					}
-					kv := newPointFieldVM(key, c.vmVal, c.isTag)
-					kvs[idx] = kv
-					c.kv = kv
-					c.state = slotBound
-					continue
 				}
-				kv := newPointFieldVM(key, c.vmVal, c.isTag)
-				c.kvIdx1 = uint32(len(kvs) + 1)
-				kvs = append(kvs, kv)
+				var kv *point.Field
+				if useSlab {
+					v := c.vmVal
+					if asTag {
+						s := v.Str
+						if v.Kind != vm.KindString {
+							s = vmValueToTagString(v)
+						}
+						w := &slabS[idxS]
+						idxS++
+						w.f.Key = key
+						w.f.IsTag = true
+						w.v.S = s
+						w.f.Val = &w.v
+						kv = &w.f
+					} else {
+						switch v.Kind {
+						case vm.KindString:
+							w := &slabS[idxS]
+							idxS++
+							w.f.Key = key
+							w.v.S = v.Str
+							w.f.Val = &w.v
+							kv = &w.f
+						case vm.KindInt:
+							w := &slabI[idxI]
+							idxI++
+							w.f.Key = key
+							w.v.I = v.Int()
+							w.f.Val = &w.v
+							kv = &w.f
+						case vm.KindFloat:
+							w := &slabF[idxF]
+							idxF++
+							w.f.Key = key
+							w.v.F = v.Float()
+							w.f.Val = &w.v
+							kv = &w.f
+						case vm.KindBool:
+							w := &slabB[idxB]
+							idxB++
+							w.f.Key = key
+							w.v.B = v.Bool()
+							w.f.Val = &w.v
+							kv = &w.f
+						default:
+							kv = point.NewKV(key, nil)
+						}
+					}
+				} else {
+					kv = newPointFieldVM(key, c.vmVal, asTag)
+				}
+				if existingIdx >= 0 {
+					kvs[existingIdx] = kv
+				} else {
+					c.kvIdx1 = uint32(len(kvs) + 1)
+					kvs = append(kvs, kv)
+				}
 				c.kv = kv
 				c.state = slotBound
 				continue
 			}
 
 			v := c.val
-			if c.isTag {
+			if asTag {
 				if _, ok := v.(string); !ok {
 					v, _ = normalVal(v, true, false)
 				}
@@ -1286,7 +1491,7 @@ func (pv *PointView) Commit() {
 					}
 				}
 			}
-			kv := newPointField(key, v, c.isTag)
+			kv := newPointField(key, v, asTag)
 			if c.kvIdx1 > 0 && int(c.kvIdx1-1) < len(kvs) {
 				kvs[c.kvIdx1-1] = kv
 			} else {
@@ -1302,6 +1507,7 @@ func (pv *PointView) Commit() {
 			}
 			c.kvIdx1 = 0
 			c.kv = nil
+			c.flags = 0
 			c.state = slotMissing
 		}
 	}
@@ -1339,10 +1545,14 @@ func RunBatch(
 
 	pv := AcquirePointView()
 	defer ReleasePointView(pv)
+	pv.PrepareBatch(cat, schema, nil, nil, nil, nil, nil)
 
 	for _, pt := range points {
 		res.Processed++
-		pv.Bind(pt, cat, schema)
+		if pv.EnvMutated() {
+			pv.PrepareBatch(cat, schema, nil, nil, nil, nil, nil)
+		}
+		pv.RebindBatchPoint(pt)
 		err := fn(pv)
 		if err != nil {
 			pv.Commit() // commit prefix mutations even if fn returned an error
