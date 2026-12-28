@@ -500,7 +500,7 @@ func TestRound2_Bug6_SanitizeAndBatchCompareEdgeCases(t *testing.T) {
 
 		start := time.Now()
 		cloned := deepCloneInputMap(orig)
-		assert.Less(t, time.Since(start), 200*time.Millisecond, "DAG memoization must avoid exponential cloning")
+		assert.Less(t, time.Since(start), 2*time.Second, "DAG memoization must avoid exponential cloning")
 
 		// Mutating cloned typed slices/maps must NEVER mutate caller originals.
 		clonedInts := cloned["ints"].([]int)

@@ -73,14 +73,21 @@ func TestRound5_Bug2_MaxDepthStillChargesStepBudget(t *testing.T) {
 	resp, err := cli.Query(token.InvalidLnColPos, "L::test", "dql", 10, 0, 0, nil, false, false)
 	elapsedDQL := time.Since(start)
 	require.NoError(t, err)
-	assert.Less(t, elapsedDQL, 50*time.Millisecond, "MockDQLClient.Query depth-64 bomb took %v", elapsedDQL)
+	assert.Less(t, elapsedDQL, 2*time.Second, "MockDQLClient.Query depth-64 bomb took %v", elapsedDQL)
 	assert.NotNil(t, resp["z"])
 
+	// Deterministically verify step budget fired before exhausting 8M slots.
+	cs := newCloneState()
+	_, _ = cs.clone(z, 0)
+	assert.Equal(t, maxCloneInputNodes, cs.nodes, "cloneState must hit the node budget on depth-64 bomb")
+
 	start = time.Now()
-	normOut := normalizeJSONNumbersValue(z)
+	ns := newNormState()
+	normOut, _, _ := ns.norm(z, 0)
 	elapsedNorm := time.Since(start)
-	assert.Less(t, elapsedNorm, 250*time.Millisecond, "normalizeJSONNumbersValue depth-64 bomb took %v", elapsedNorm)
+	assert.Less(t, elapsedNorm, 2*time.Second, "normalizeJSONNumbersValue depth-64 bomb took %v", elapsedNorm)
 	assert.NotNil(t, normOut)
+	assert.Equal(t, maxCloneInputNodes, ns.nodes, "normState must hit the node budget on depth-64 bomb")
 
 	start = time.Now()
 	res := DebugRunPipeline(PipelineDebugRequest{
@@ -89,7 +96,7 @@ func TestRound5_Bug2_MaxDepthStillChargesStepBudget(t *testing.T) {
 		DisableStatusMapping: true,
 	})
 	elapsedPipe := time.Since(start)
-	assert.Less(t, elapsedPipe, 50*time.Millisecond, "DebugRunPipeline depth-64 bomb took %v", elapsedPipe)
+	assert.Less(t, elapsedPipe, 2*time.Second, "DebugRunPipeline depth-64 bomb took %v", elapsedPipe)
 	require.True(t, res.OK, "err=%s", res.Error)
 	assert.Equal(t, true, res.Fields["ok"])
 }

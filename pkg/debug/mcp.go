@@ -369,6 +369,9 @@ func buildMCPPipelineBundle(allowNetwork bool) mcpPipelineBundle {
 			effects = realSpec.Effects
 		}
 		spec := vm.NewLegacyV1FunctionSpec(name, checkMap[name], adaptedCalls[name], effects)
+		if hasReal {
+			spec.NoLocalMutation = realSpec.NoLocalMutation
+		}
 		builder.MustRegister(&spec)
 	}
 
@@ -827,11 +830,12 @@ func makeMCPArbiterTier1Spec(
 ) *vm.FunctionSpec {
 	fn := arbfuncs.Funcs[name]
 	spec := vm.FunctionSpec{
-		Name:    name,
-		MinArgs: 0,
-		MaxArgs: vm.VariadicArgs,
-		Effects: realSpec.Effects,
-		Invoke:  invoke,
+		Name:            name,
+		MinArgs:         0,
+		MaxArgs:         vm.VariadicArgs,
+		Effects:         realSpec.Effects,
+		NoLocalMutation: realSpec.NoLocalMutation,
+		Invoke:          invoke,
 		Check: func(ctx *vm.CompileContext, e *ast.CallExpr) (any, error) {
 			if fn != nil && fn.CallCheck != nil {
 				checkTask := runtimev2.GetTask(ctx.ScriptName(), arbfuncs.Funcs)

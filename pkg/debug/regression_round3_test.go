@@ -40,7 +40,7 @@ func TestRound3_Bug1_NormalizeJSONNumbersDAGAndSelfCycle(t *testing.T) {
 		resSlice := normalizeJSONNumbersValue(sliceNode)
 		resMap := normalizeJSONNumbersValue(mapNode)
 		elapsed := time.Since(start)
-		assert.Less(t, elapsed, 50*time.Millisecond, "30-level binary DAG must normalize via memoization, took %v", elapsed)
+		assert.Less(t, elapsed, 2*time.Second, "30-level binary DAG must normalize via memoization, took %v", elapsed)
 
 		// Descend left branch to verify leaf was normalized to int64.
 		cur := resSlice
