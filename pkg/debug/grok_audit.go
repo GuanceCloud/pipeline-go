@@ -135,10 +135,10 @@ func denormalizeMapBounded(rawMap map[string]string, base map[string]*grok.GrokP
 		storage := layeredPatternStorage{denorm, base}
 		for _, k := range remKeys {
 			pat := remaining[k]
-			// Check if pat references any unresolved sibling in remaining (wait for next pass).
+			// Check if pat references any unresolved sibling (or itself) in remaining.
 			waiting := false
 			for _, m := range grokRefTokenRE.FindAllStringSubmatch(pat, -1) {
-				if len(m) >= 2 && m[1] != k {
+				if len(m) >= 2 {
 					if _, stillPending := remaining[m[1]]; stillPending {
 						waiting = true
 						break

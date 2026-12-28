@@ -155,7 +155,7 @@ func newPtFromMCPPoint(inPt *plinput.Point) *ptinput.Pt {
 		}
 		sort.Strings(fieldKeys)
 		for _, k := range fieldKeys {
-			v := normalizeJSONNumbersValue(inPt.Fields[k])
+			v := normalizeScalarJSONNumber(inPt.Fields[k])
 			switch x := v.(type) {
 			case string:
 				kvs = append(kvs, point.NewKV(k, x))

@@ -88,6 +88,9 @@ func sanitizeDebugMap(m map[string]any) map[string]any {
 }
 
 func (b *sanitizeBudget) sanitize(v any, depth int) any {
+	if b.nodes >= b.maxNodes || b.bytes >= b.maxBytes {
+		return "<truncated>"
+	}
 	if v == nil {
 		b.consume(4)
 		return nil
@@ -95,9 +98,6 @@ func (b *sanitizeBudget) sanitize(v any, depth int) any {
 	if depth > b.maxDepth {
 		b.consume(12)
 		return "<max-depth>"
-	}
-	if b.nodes >= b.maxNodes || b.bytes >= b.maxBytes {
-		return "<truncated>"
 	}
 
 	switch x := v.(type) {
@@ -384,11 +384,11 @@ func (c *cloneState) clone(v any, depth int) (val any, uncacheable bool) {
 		}
 		return normalizeJSONNumber(x), false
 	}
-	if depth > maxCloneInputDepth {
-		return "<max-depth>", true
-	}
 	if !c.step() {
 		return "<truncated>", true
+	}
+	if depth > maxCloneInputDepth {
+		return "<max-depth>", true
 	}
 	switch x := v.(type) {
 	case []byte:
@@ -829,6 +829,13 @@ func normalizeJSONNumber(n json.Number) any {
 	return n.String()
 }
 
+func normalizeScalarJSONNumber(v any) any {
+	if n, ok := v.(json.Number); ok {
+		return normalizeJSONNumber(n)
+	}
+	return v
+}
+
 type normMemoEntry struct {
 	val     any
 	changed bool
@@ -905,11 +912,11 @@ func (n *normState) norm(v any, depth int) (val any, changed bool, uncacheable b
 		}
 		return v, false, false
 	}
-	if depth > maxCloneInputDepth {
-		return "<max-depth>", true, true
-	}
 	if !n.step() {
 		return "<truncated>", true, true
+	}
+	if depth > maxCloneInputDepth {
+		return "<max-depth>", true, true
 	}
 
 	switch x := v.(type) {
@@ -1228,6 +1235,7 @@ func normalizeJSONNumbersMap(m map[string]any) map[string]any {
 		if out, ok := res.(map[string]any); ok {
 			return out
 		}
+		return map[string]any{"__truncated__": true}
 	}
 	return m
 }

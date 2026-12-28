@@ -298,7 +298,7 @@ func buildPipelinePt(
 		}
 		sort.Strings(fieldKeys)
 		for _, k := range fieldKeys {
-			v := normalizeJSONNumbersValue(in.Fields[k])
+			v := normalizeScalarJSONNumber(in.Fields[k])
 			switch x := v.(type) {
 			case string:
 				kvs = append(kvs, point.NewKV(k, x))
