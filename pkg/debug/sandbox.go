@@ -401,7 +401,9 @@ func arbiterRegistryWithExtraPatterns(extraPatterns map[string]string) (*vm.Func
 				}
 				if a[2].Ref != 0 {
 					v.Objects.MapRange(a[2].Ref, func(k string, elem vm.Value) bool {
-						v.Objects.MapSet(mergedRef, k, elem)
+						if elem.Kind == vm.KindString {
+							v.Objects.MapSet(mergedRef, k, elem)
+						}
 						return true
 					})
 				}

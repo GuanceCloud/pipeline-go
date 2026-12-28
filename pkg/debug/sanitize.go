@@ -24,7 +24,15 @@ const (
 	maxCloneInputNodes    = 1 << 20 // 1M nodes cumulative clone guard against DAG bombs
 )
 
+var (
+	typeMapStringAny    = reflect.TypeOf((map[string]any)(nil))
+	typeSliceAny        = reflect.TypeOf(([]any)(nil))
+	typeMapStringString = reflect.TypeOf((map[string]string)(nil))
+	typeJSONNumber      = reflect.TypeOf(json.Number(""))
+)
+
 type visitKey struct {
+	typ  reflect.Type
 	kind reflect.Kind
 	ptr  uintptr
 	len  int
@@ -165,7 +173,7 @@ func (b *sanitizeBudget) sanitize(v any, depth int) any {
 			}
 			return nil
 		}
-		key := visitKey{kind: reflect.Map, ptr: rv.Pointer()}
+		key := visitKey{typ: rv.Type(), kind: reflect.Map, ptr: rv.Pointer()}
 		if _, seen := b.visiting[key]; seen {
 			b.consume(8)
 			return "<cycle>"
@@ -202,7 +210,7 @@ func (b *sanitizeBudget) sanitize(v any, depth int) any {
 		var key visitKey
 		hasPtr := rv.Kind() == reflect.Slice && rv.Len() > 0
 		if hasPtr {
-			key = visitKey{kind: reflect.Slice, ptr: rv.Pointer(), len: rv.Len()}
+			key = visitKey{typ: rv.Type(), kind: reflect.Slice, ptr: rv.Pointer(), len: rv.Len()}
 			if _, seen := b.visiting[key]; seen {
 				b.consume(8)
 				return "<cycle>"
@@ -237,7 +245,7 @@ func (b *sanitizeBudget) sanitizeMapStringAny(m map[string]any, depth int) any {
 		return map[string]any{}
 	}
 	ptr := reflect.ValueOf(m).Pointer()
-	key := visitKey{kind: reflect.Map, ptr: ptr}
+	key := visitKey{typ: typeMapStringAny, kind: reflect.Map, ptr: ptr}
 	if _, seen := b.visiting[key]; seen {
 		b.consume(8)
 		return "<cycle>"
@@ -275,7 +283,7 @@ func (b *sanitizeBudget) sanitizeSliceAny(s []any, depth int) any {
 		return []any{}
 	}
 	ptr := reflect.ValueOf(s).Pointer()
-	key := visitKey{kind: reflect.Slice, ptr: ptr, len: len(s)}
+	key := visitKey{typ: typeSliceAny, kind: reflect.Slice, ptr: ptr, len: len(s)}
 	if _, seen := b.visiting[key]; seen {
 		b.consume(8)
 		return "<cycle>"
@@ -345,17 +353,28 @@ func deepCloneInputMap(m map[string]any) map[string]any {
 }
 
 func (c *cloneState) clone(v any, depth int) any {
-	if v == nil || depth > maxCloneInputDepth {
-		return v
+	if v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		if !c.step() {
+			return "<truncated>"
+		}
+		return x
+	case json.Number:
+		if !c.step() {
+			return "<truncated>"
+		}
+		return normalizeJSONNumber(x)
+	}
+	if depth > maxCloneInputDepth {
+		return "<max-depth>"
 	}
 	if !c.step() {
 		return "<truncated>"
 	}
 	switch x := v.(type) {
-	case bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
-		return x
-	case json.Number:
-		return normalizeJSONNumber(x)
 	case []byte:
 		if x == nil {
 			return nil
@@ -419,11 +438,36 @@ func (c *cloneState) clone(v any, depth int) any {
 		cp := make([]bool, len(x))
 		copy(cp, x)
 		return cp
+	case []json.Number:
+		if x == nil {
+			return nil
+		}
+		out := make([]any, len(x))
+		for i, num := range x {
+			if !c.step() {
+				out[i] = "<truncated>"
+				continue
+			}
+			out[i] = normalizeJSONNumber(num)
+		}
+		return out
+	case map[string]json.Number:
+		if x == nil {
+			return nil
+		}
+		out := make(map[string]any, len(x))
+		for k, num := range x {
+			if !c.step() {
+				break
+			}
+			out[k] = normalizeJSONNumber(num)
+		}
+		return out
 	case map[string]string:
 		if x == nil {
 			return nil
 		}
-		key := visitKey{kind: reflect.Map, ptr: reflect.ValueOf(x).Pointer()}
+		key := visitKey{typ: typeMapStringString, kind: reflect.Map, ptr: reflect.ValueOf(x).Pointer()}
 		if cached, ok := c.memo[key]; ok {
 			return cached
 		}
@@ -440,7 +484,7 @@ func (c *cloneState) clone(v any, depth int) any {
 		if x == nil {
 			return nil
 		}
-		key := visitKey{kind: reflect.Map, ptr: reflect.ValueOf(x).Pointer()}
+		key := visitKey{typ: typeMapStringAny, kind: reflect.Map, ptr: reflect.ValueOf(x).Pointer()}
 		if _, seen := c.visiting[key]; seen {
 			return "<cycle>"
 		}
@@ -462,7 +506,7 @@ func (c *cloneState) clone(v any, depth int) any {
 		if len(x) == 0 {
 			return []any{}
 		}
-		key := visitKey{kind: reflect.Slice, ptr: reflect.ValueOf(x).Pointer(), len: len(x)}
+		key := visitKey{typ: typeSliceAny, kind: reflect.Slice, ptr: reflect.ValueOf(x).Pointer(), len: len(x)}
 		if _, seen := c.visiting[key]; seen {
 			return "<cycle>"
 		}
@@ -479,7 +523,8 @@ func (c *cloneState) clone(v any, depth int) any {
 		return out
 	}
 
-	// Reflect fallback for any other typed slice/map so caller memory is never aliased.
+	// Reflect fallback for any other typed slice/map so caller memory is never aliased
+	// and distinct named types never collide in c.memo.
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
 	case reflect.Slice:
@@ -489,7 +534,7 @@ func (c *cloneState) clone(v any, depth int) any {
 		if rv.Len() == 0 {
 			return reflect.MakeSlice(rv.Type(), 0, 0).Interface()
 		}
-		key := visitKey{kind: reflect.Slice, ptr: rv.Pointer(), len: rv.Len()}
+		key := visitKey{typ: rv.Type(), kind: reflect.Slice, ptr: rv.Pointer(), len: rv.Len()}
 		if _, seen := c.visiting[key]; seen {
 			return "<cycle>"
 		}
@@ -498,12 +543,20 @@ func (c *cloneState) clone(v any, depth int) any {
 		}
 		c.visiting[key] = struct{}{}
 		defer delete(c.visiting, key)
+		elemType := rv.Type().Elem()
 		out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
 		for i := 0; i < rv.Len(); i++ {
+			if elemType == typeJSONNumber {
+				if !c.step() {
+					break
+				}
+				out.Index(i).Set(rv.Index(i))
+				continue
+			}
 			elem := c.clone(rv.Index(i).Interface(), depth+1)
 			if elem != nil {
 				ev := reflect.ValueOf(elem)
-				if ev.Type().AssignableTo(rv.Type().Elem()) {
+				if ev.Type().AssignableTo(elemType) {
 					out.Index(i).Set(ev)
 				}
 			}
@@ -516,7 +569,7 @@ func (c *cloneState) clone(v any, depth int) any {
 		if rv.IsNil() {
 			return v
 		}
-		key := visitKey{kind: reflect.Map, ptr: rv.Pointer()}
+		key := visitKey{typ: rv.Type(), kind: reflect.Map, ptr: rv.Pointer()}
 		if _, seen := c.visiting[key]; seen {
 			return "<cycle>"
 		}
@@ -525,16 +578,24 @@ func (c *cloneState) clone(v any, depth int) any {
 		}
 		c.visiting[key] = struct{}{}
 		defer delete(c.visiting, key)
+		elemType := rv.Type().Elem()
 		out := reflect.MakeMapWithSize(rv.Type(), rv.Len())
 		iter := rv.MapRange()
 		for iter.Next() {
+			if elemType == typeJSONNumber {
+				if !c.step() {
+					break
+				}
+				out.SetMapIndex(iter.Key(), iter.Value())
+				continue
+			}
 			val := c.clone(iter.Value().Interface(), depth+1)
 			if val == nil {
-				out.SetMapIndex(iter.Key(), reflect.Zero(rv.Type().Elem()))
+				out.SetMapIndex(iter.Key(), reflect.Zero(elemType))
 				continue
 			}
 			ev := reflect.ValueOf(val)
-			if ev.Type().AssignableTo(rv.Type().Elem()) {
+			if ev.Type().AssignableTo(elemType) {
 				out.SetMapIndex(iter.Key(), ev)
 			}
 		}
@@ -576,45 +637,120 @@ func normalizeJSONNumber(n json.Number) any {
 	return n.String()
 }
 
+type normMemoEntry struct {
+	val     any
+	changed bool
+}
+
+type normState struct {
+	visiting map[visitKey]struct{}
+	memo     map[visitKey]normMemoEntry
+	nodes    int
+}
+
+func newNormState() *normState {
+	return &normState{
+		visiting: make(map[visitKey]struct{}, 8),
+		memo:     make(map[visitKey]normMemoEntry, 8),
+	}
+}
+
+func (n *normState) step() bool {
+	n.nodes++
+	return n.nodes <= maxCloneInputNodes
+}
+
 // normalizeJSONNumbersValue returns a copy-on-write normalized view of v where
 // any json.Number values are converted to int64 (when exact) or float64. It
-// NEVER mutates caller-owned maps or slices in place, making it safe to call
-// concurrently on shared immutable inputs.
+// NEVER mutates caller-owned maps or slices in place, memoizes shared DAGs in
+// O(V+E), enforces cumulative node/depth bounds, and breaks cyclic back-edges
+// cleanly with "<cycle>" without aliasing original containers.
 func normalizeJSONNumbersValue(v any) any {
-	switch v.(type) {
+	switch x := v.(type) {
 	case json.Number:
-		return normalizeJSONNumber(v.(json.Number))
-	case map[string]any, []any:
-		visiting := make(map[visitKey]struct{}, 8)
-		out, _ := normalizeJSONNumbersCOW(v, 0, visiting)
+		return normalizeJSONNumber(x)
+	case map[string]any, []any, []json.Number, map[string]json.Number:
+		st := newNormState()
+		out, _, _ := st.norm(v, 0)
 		return out
 	default:
 		return v
 	}
 }
 
-func normalizeJSONNumbersCOW(v any, depth int, visiting map[visitKey]struct{}) (any, bool) {
-	if depth > maxCloneInputDepth {
-		return v, false
+func (n *normState) norm(v any, depth int) (val any, changed bool, sawCycle bool) {
+	if v == nil {
+		return nil, false, false
 	}
 	switch x := v.(type) {
+	case bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		if !n.step() {
+			return "<truncated>", true, false
+		}
+		return x, false, false
 	case json.Number:
-		return normalizeJSONNumber(x), true
+		if !n.step() {
+			return "<truncated>", true, false
+		}
+		return normalizeJSONNumber(x), true, false
+	}
+	if depth > maxCloneInputDepth {
+		return "<max-depth>", true, false
+	}
+	if !n.step() {
+		return "<truncated>", true, false
+	}
+
+	switch x := v.(type) {
+	case []json.Number:
+		if x == nil {
+			return nil, false, false
+		}
+		out := make([]any, len(x))
+		for i, num := range x {
+			if !n.step() {
+				out[i] = "<truncated>"
+				continue
+			}
+			out[i] = normalizeJSONNumber(num)
+		}
+		return out, true, false
+
+	case map[string]json.Number:
+		if x == nil {
+			return nil, false, false
+		}
+		out := make(map[string]any, len(x))
+		for k, num := range x {
+			if !n.step() {
+				break
+			}
+			out[k] = normalizeJSONNumber(num)
+		}
+		return out, true, false
+
 	case map[string]any:
 		if x == nil {
-			return nil, false
+			return nil, false, false
 		}
-		key := visitKey{kind: reflect.Map, ptr: reflect.ValueOf(x).Pointer()}
-		if _, seen := visiting[key]; seen {
-			return x, false
+		key := visitKey{typ: typeMapStringAny, kind: reflect.Map, ptr: reflect.ValueOf(x).Pointer()}
+		if _, seen := n.visiting[key]; seen {
+			return "<cycle>", true, true
 		}
-		visiting[key] = struct{}{}
-		defer delete(visiting, key)
+		if cached, ok := n.memo[key]; ok {
+			return cached.val, cached.changed, false
+		}
+		n.visiting[key] = struct{}{}
+		defer delete(n.visiting, key)
 
 		var out map[string]any
-		for k, val := range x {
-			nv, changed := normalizeJSONNumbersCOW(val, depth+1, visiting)
-			if changed && out == nil {
+		subCycle := false
+		for k, elem := range x {
+			nv, ch, cyc := n.norm(elem, depth+1)
+			if cyc {
+				subCycle = true
+			}
+			if ch && out == nil {
 				out = make(map[string]any, len(x))
 				for k2, v2 := range x {
 					out[k2] = v2
@@ -624,25 +760,39 @@ func normalizeJSONNumbersCOW(v any, depth int, visiting map[visitKey]struct{}) (
 				out[k] = nv
 			}
 		}
+		var res any = x
+		resChanged := false
 		if out != nil {
-			return out, true
+			res = out
+			resChanged = true
 		}
-		return x, false
+		if !subCycle {
+			n.memo[key] = normMemoEntry{val: res, changed: resChanged}
+		}
+		return res, resChanged, subCycle
+
 	case []any:
 		if len(x) == 0 {
-			return x, false
+			return x, false, false
 		}
-		key := visitKey{kind: reflect.Slice, ptr: reflect.ValueOf(x).Pointer(), len: len(x)}
-		if _, seen := visiting[key]; seen {
-			return x, false
+		key := visitKey{typ: typeSliceAny, kind: reflect.Slice, ptr: reflect.ValueOf(x).Pointer(), len: len(x)}
+		if _, seen := n.visiting[key]; seen {
+			return "<cycle>", true, true
 		}
-		visiting[key] = struct{}{}
-		defer delete(visiting, key)
+		if cached, ok := n.memo[key]; ok {
+			return cached.val, cached.changed, false
+		}
+		n.visiting[key] = struct{}{}
+		defer delete(n.visiting, key)
 
 		var out []any
-		for i, val := range x {
-			nv, changed := normalizeJSONNumbersCOW(val, depth+1, visiting)
-			if changed && out == nil {
+		subCycle := false
+		for i, elem := range x {
+			nv, ch, cyc := n.norm(elem, depth+1)
+			if cyc {
+				subCycle = true
+			}
+			if ch && out == nil {
 				out = make([]any, len(x))
 				copy(out, x)
 			}
@@ -650,12 +800,19 @@ func normalizeJSONNumbersCOW(v any, depth int, visiting map[visitKey]struct{}) (
 				out[i] = nv
 			}
 		}
+		var res any = x
+		resChanged := false
 		if out != nil {
-			return out, true
+			res = out
+			resChanged = true
 		}
-		return x, false
+		if !subCycle {
+			n.memo[key] = normMemoEntry{val: res, changed: resChanged}
+		}
+		return res, resChanged, subCycle
+
 	default:
-		return v, false
+		return v, false, false
 	}
 }
 
@@ -664,8 +821,8 @@ func normalizeJSONNumbersMap(m map[string]any) map[string]any {
 	if m == nil {
 		return nil
 	}
-	visiting := make(map[visitKey]struct{}, 8)
-	res, changed := normalizeJSONNumbersCOW(m, 0, visiting)
+	st := newNormState()
+	res, changed, _ := st.norm(m, 0)
 	if changed {
 		if out, ok := res.(map[string]any); ok {
 			return out

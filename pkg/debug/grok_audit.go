@@ -195,11 +195,24 @@ func denormalizeMapBounded(rawMap map[string]string, base map[string]*grok.GrokP
 func AnalyzeGrokPattern(pattern string, customPatterns map[string]string) GrokAuditEntry {
 	var layers []map[string]*grok.GrokPattern
 	defaults := realDefaultDenormPatterns()
-	var oversized map[string]int
 	if len(customPatterns) > 0 {
 		customDenorm, over, invalid := denormalizeMapBounded(customPatterns, defaults)
 		if len(over) > 0 {
-			oversized = over
+			names := make([]string, 0, len(over))
+			for k := range over {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			msg := fmt.Sprintf("custom pattern %q expanded size (>= %d bytes) exceeds audit cap of %d bytes", names[0], over[names[0]], maxAuditExpandedPatternBytes)
+			return GrokAuditEntry{
+				Pattern:       pattern,
+				Valid:         false,
+				ExpandedBytes: over[names[0]],
+				CompileError:  msg,
+				Risk:          grok.RiskCritical.String(),
+				Warnings:      []string{msg},
+				Suggestions:   []string{"eliminate nested pattern amplification (exponential macro expansion) in custom patterns"},
+			}
 		}
 		if len(invalid) > 0 {
 			names := make([]string, 0, len(invalid))
@@ -219,7 +232,7 @@ func AnalyzeGrokPattern(pattern string, customPatterns map[string]string) GrokAu
 		}
 	}
 	layers = append(layers, defaults)
-	return analyzeGrokWithStorage(pattern, layeredPatternStorage(layers), oversized)
+	return analyzeGrokWithStorage(pattern, layeredPatternStorage(layers), nil)
 }
 
 func analyzeGrokWithStorage(pattern string, storage grok.PatternStorageIface, oversized map[string]int) GrokAuditEntry {
@@ -620,32 +633,59 @@ func (w *grokAuditWalker) handleCallExpr(ce *ast.CallExpr) {
 		}
 	case "grok":
 		pat, hasPat, target, extraRaw, dynamicExtra := extractGrokCallArgs(ce)
-		if hasPat {
-			var extraDenorm map[string]*grok.GrokPattern
-			var extraOver map[string]int
-			var extraErr string
-			if len(extraRaw) > 0 {
-				mergedBase := w.flattenVisiblePatterns()
-				var invalid map[string]string
-				extraDenorm, extraOver, invalid = denormalizeMapBounded(extraRaw, mergedBase)
-				if len(invalid) > 0 && !dynamicExtra {
-					names := make([]string, 0, len(invalid))
-					for k := range invalid {
-						names = append(names, k)
-					}
-					sort.Strings(names)
-					extraErr = fmt.Sprintf("invalid extra_patterns entry %q: %s", names[0], invalid[names[0]])
+		var extraDenorm map[string]*grok.GrokPattern
+		var extraOver map[string]int
+		var extraOverErr string
+		var extraOverBytes int
+		var extraErr string
+		if len(extraRaw) > 0 {
+			mergedBase := w.flattenVisiblePatterns()
+			var invalid map[string]string
+			extraDenorm, extraOver, invalid = denormalizeMapBounded(extraRaw, mergedBase)
+			if len(extraOver) > 0 {
+				// Arbiter FnGrokCheck / DenormalizePatternsFromMap expands EVERY key
+				// in extra_patterns even if pat never references it, so ANY oversized
+				// entry must immediately fail the audit as critical.
+				names := make([]string, 0, len(extraOver))
+				for k := range extraOver {
+					names = append(names, k)
 				}
+				sort.Strings(names)
+				extraOverBytes = extraOver[names[0]]
+				extraOverErr = fmt.Sprintf(
+					"extra_patterns[%q] expanded size (>= %d bytes) exceeds audit cap of %d bytes",
+					names[0], extraOverBytes, maxAuditExpandedPatternBytes,
+				)
+			} else if len(invalid) > 0 && !dynamicExtra {
+				names := make([]string, 0, len(invalid))
+				for k := range invalid {
+					names = append(names, k)
+				}
+				sort.Strings(names)
+				extraErr = fmt.Sprintf("invalid extra_patterns entry %q: %s", names[0], invalid[names[0]])
 			}
+		}
+		if hasPat {
 			var entry GrokAuditEntry
-			if extraErr != "" {
+			switch {
+			case extraOverErr != "":
+				entry = GrokAuditEntry{
+					Pattern:       pat,
+					Valid:         false,
+					ExpandedBytes: extraOverBytes,
+					CompileError:  extraOverErr,
+					Risk:          grok.RiskCritical.String(),
+					Warnings:      []string{extraOverErr},
+					Suggestions:   []string{"remove or simplify oversized entries in extra_patterns to prevent exponential regex expansion"},
+				}
+			case extraErr != "":
 				entry = GrokAuditEntry{
 					Pattern:      pat,
 					Valid:        false,
 					CompileError: extraErr,
 					Risk:         grok.RiskHigh.String(),
 				}
-			} else {
+			default:
 				entry = analyzeGrokWithStorage(pat, w.storageWithExtra(extraDenorm), w.mergedOversized(extraOver))
 			}
 
@@ -675,6 +715,13 @@ func (w *grokAuditWalker) handleCallExpr(ce *ast.CallExpr) {
 				})
 			}
 			w.entries = append(w.entries, entry)
+		} else if extraOverErr != "" {
+			w.safetyDiags = append(w.safetyDiags, Diagnostic{
+				Line:    ce.NamePos.Ln,
+				Col:     ce.NamePos.Col,
+				Source:  "grok_audit",
+				Message: extraOverErr,
+			})
 		}
 	}
 	for _, arg := range ce.Param {

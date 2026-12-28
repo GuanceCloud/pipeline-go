@@ -1064,15 +1064,31 @@ func mcpArbiterInvokeDQL(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
 	}
 }
 
+func isNilContextValue(v any) bool {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	}
+	return false
+}
+
 func mcpArbiterInvokeDQLTimeRange() vm.BuiltinFunc {
 	return func(v *vm.VM, _ *vm.CallSite, _ []vm.Value, dst []vm.Value) (int, error) {
 		var tr []int64
 		if pv, has := v.PrivateV2(arbfuncs.PDQLCli); has {
-			if cli, ok := pv.(dql.DQL); ok && cli != nil {
-				tr = cli.TimeRange()
+			cli, ok := pv.(dql.DQL)
+			if !ok || isNilContextValue(cli) {
+				return 0, fmt.Errorf("context data %s type is unexpected", arbfuncs.PDQLCli)
 			}
-		}
-		if len(tr) != 2 {
+			tr = cli.TimeRange()
+			if len(tr) != 2 {
+				end := time.Now().UnixMilli()
+				tr = []int64{end - int64(15*time.Minute/time.Millisecond), end}
+			}
+		} else {
 			tr = mockDQLFromLookup(v.PrivateV2).TimeRange()
 		}
 		list := []any{tr[0], tr[1]}
@@ -1091,10 +1107,12 @@ func mcpArbiterInvokeSetopt() vm.BuiltinFunc {
 		}
 		ka, _ := anyToInt64(vals[0])
 		if pv, has := v.PrivateV2(arbfuncs.POptions); has {
-			if o, ok := pv.(*opt.Option); ok && o != nil {
-				o.SetTriggerKeepalive(int(ka))
-				return 0, nil
+			o, ok := pv.(*opt.Option)
+			if !ok || isNilContextValue(o) {
+				return 0, fmt.Errorf("context data %s type is unexpected", arbfuncs.POptions)
 			}
+			o.SetTriggerKeepalive(int(ka))
+			return 0, nil
 		}
 		if rawOut, ok := v.PrivateV2(mcp.PrivateV2OutputKey); ok {
 			if outMap, okM := rawOut.(map[string]any); okM {
@@ -1109,6 +1127,19 @@ func mcpArbiterInvokeSetopt() vm.BuiltinFunc {
 
 func mcpArbiterInvokeHTTPRequest(allowNetwork bool) vm.BuiltinFunc {
 	return func(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) {
+		var cli request.HTTPCli
+		if pv, has := v.PrivateV2(arbfuncs.PHTTPClient); has {
+			c, ok := pv.(request.HTTPCli)
+			if !ok || isNilContextValue(c) {
+				return 0, fmt.Errorf("context data %s type is unexpected", arbfuncs.PHTTPClient)
+			}
+			cli = c
+		} else if allowNetwork {
+			cli = request.NewHTTPClient(10 * time.Second)
+		} else {
+			cli = blockedHTTPClient{}
+		}
+
 		vals, err := unpackArbiterTier1Args(v, site, arbfuncs.FnHTTPRequestDesc.Params, args)
 		if err != nil {
 			return 0, err
@@ -1117,15 +1148,6 @@ func mcpArbiterInvokeHTTPRequest(allowNetwork bool) vm.BuiltinFunc {
 		rawURL, _ := vals[1].(string)
 		body := vals[2]
 		headers, _ := vals[3].(map[string]any)
-
-		var cli request.HTTPCli = blockedHTTPClient{}
-		if pv, has := v.PrivateV2(arbfuncs.PHTTPClient); has {
-			if c, ok := pv.(request.HTTPCli); ok && c != nil {
-				cli = c
-			}
-		} else if allowNetwork {
-			cli = request.NewHTTPClient(10 * time.Second)
-		}
 
 		var result map[string]any
 		if r, reqErr := cli.Request(method, rawURL, headers, body); reqErr != nil {
@@ -1142,18 +1164,23 @@ func mcpArbiterInvokeHTTPRequest(allowNetwork bool) vm.BuiltinFunc {
 
 func mcpArbiterInvokeCallFunc() vm.BuiltinFunc {
 	return func(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) {
+		var cli dffunc.DFCall
+		if pv, has := v.PrivateV2(arbfuncs.PCallFunc); has {
+			injected, ok := pv.(dffunc.DFCall)
+			if !ok || isNilContextValue(injected) {
+				return 0, fmt.Errorf("context data %s type is unexpected", arbfuncs.PCallFunc)
+			}
+			cli = injected
+		} else {
+			cli = blockedDFCall{}
+		}
+
 		vals, err := unpackArbiterTier1Args(v, site, arbfuncs.FnCallFuncDesc.Params, args)
 		if err != nil {
 			return 0, err
 		}
 		name, _ := vals[0].(string)
 		kwargs, _ := vals[1].(map[string]any)
-		var cli dffunc.DFCall = blockedDFCall{}
-		if pv, has := v.PrivateV2(arbfuncs.PCallFunc); has {
-			if injected, ok := pv.(dffunc.DFCall); ok && injected != nil {
-				cli = injected
-			}
-		}
 		result := cli.Call(name, kwargs)
 		if len(dst) > 0 {
 			dst[0] = v.Objects.FromAny(result, ast.Map)
