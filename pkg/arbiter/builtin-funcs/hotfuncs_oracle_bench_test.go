@@ -111,6 +111,118 @@ printf("%v:%d|%v:%d|%v:%d|%v:%d|%v:%d", ok1, t1, ok2, t2, ok3, t3, ok4, t4, ok5,
 	}
 }
 
+func TestArbiterJSONRegressionOracleParity(t *testing.T) {
+	// >12 keys + duplicate key after flat->hash promotion to verify first-wins across promotion boundary.
+	bigDupParts := make([]string, 0, 17)
+	for i := 0; i < 15; i++ {
+		bigDupParts = append(bigDupParts, fmt.Sprintf(`"k%02d":%d`, i, i))
+	}
+	bigDupParts = append(bigDupParts, `"k00":999`, `"k14":888`)
+	bigDupJSON := `{"obj":{` + strings.Join(bigDupParts, ",") + `}}`
+
+	cases := []struct {
+		name       string
+		script     string
+		wantStdout string
+	}{
+		// D1: gjson duplicate keys must preserve first-wins (matching gjson Result.Map/Value).
+		{
+			name: "D1_gjson_dup_keys_basic",
+			script: `
+v, ok = gjson('{"obj":{"a":1,"a":2}}', 'obj')
+s, _ = dump_json(v)
+printf("%v|%v|%s", ok, v["a"], s)
+`,
+			wantStdout: "true|1|{\"a\":1}\n",
+		},
+		{
+			name: "D1_gjson_dup_keys_unicode_escape",
+			script: `
+v, ok = gjson('{"obj":{"a":1,"\\u0061":2}}', 'obj')
+s, _ = dump_json(v)
+printf("%v|%v|%s", ok, v["a"], s)
+`,
+			wantStdout: "true|1|{\"a\":1}\n",
+		},
+		{
+			name: "D1_gjson_dup_keys_in_array",
+			script: `
+v, ok = gjson('{"arr":[{"a":1,"a":2}]}', 'arr')
+s, _ = dump_json(v)
+printf("%v|%v|%s", ok, v[0]["a"], s)
+`,
+			wantStdout: "true|1|[{\"a\":1}]\n",
+		},
+		{
+			name: "D1_gjson_dup_keys_multipath",
+			script: `
+v, ok = gjson('{"a":1,"b":2}', '{x:a,x:b}')
+s, _ = dump_json(v)
+printf("%v|%v|%s", ok, v["x"], s)
+`,
+			wantStdout: "true|1|{\"x\":1}\n",
+		},
+		{
+			name: "D1_gjson_dup_keys_null_first_and_promoted_map",
+			script: fmt.Sprintf(`
+v1, ok1 = gjson('{"obj":{"a":null,"a":2}}', 'obj')
+v2, ok2 = gjson(%q, 'obj')
+s1, _ = dump_json(v1)
+printf("%%v|%%s|%%v|%%d|%%v|%%v", ok1, s1, ok2, len(v2), v2["k00"], v2["k14"])
+`, bigDupJSON),
+			wantStdout: "true|{\"a\":null}\n|true|15|0|14",
+		},
+		// D2: load_json malformed UTF-16 surrogate escapes must match goccy/go-json ("\ufffdA"),
+		// while gjson continues matching gjson's own unescaping.
+		{
+			name: "D2_load_json_lone_surrogate_string",
+			script: `
+v, ok = load_json('"\\uD800\\u0041"')
+printf("%v|%q|%d", ok, v, len(v))
+`,
+			wantStdout: "true|\"\ufffdA\"|4",
+		},
+		{
+			name: "D2_load_json_lone_surrogate_object_keys_and_values",
+			script: `
+v1, ok1 = load_json('{"\\uD800\\u0041":1,"\\uD800":2}')
+v2, ok2 = load_json('"\\uD800\\uD800\\uDC00"')
+v3, ok3 = load_json('"\\uDC00\\u0041"')
+v4, ok4 = load_json('{"k":"\\uD800\\u0041"}')
+g1, gok1 = gjson('{"k":"\\uD800\\u0041"}', '@this')
+s1, _ = dump_json(v1)
+printf("%v|%d|%s|%v|%q|%v|%q|%v|%q|%v|%q", ok1, len(v1), s1, ok2, v2, ok3, v3, ok4, v4["k"], gok1, g1["k"])
+`,
+			wantStdout: "true|2|{\"\ufffd\":2,\"\ufffdA\":1}\n|true|\"\ufffd\U00010000\"|true|\"\ufffdA\"|true|\"\ufffdA\"|true|\"\ufffd\"",
+		},
+		// D3: load_json non-strict JSON inputs accepted by Legacy goccy/go-json.
+		{
+			name: "D3_load_json_nonstrict_inputs",
+			script: `
+v1, ok1 = load_json("01")
+v2, ok2 = load_json("-01")
+v3, ok3 = load_json("1.")
+v4, ok4 = load_json('{"a":01}')
+v5, ok5 = load_json("\"a\x01b\"")
+printf("%v:%v|%v:%v|%v:%v|%v:%v|%v:%q", ok1, v1, ok2, v2, ok3, v3, ok4, v4["a"], ok5, v5)
+`,
+			wantStdout: "true:1|true:-1|true:1|true:1|true:\"a\\x01b\"",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := compareLegacyAndVM(t, tc.script)
+			require.Empty(t, got.CompileErr+got.RunErr)
+			if tc.wantStdout != "" {
+				assert.Equal(t, tc.wantStdout, got.Stdout)
+			} else {
+				assert.NotEmpty(t, got.Stdout)
+			}
+		})
+	}
+}
+
 func BenchmarkArbiterSmallMapBuiltins(b *testing.B) {
 	cases := []struct {
 		name   string

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GuanceCloud/grok"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
@@ -278,7 +279,7 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		case gjson.Null:
 			val = vm.NilValue()
 		case gjson.JSON:
-			if parsed, ok := parseArbiterJSONToVM(&v.Objects, r.Raw); ok &&
+			if parsed, ok := parseArbiterJSONToVM(&v.Objects, r.Raw, true); ok &&
 				((r.IsObject() && parsed.Kind == vm.KindMap) || (!r.IsObject() && parsed.Kind == vm.KindList)) {
 				val = parsed
 			} else {
@@ -303,11 +304,10 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		if jsonExceedsDepth(x.Str, maxJSONNestingDepth) {
 			return pair(dst, vm.NilValue(), false)
 		}
-		if !gjson.Valid(x.Str) {
-			return pair(dst, vm.NilValue(), false)
-		}
-		if parsed, ok := parseArbiterJSONToVM(&v.Objects, x.Str); ok {
-			return pair(dst, parsed, true)
+		if gjson.Valid(x.Str) {
+			if parsed, ok := parseArbiterJSONToVM(&v.Objects, x.Str, false); ok {
+				return pair(dst, parsed, true)
+			}
 		}
 		obj, dtype, ok, err := loadJSONBounded(x.Str)
 		if err != nil {
@@ -882,11 +882,109 @@ func skipArbiterJSONString(s string, i int) (end int, hasEsc bool, ok bool) {
 	return i, hasEsc, false
 }
 
-// parseArbiterJSONToVM parses a pre-validated, depth-checked JSON document
-// directly into VM ObjectStore containers (AllocSmallMap + MapSet for objects)
-// without intermediate Go map[string]any / []any heap allocations.
-func parseArbiterJSONToVM(store *vm.ObjectStore, s string) (vm.Value, bool) {
-	val, nextI, ok := parseArbiterJSONValToVM(store, s, 0)
+func parseJSONHex4(s string, i int) (rune, bool) {
+	if i+4 > len(s) {
+		return 0, false
+	}
+	var v rune
+	for j := 0; j < 4; j++ {
+		c := s[i+j]
+		var d rune
+		switch {
+		case c >= '0' && c <= '9':
+			d = rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = rune(c - 'a' + 10)
+		case c >= 'A' && c <= 'F':
+			d = rune(c - 'A' + 10)
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return v, true
+}
+
+// unescapeLoadJSONString decodes a quoted JSON string matching encoding/json and
+// goccy/go-json escape and UTF-16 surrogate semantics (lone surrogates emit
+// U+FFFD without consuming a following non-low-surrogate \uXXXX escape).
+func unescapeLoadJSONString(raw string) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return "", false
+	}
+	inner := raw[1 : len(raw)-1]
+	var stack [128]byte
+	var dst []byte
+	if len(inner) <= len(stack) {
+		dst = stack[:0]
+	} else {
+		dst = make([]byte, 0, len(inner))
+	}
+	for i := 0; i < len(inner); {
+		c := inner[i]
+		if c != '\\' {
+			dst = append(dst, c)
+			i++
+			continue
+		}
+		if i+1 >= len(inner) {
+			return "", false
+		}
+		switch inner[i+1] {
+		case '"', '\\', '/':
+			dst = append(dst, inner[i+1])
+			i += 2
+		case 'b':
+			dst = append(dst, '\b')
+			i += 2
+		case 'f':
+			dst = append(dst, '\f')
+			i += 2
+		case 'n':
+			dst = append(dst, '\n')
+			i += 2
+		case 'r':
+			dst = append(dst, '\r')
+			i += 2
+		case 't':
+			dst = append(dst, '\t')
+			i += 2
+		case 'u':
+			r, ok := parseJSONHex4(inner, i+2)
+			if !ok {
+				return "", false
+			}
+			i += 6
+			if r >= 0xD800 && r < 0xDC00 && i+6 <= len(inner) && inner[i] == '\\' && inner[i+1] == 'u' {
+				if lo, okLo := parseJSONHex4(inner, i+2); okLo && lo >= 0xDC00 && lo < 0xE000 {
+					r = ((r - 0xD800) << 10) | (lo - 0xDC00) + 0x10000
+					i += 6
+				}
+			}
+			dst = utf8.AppendRune(dst, r)
+		default:
+			return "", false
+		}
+	}
+	return string(dst), true
+}
+
+func unescapeArbiterJSONString(raw string, firstWins bool) (string, bool) {
+	if firstWins {
+		return gjson.Parse(raw).Str, true
+	}
+	return unescapeLoadJSONString(raw)
+}
+
+// parseArbiterJSONToVM parses a JSON document directly into VM ObjectStore
+// containers (AllocSmallMap + MapSet for objects) without intermediate Go
+// map[string]any / []any heap allocations.
+// When firstWins is true (gjson path), duplicate object keys preserve the
+// first occurrence and string escapes use gjson's decoder; when false
+// (load_json path), duplicate keys use last-wins and escaped strings decode
+// via goccy/go-json for exact Legacy parity.
+func parseArbiterJSONToVM(store *vm.ObjectStore, s string, firstWins bool) (vm.Value, bool) {
+	val, nextI, ok := parseArbiterJSONValToVM(store, s, 0, firstWins)
 	if !ok {
 		return vm.NilValue(), false
 	}
@@ -896,7 +994,7 @@ func parseArbiterJSONToVM(store *vm.ObjectStore, s string) (vm.Value, bool) {
 	return val, true
 }
 
-func parseArbiterJSONValToVM(store *vm.ObjectStore, s string, i int) (vm.Value, int, bool) {
+func parseArbiterJSONValToVM(store *vm.ObjectStore, s string, i int, firstWins bool) (vm.Value, int, bool) {
 	i = skipArbiterJSONWS(s, i)
 	if i >= len(s) {
 		return vm.NilValue(), i, false
@@ -921,17 +1019,27 @@ func parseArbiterJSONValToVM(store *vm.ObjectStore, s string, i int) (vm.Value, 
 			if !hasEsc {
 				key = s[i+1 : kEndQuote-1]
 			} else {
-				key = gjson.Parse(s[i:kEndQuote]).Str
+				var okU bool
+				key, okU = unescapeArbiterJSONString(s[i:kEndQuote], firstWins)
+				if !okU {
+					return vm.NilValue(), i, false
+				}
 			}
 			i = skipArbiterJSONWS(s, kEndQuote)
 			if i >= len(s) || s[i] != ':' {
 				return vm.NilValue(), i, false
 			}
-			val, nextI, ok := parseArbiterJSONValToVM(store, s, i+1)
+			val, nextI, ok := parseArbiterJSONValToVM(store, s, i+1, firstWins)
 			if !ok {
 				return vm.NilValue(), nextI, false
 			}
-			store.MapSet(ref, key, val)
+			if firstWins {
+				if _, exists := store.MapGet(ref, key); !exists {
+					store.MapSet(ref, key, val)
+				}
+			} else {
+				store.MapSet(ref, key, val)
+			}
 			i = skipArbiterJSONWS(s, nextI)
 			if i >= len(s) {
 				return vm.NilValue(), i, false
@@ -954,7 +1062,7 @@ func parseArbiterJSONValToVM(store *vm.ObjectStore, s string, i int) (vm.Value, 
 		}
 		ref, list := store.AllocList(4)
 		for i < len(s) {
-			val, nextI, ok := parseArbiterJSONValToVM(store, s, i)
+			val, nextI, ok := parseArbiterJSONValToVM(store, s, i, firstWins)
 			if !ok {
 				return vm.NilValue(), nextI, false
 			}
@@ -982,7 +1090,11 @@ func parseArbiterJSONValToVM(store *vm.ObjectStore, s string, i int) (vm.Value, 
 		if !hasEsc {
 			return vm.StringValue(s[i+1 : endQuote-1]), endQuote, true
 		}
-		return vm.StringValue(gjson.Parse(s[i:endQuote]).Str), endQuote, true
+		unesc, okU := unescapeArbiterJSONString(s[i:endQuote], firstWins)
+		if !okU {
+			return vm.NilValue(), i, false
+		}
+		return vm.StringValue(unesc), endQuote, true
 
 	case 't':
 		if i+4 <= len(s) && s[i:i+4] == "true" {
@@ -1003,18 +1115,25 @@ func parseArbiterJSONValToVM(store *vm.ObjectStore, s string, i int) (vm.Value, 
 		return vm.NilValue(), i, false
 
 	default:
-		start := i
-		for i < len(s) {
-			switch s[i] {
-			case ',', '}', ']', ' ', '\t', '\n', '\r':
-				goto doneNum
-			}
-			i++
-		}
-	doneNum:
-		if i == start {
+		if (s[i] < '0' || s[i] > '9') && s[i] != '-' {
 			return vm.NilValue(), i, false
 		}
+		start := i
+		i++
+		for i < len(s) {
+			c := s[i]
+			if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
+				i++
+				continue
+			}
+			switch c {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				goto doneNum
+			default:
+				return vm.NilValue(), i, false
+			}
+		}
+	doneNum:
 		f, err := strconv.ParseFloat(s[start:i], 64)
 		if err != nil {
 			return vm.NilValue(), i, false

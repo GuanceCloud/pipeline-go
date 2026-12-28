@@ -490,9 +490,11 @@ func parseDatePattern(value string, loc *time.Location) (int64, error) {
 
 	c0 := value[0]
 	if isASCIILetter(c0) {
-		if (n == 30 || n == 31) && value[3] == ' ' && value[7] == ' ' && value[n-5] == ' ' && value[n-12] == '.' && value[n-15] == ':' && value[n-18] == ':' {
-			if ts, ok := parseApacheErrorDateDirect(value, loc); ok {
-				return ts, nil
+		if n >= 30 && value[3] == ' ' && value[n-5] == ' ' && value[n-12] == '.' {
+			if (n == 30 || n == 31) && value[7] == ' ' && value[n-15] == ':' && value[n-18] == ':' {
+				if ts, ok := parseApacheErrorDateDirect(value, loc); ok {
+					return ts, nil
+				}
 			}
 			if tm, err := time.ParseInLocation("Mon Jan 2 15:04:05.000000 2006", value, loc); err == nil {
 				return tm.UnixNano(), nil
@@ -505,64 +507,75 @@ func parseDatePattern(value string, loc *time.Location) (int64, error) {
 		return 0, errDateNoMatch
 	}
 
-	switch {
-	case value[2] == '/':
-		if n == 26 && value[6] == '/' && value[11] == ':' && value[14] == ':' && value[17] == ':' && value[20] == ' ' {
+	if n >= 26 && value[2] == '/' && value[6] == '/' && value[11] == ':' && value[14] == ':' && value[17] == ':' && value[20] == ' ' {
+		if n == 26 {
 			if ts, ok := parseHTTPDateDirect(value); ok {
 				return ts, nil
 			}
-			if tm, err := time.ParseInLocation("02/Jan/2006:15:04:05 -0700", value, loc); err == nil {
-				return tm.UnixNano(), nil
-			}
 		}
-	case value[2] == ' ':
-		if value[6] == ' ' && value[n-4] == '.' && value[n-7] == ':' && value[n-10] == ':' {
-			if n == 24 && value[11] == ' ' {
+		if tm, err := time.ParseInLocation("02/Jan/2006:15:04:05 -0700", value, loc); err == nil {
+			return tm.UnixNano(), nil
+		}
+	}
+
+	if value[2] == ' ' && isASCIIDigit(value[1]) && value[n-4] == '.' && value[n-7] == ':' && value[n-10] == ':' {
+		if n >= 24 {
+			if n == 24 && value[6] == ' ' && value[11] == ' ' {
 				if ts, ok := parseRedisDateWithYearDirect(value, loc); ok {
 					return ts, nil
 				}
-				if tm, err := time.ParseInLocation("02 Jan 2006 15:04:05.000", value, loc); err == nil {
-					return tm.UnixNano(), nil
-				}
-			} else if n == 19 {
+			}
+			if tm, err := time.ParseInLocation("02 Jan 2006 15:04:05.000", value, loc); err == nil {
+				return tm.UnixNano(), nil
+			}
+		}
+		if n >= 19 {
+			if n == 19 && value[6] == ' ' {
 				if ts, ok := parseRedisDateNoYearDirect(value, loc); ok {
 					return ts, nil
 				}
-				var buf [48]byte
-				b := append(buf[:0], value...)
-				b = append(b, ' ')
-				b = strconv.AppendInt(b, int64(time.Now().Year()), 10)
-				if tm, err := time.ParseInLocation("02 Jan 15:04:05.000 2006", string(b), loc); err == nil {
-					return tm.UnixNano(), nil
-				}
 			}
-		}
-	case value[4] == '/':
-		if n == 21 && value[7] == '/' && value[10] == ' ' && value[11] == '-' && value[12] == ' ' && value[15] == ':' && value[18] == ':' {
-			if ts, ok := parseGinDateDirect(value, loc); ok {
-				return ts, nil
-			}
-			if tm, err := time.ParseInLocation("2006/01/02 - 15:04:05", value, loc); err == nil {
+			var buf [48]byte
+			b := append(buf[:0], value...)
+			b = append(b, ' ')
+			b = strconv.AppendInt(b, int64(time.Now().Year()), 10)
+			if tm, err := time.ParseInLocation("02 Jan 15:04:05.000 2006", string(b), loc); err == nil {
 				return tm.UnixNano(), nil
 			}
 		}
-	case value[4] == '-':
-		if n == 27 && value[7] == '-' && value[10] == ' ' && value[13] == ':' && value[16] == ':' && value[19] == '.' && value[23:] == " UTC" {
-			if ts, ok := parsePostgresUTCDateDirect(value, loc); ok {
-				return ts, nil
-			}
-			if tm, err := time.ParseInLocation("2006-01-02 15:04:05.000 UTC", value, loc); err == nil {
-				return tm.UnixNano(), nil
-			}
-		}
-	case value[6] == ' ':
-		if n == 15 && value[9] == ':' && value[12] == ':' {
+	}
+
+	if value[6] == ' ' && value[n-3] == ':' && value[n-6] == ':' &&
+		isASCIIDigit(value[1]) && isASCIIDigit(value[2]) && isASCIIDigit(value[3]) && isASCIIDigit(value[4]) && isASCIIDigit(value[5]) {
+		if n == 15 {
 			if ts, ok := parseMySQLDateDirect(value, loc); ok {
 				return ts, nil
 			}
-			if tm, err := time.ParseInLocation("060102 15:04:05", value, loc); err == nil {
-				return tm.UnixNano(), nil
+		}
+		if tm, err := time.ParseInLocation("060102 15:04:05", value, loc); err == nil {
+			return tm.UnixNano(), nil
+		}
+	}
+
+	if n >= 21 && value[4] == '/' && value[7] == '/' && value[10] == ' ' && value[n-3] == ':' && value[n-6] == ':' {
+		if n == 21 && value[11] == '-' && value[12] == ' ' {
+			if ts, ok := parseGinDateDirect(value, loc); ok {
+				return ts, nil
 			}
+		}
+		if tm, err := time.ParseInLocation("2006/01/02 - 15:04:05", value, loc); err == nil {
+			return tm.UnixNano(), nil
+		}
+	}
+
+	if n >= 27 && value[4] == '-' && value[7] == '-' && value[10] == ' ' && value[n-8] == '.' && value[n-4:] == " UTC" {
+		if n == 27 && value[13] == ':' && value[16] == ':' {
+			if ts, ok := parsePostgresUTCDateDirect(value, loc); ok {
+				return ts, nil
+			}
+		}
+		if tm, err := time.ParseInLocation("2006-01-02 15:04:05.000 UTC", value, loc); err == nil {
+			return tm.UnixNano(), nil
 		}
 	}
 

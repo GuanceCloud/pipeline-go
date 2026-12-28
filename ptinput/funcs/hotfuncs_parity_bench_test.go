@@ -245,6 +245,60 @@ func TestDateDispatchExactParity(t *testing.T) {
 	}
 }
 
+func TestMultiSpaceDatePatternParity(t *testing.T) {
+	origLocal := time.Local
+	time.Local = time.FixedZone("CST", 8*3600)
+	defer func() { time.Local = origLocal }()
+
+	inputs := []string{
+		// HTTP multi-space
+		"02/Jan/2006:15:04:05  -0700",
+		"02/Jan/2006:15:04:05   +0800",
+		// Redis with year multi-space
+		"14 May  2019 19:11:40.164",
+		"14  May 2019 19:11:40.164",
+		"14 May 2019  19:11:40.164",
+		// Redis without year multi-space (including padding to >=24 chars)
+		"14 May  19:11:40.164",
+		"14  May 19:11:40.164",
+		"14 May      19:11:40.164",
+		// MySQL multi-space
+		"240229  14:14:20",
+		"171113   14:14:20",
+		// Gin multi-space
+		"2021/02/27  - 14:14:20",
+		"2021/02/27 -  14:14:20",
+		"2021/02/27  -  14:14:20",
+		// PostgreSQL UTC multi-space
+		"2021-05-27  06:54:14.760 UTC",
+		"2021-05-27   06:54:14.760 UTC",
+		// Apache error log multi-space
+		"Tue May 18  06:25:05.176170 2021",
+		"Tue  May 18 06:25:05.176170 2021",
+		"Tue May 8  06:25:05.176170 2021",
+		"Tue  May 8 06:25:05.176170 2021",
+		"Tue May  8  06:25:05.176170 2021",
+	}
+
+	for _, tz := range []string{"UTC", "Asia/Shanghai", "America/New_York", ""} {
+		loc, err := loadLocationCached(tz)
+		require.NoError(t, err)
+		for _, in := range inputs {
+			wantP, wantPErr := refOriginMainParseDatePattern(in, loc)
+			gotP, gotPErr := parseDatePattern(in, loc)
+			require.NoError(t, wantPErr, "expected origin/main parseDatePattern to match %q (%s)", in, tz)
+			require.NoError(t, gotPErr, "parseDatePattern(%q, %q) unexpected err", in, tz)
+			assert.Equal(t, wantP, gotP, "parseDatePattern(%q, %q) mismatch", in, tz)
+
+			want, wantErr := refOriginMainTimestampHandle(in, tz)
+			got, gotErr := TimestampHandle(in, tz)
+			require.NoError(t, wantErr, "expected origin/main TimestampHandle to match %q (%s)", in, tz)
+			require.NoError(t, gotErr, "TimestampHandle(%q, %q) unexpected err", in, tz)
+			assert.Equal(t, want, got, "TimestampHandle(%q, %q) mismatch", in, tz)
+		}
+	}
+}
+
 func TestParseTimeWithLayoutExactParity(t *testing.T) {
 	sh, err := time.LoadLocation("Asia/Shanghai")
 	require.NoError(t, err)
