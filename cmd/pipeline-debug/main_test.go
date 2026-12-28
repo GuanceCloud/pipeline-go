@@ -256,3 +256,74 @@ func TestCLI_UISubcommand(t *testing.T) {
 		assert.Equal(t, 0, <-done)
 	})
 }
+
+func TestCLI_HardenedInspectAndWave1NamedArgs_FE10185(t *testing.T) {
+	t.Run("run_wave1_fn_named_args_pipeline_and_arbiter", func(t *testing.T) {
+		pipeSrc := `
+fn score(base int, mul int = 2, bonus int = 1) -> int {
+    return base * mul + bonus
+}
+add_key(total, score(bonus=7, base=10))
+`
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"run", "--profile", "pipeline", "--input", `{}`}, strings.NewReader(pipeSrc), &stdout, &stderr)
+		require.Equal(t, 0, code, "stderr=%s stdout=%s", stderr.String(), stdout.String())
+
+		var pipeRes inspect.RunTraceResult
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &pipeRes))
+		assert.True(t, pipeRes.OK)
+		assert.Equal(t, float64(27), pipeRes.Output["total"])
+
+		arbSrc := `
+fn calc(base int, mul int = 2, bonus int = 5) -> int {
+    return base * mul + bonus
+}
+trigger(result=calc(bonus=7, base=12), status="high")
+`
+		stdout.Reset()
+		stderr.Reset()
+		code = run(context.Background(), []string{"run", "--profile", "arbiter", "--input", `{}`}, strings.NewReader(arbSrc), &stdout, &stderr)
+		require.Equal(t, 0, code, "stderr=%s stdout=%s", stderr.String(), stdout.String())
+
+		var arbRes inspect.RunTraceResult
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &arbRes))
+		assert.True(t, arbRes.OK)
+		require.Len(t, arbRes.Triggers, 1)
+		assert.Equal(t, float64(31), arbRes.Triggers[0]["result"])
+	})
+
+	t.Run("run_respects_canceled_context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var stdout, stderr bytes.Buffer
+		code := run(ctx, []string{"run", "--profile", "arbiter", "--fuel", "100000", "--input", `{}`}, strings.NewReader("while true {}"), &stdout, &stderr)
+		assert.Equal(t, 1, code)
+
+		var res inspect.RunTraceResult
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &res))
+		assert.False(t, res.OK)
+		assert.Equal(t, int64(0), res.FuelUsed)
+		assert.Contains(t, res.Error, "canceled")
+	})
+
+	t.Run("oracle_diff_detects_tags_vs_fields_mismatch", func(t *testing.T) {
+		dir := t.TempDir()
+		oldPath := filepath.Join(dir, "old.p")
+		newPath := filepath.Join(dir, "new.p")
+		require.NoError(t, os.WriteFile(oldPath, []byte(`add_key(env, "prod")`), 0o600))
+		require.NoError(t, os.WriteFile(newPath, []byte(`set_tag(env, "prod")`), 0o600))
+
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"oracle-diff", "--profile", "pipeline", "--new-script", newPath, oldPath}, strings.NewReader(""), &stdout, &stderr)
+		assert.Equal(t, 1, code)
+
+		var res inspect.OracleDiffResult
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &res))
+		assert.True(t, res.OK)
+		assert.Equal(t, 0, res.Matches)
+		assert.Equal(t, 1, res.Mismatches)
+		require.Len(t, res.Cases, 1)
+		assert.Contains(t, res.Cases[0].MismatchReasons, "tags mismatch")
+	})
+}
