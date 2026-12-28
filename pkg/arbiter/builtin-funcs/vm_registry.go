@@ -356,6 +356,16 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		ok, _ := CIDRContains(x.Str, y.Str)
 		return one(dst, vm.BoolValue(ok))
 	case "replace":
+		if compiled, ok := site.ConstData.(*compiledArbiterReplace); ok && compiled != nil {
+			if !compiled.valid || compiled.replacer == nil {
+				return pair(dst, x, false)
+			}
+			replaced, withinLimit := compiled.replacer.ReplaceAllString(x.Str, maxReplaceOutputBytes)
+			if !withinLimit {
+				return 0, fmt.Errorf("replace output exceeds max size %d bytes", maxReplaceOutputBytes)
+			}
+			return pair(dst, vm.StringValue(replaced), true)
+		}
 		re, err := regexpCache.Get(y.Str)
 		if err != nil {
 			return pair(dst, x, false)

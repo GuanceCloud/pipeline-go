@@ -25,6 +25,11 @@ const (
 	// the anchored subexpression fallback path so patterns like `\b()()()...`
 	// cannot trigger multi-hundred-MiB allocations before output checks.
 	maxAnchoredIndexTableBytes = 32 << 20
+
+	// maxFastPathMatchSliceBytes caps worst-case transient []int submatch
+	// slice allocations when delegating provably output-bounded replacements
+	// with capture groups directly to stdlib (*regexp.Regexp).ReplaceAllString.
+	maxFastPathMatchSliceBytes = 1 << 20
 )
 
 type replaceLimitExceeded struct{}
@@ -43,32 +48,174 @@ type parsedTemplate struct {
 
 var zeroGroupRef = []int{0}
 
+// Replacer precomputes template structure and anchor analysis for a compiled
+// regular expression and replacement template so repeated ReplaceAllString
+// calls avoid per-call template parsing and regexp/syntax AST re-parsing.
+// A Replacer is immutable and safe for concurrent use across goroutines.
+type Replacer struct {
+	re          *regexp.Regexp
+	repl        string
+	literalRepl string
+	emptyRepl   string
+	tmpl        parsedTemplate
+	maxRefCount int
+	isLiteral   bool
+	anchored    bool
+}
+
+// NewReplacer compiles a reusable memory-bounded replacer for re and repl.
+func NewReplacer(re *regexp.Regexp, repl string) *Replacer {
+	if re == nil {
+		return nil
+	}
+	if !strings.Contains(repl, "$") {
+		return &Replacer{
+			re:          re,
+			repl:        repl,
+			literalRepl: repl,
+			isLiteral:   true,
+		}
+	}
+
+	tmpl := parseReplaceTemplate(re, repl)
+	if !tmpl.usesSubexp && tmpl.zeroRefs == 0 {
+		return &Replacer{
+			re:          re,
+			repl:        repl,
+			literalRepl: tmpl.concatLiterals(),
+			tmpl:        tmpl,
+			isLiteral:   true,
+		}
+	}
+
+	refCount := 0
+	for _, p := range tmpl.parts {
+		if len(p.groups) > 0 {
+			refCount++
+		}
+	}
+	r := &Replacer{
+		re:          re,
+		repl:        repl,
+		tmpl:        tmpl,
+		maxRefCount: refCount,
+	}
+	if !tmpl.usesSubexp {
+		if tmpl.minLiteralBytes <= DefaultMaxReplaceOutputBytes {
+			r.emptyRepl = tmpl.concatLiterals()
+		}
+	} else {
+		r.anchored = hasStartAnchor(re)
+	}
+	return r
+}
+
+// ReplaceAllString applies re.ReplaceAllString(src, repl) while enforcing
+// maxBytes output bounds without per-call template or syntax-tree parsing.
+func (r *Replacer) ReplaceAllString(src string, maxBytes int) (string, bool) {
+	if r == nil || r.re == nil || maxBytes < 0 {
+		return "", false
+	}
+
+	if r.isLiteral {
+		if withinOutputBound(len(src), len(r.literalRepl), 0, maxBytes) {
+			if !r.re.MatchString(src) {
+				return src, true
+			}
+			return r.re.ReplaceAllLiteralString(src, r.literalRepl), true
+		}
+		return boundedReplaceLiteral(r.re, src, r.literalRepl, maxBytes)
+	}
+
+	if !r.tmpl.usesSubexp {
+		if withinOutputBound(len(src), r.tmpl.minLiteralBytes, r.maxRefCount, maxBytes) {
+			if !r.re.MatchString(src) {
+				return src, true
+			}
+			if r.re.NumSubexp() == 0 || matchSliceBudgetOK(len(src), r.re.NumSubexp()) {
+				return r.re.ReplaceAllString(src, r.repl), true
+			}
+		}
+		return boundedReplaceZeroRefWithEmpty(r.re, src, r.tmpl, r.emptyRepl, maxBytes)
+	}
+
+	if withinOutputBound(len(src), r.tmpl.minLiteralBytes, r.maxRefCount, maxBytes) &&
+		matchSliceBudgetOK(len(src), r.re.NumSubexp()) {
+		if !r.re.MatchString(src) {
+			return src, true
+		}
+		return r.re.ReplaceAllString(src, r.repl), true
+	}
+
+	return boundedReplaceSubexp(r.re, src, r.tmpl, r.anchored, maxBytes)
+}
+
+// withinOutputBound reports whether the worst-case output length of
+// re.ReplaceAllString(src, repl) is mathematically guaranteed to be <= maxBytes.
+// Across M <= srcLen+1 non-overlapping matches of total length L <= srcLen,
+// every capture reference ($0/$1/$name) expands to at most that match's length,
+// so len(out) <= max(1, maxRefCount)*srcLen + (srcLen+1)*minLit.
+func withinOutputBound(srcLen, minLit, maxRefCount, maxBytes int) bool {
+	if srcLen < 0 || maxBytes < 0 || minLit < 0 {
+		return false
+	}
+	refMul := maxRefCount
+	if refMul < 1 {
+		refMul = 1
+	}
+	if srcLen > maxBytes/refMul {
+		return false
+	}
+	rem := maxBytes - srcLen*refMul
+	if minLit == 0 {
+		return true
+	}
+	return srcLen <= rem/minLit-1
+}
+
+// matchSliceBudgetOK bounds worst-case transient []int allocations inside
+// stdlib (*regexp.Regexp).ReplaceAllString when numSubexp > 0 and repl uses '$'.
+func matchSliceBudgetOK(srcLen, numSubexp int) bool {
+	if numSubexp <= 0 {
+		return true
+	}
+	perMatch := 2 * (numSubexp + 1) * int(unsafe.Sizeof(int(0)))
+	if perMatch <= 0 || perMatch > maxFastPathMatchSliceBytes {
+		return false
+	}
+	return srcLen <= maxFastPathMatchSliceBytes/perMatch-1
+}
+
 // BoundedReplaceAllString applies re.ReplaceAllString(src, repl) while
 // enforcing a hard maxBytes output budget and avoiding unbounded temporary
 // allocations (e.g., [][]int match tables on zero-width regexes or $0/$1
 // backreference amplification bombs).
 func BoundedReplaceAllString(re *regexp.Regexp, src, repl string, maxBytes int) (string, bool) {
-	if maxBytes < 0 {
+	if re == nil || maxBytes < 0 {
 		return "", false
-	}
-
-	// Fast path: pure deletion cannot grow src; 1-byte replacement on a
-	// zero-width regex can produce at most 2*len(src)+1 bytes (even "$" expands
-	// to a single "$").
-	if (len(repl) == 0 && len(src) <= maxBytes) ||
-		(len(repl) == 1 && maxBytes >= 1 && len(src) <= (maxBytes-1)/2) {
-		return re.ReplaceAllString(src, repl), true
 	}
 
 	// Pure literal replacement (no '$' expansion).
 	if !strings.Contains(repl, "$") {
+		if withinOutputBound(len(src), len(repl), 0, maxBytes) {
+			if !re.MatchString(src) {
+				return src, true
+			}
+			return re.ReplaceAllLiteralString(src, repl), true
+		}
 		return boundedReplaceLiteral(re, src, repl, maxBytes)
+	}
+
+	// If src already fits within maxBytes and does not match re, no template
+	// expansion can happen, so skip both template parsing and anchor analysis.
+	if len(src) <= maxBytes && !re.MatchString(src) {
+		return src, true
 	}
 
 	tmpl := parseReplaceTemplate(re, repl)
 
 	// No $0 or subexpression references remain (e.g., "$$" or unknown "$foo"):
-	// collapse to a constant literal string and use the streaming literal path.
+	// collapse to a constant literal string and use the literal path.
 	if !tmpl.usesSubexp && tmpl.zeroRefs == 0 {
 		if tmpl.minLiteralBytes > maxBytes {
 			if re.MatchString(src) {
@@ -76,15 +223,38 @@ func BoundedReplaceAllString(re *regexp.Regexp, src, repl string, maxBytes int) 
 			}
 			return src, len(src) <= maxBytes
 		}
-		return boundedReplaceLiteral(re, src, tmpl.concatLiterals(), maxBytes)
+		lit := tmpl.concatLiterals()
+		if withinOutputBound(len(src), len(lit), 0, maxBytes) {
+			return re.ReplaceAllLiteralString(src, lit), true
+		}
+		return boundedReplaceLiteral(re, src, lit, maxBytes)
 	}
 
-	// Only literals and $0 references: stream via ReplaceAllStringFunc without
-	// allocating any [][]int match table, regardless of anchors or group count.
+	// Only literals and $0 references: delegate when provably bounded without
+	// per-match []int churn, otherwise stream via ReplaceAllStringFunc.
 	if !tmpl.usesSubexp {
+		if withinOutputBound(len(src), tmpl.minLiteralBytes, tmpl.zeroRefs, maxBytes) &&
+			(re.NumSubexp() == 0 || matchSliceBudgetOK(len(src), re.NumSubexp())) {
+			return re.ReplaceAllString(src, repl), true
+		}
 		return boundedReplaceZeroRef(re, src, tmpl, maxBytes)
 	}
 
+	refCount := 0
+	for _, p := range tmpl.parts {
+		if len(p.groups) > 0 {
+			refCount++
+		}
+	}
+	if withinOutputBound(len(src), tmpl.minLiteralBytes, refCount, maxBytes) &&
+		matchSliceBudgetOK(len(src), re.NumSubexp()) {
+		return re.ReplaceAllString(src, repl), true
+	}
+
+	return boundedReplaceSubexp(re, src, tmpl, hasStartAnchor(re), maxBytes)
+}
+
+func boundedReplaceSubexp(re *regexp.Regexp, src string, tmpl parsedTemplate, anchored bool, maxBytes int) (string, bool) {
 	// Subexpression references ($1..$N / $name): pre-check oversized prefix and
 	// static template length before matching.
 	if len(src) > maxBytes {
@@ -103,7 +273,7 @@ func BoundedReplaceAllString(re *regexp.Regexp, src, repl string, maxBytes int) 
 	// Patterns without start-context assertions (^, \A, \b, \B) can stream one
 	// match at a time via FindStringSubmatchIndex on src[searchPos:] with zero
 	// [][]int table allocation and exact stdlib ReplaceAllString semantics.
-	if !hasStartAnchor(re) {
+	if !anchored {
 		return boundedReplaceSubexpStreaming(re, src, tmpl, maxBytes)
 	}
 
@@ -118,6 +288,8 @@ func boundedReplaceLiteral(re *regexp.Regexp, src, repl string, maxBytes int) (s
 		if loc == nil || loc[0] > maxBytes {
 			return "", false
 		}
+	} else if !re.MatchString(src) {
+		return src, true
 	}
 	if len(repl) > maxBytes {
 		if re.MatchString(src) {
@@ -134,11 +306,17 @@ func boundedReplaceLiteral(re *regexp.Regexp, src, repl string, maxBytes int) (s
 }
 
 func boundedReplaceZeroRef(re *regexp.Regexp, src string, tmpl parsedTemplate, maxBytes int) (string, bool) {
+	return boundedReplaceZeroRefWithEmpty(re, src, tmpl, "", maxBytes)
+}
+
+func boundedReplaceZeroRefWithEmpty(re *regexp.Regexp, src string, tmpl parsedTemplate, emptyRepl string, maxBytes int) (string, bool) {
 	if len(src) > maxBytes {
 		loc := re.FindStringIndex(src)
 		if loc == nil || loc[0] > maxBytes {
 			return "", false
 		}
+	} else if !re.MatchString(src) {
+		return src, true
 	}
 	if tmpl.minLiteralBytes > maxBytes {
 		if re.MatchString(src) {
@@ -146,9 +324,9 @@ func boundedReplaceZeroRef(re *regexp.Regexp, src string, tmpl parsedTemplate, m
 		}
 		return src, len(src) <= maxBytes
 	}
-	// Precompute expansion for zero-length matches so zero-width patterns like
-	// "" with "$0X" perform zero per-match string allocations.
-	emptyRepl := tmpl.concatLiterals()
+	if emptyRepl == "" && tmpl.minLiteralBytes > 0 {
+		emptyRepl = tmpl.concatLiterals()
+	}
 	return boundedReplaceFunc(re, src, maxBytes, func(m string, remaining int) (string, bool) {
 		if len(m) == 0 {
 			if len(emptyRepl) > remaining {

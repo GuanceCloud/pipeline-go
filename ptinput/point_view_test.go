@@ -175,3 +175,41 @@ func BenchmarkWidePoint100_PointView(b *testing.B) {
 		pv.Commit()
 	}
 }
+
+func TestPointViewJSONDepthCacheLifecycle(t *testing.T) {
+	pv := AcquirePointView()
+	defer ReleasePointView(pv)
+
+	schema := NewFieldSchema("message")
+	pt1 := point.NewPoint("test", point.NewKVs(map[string]any{"message": `{"a":{"b":1}}`}))
+	pt2 := point.NewPoint("test", point.NewKVs(map[string]any{"message": `{"a":{"b":1}}`}))
+	pv.Bind(pt1, point.Logging, schema)
+
+	_, _, hit := pv.CachedJSONDepth(`{"a":{"b":1}}`)
+	assert.False(t, hit)
+
+	pv.CacheJSONDepth(`{"a":{"b":1}}`, 2, true)
+	depth, ok, hit := pv.CachedJSONDepth(`{"a":{"b":1}}`)
+	assert.True(t, hit)
+	assert.True(t, ok)
+	assert.Equal(t, 2, depth)
+
+	_, _, hitOther := pv.CachedJSONDepth(`{"x":1}`)
+	assert.False(t, hitOther)
+
+	// Re-binding a new point must invalidate cached depth.
+	pv.Bind(pt2, point.Logging, schema)
+	_, _, hitAfterRebind := pv.CachedJSONDepth(`{"a":{"b":1}}`)
+	assert.False(t, hitAfterRebind)
+
+	// Negative (depth exceeded) result must also be cached and cleared on Reset.
+	pv.CacheJSONDepth(`[[[`, 101, false)
+	depth, ok, hit = pv.CachedJSONDepth(`[[[`)
+	assert.True(t, hit)
+	assert.False(t, ok)
+	assert.Equal(t, 101, depth)
+
+	pv.Reset()
+	_, _, hitAfterReset := pv.CachedJSONDepth(`[[[`)
+	assert.False(t, hitAfterReset)
+}

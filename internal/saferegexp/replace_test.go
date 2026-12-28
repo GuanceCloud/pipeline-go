@@ -6,6 +6,7 @@
 package saferegexp
 
 import (
+	"math"
 	"regexp"
 	"runtime"
 	"strings"
@@ -93,8 +94,9 @@ func TestBoundedReplaceStdlibParityMatrix(t *testing.T) {
 
 	for _, pat := range patterns {
 		re := regexp.MustCompile(pat)
-		for _, src := range inputs {
-			for _, repl := range templates {
+		for _, repl := range templates {
+			compiled := NewReplacer(re, repl)
+			for _, src := range inputs {
 				want := re.ReplaceAllString(src, repl)
 				got, ok := BoundedReplaceAllString(re, src, repl, DefaultMaxReplaceOutputBytes)
 				require.True(t, ok, "pat=%q src=%q repl=%q", pat, src, repl)
@@ -102,13 +104,27 @@ func TestBoundedReplaceStdlibParityMatrix(t *testing.T) {
 					t.Fatalf("parity mismatch pat=%q src=%q repl=%q: got=%q want=%q", pat, src, repl, got, want)
 				}
 
+				gotC, okC := compiled.ReplaceAllString(src, DefaultMaxReplaceOutputBytes)
+				require.True(t, okC, "compiled pat=%q src=%q repl=%q", pat, src, repl)
+				if gotC != want {
+					t.Fatalf("compiled parity mismatch pat=%q src=%q repl=%q: got=%q want=%q", pat, src, repl, gotC, want)
+				}
+
 				// Verify exact boundary enforcement (cap == len(want) succeeds, cap == len(want)-1 fails).
 				gotExact, okExact := BoundedReplaceAllString(re, src, repl, len(want))
 				require.True(t, okExact, "exact cap failed pat=%q src=%q repl=%q cap=%d", pat, src, repl, len(want))
 				assert.Equal(t, want, gotExact)
+
+				gotExactC, okExactC := compiled.ReplaceAllString(src, len(want))
+				require.True(t, okExactC, "compiled exact cap failed pat=%q src=%q repl=%q cap=%d", pat, src, repl, len(want))
+				assert.Equal(t, want, gotExactC)
+
 				if len(want) > 0 {
 					_, okUnder := BoundedReplaceAllString(re, src, repl, len(want)-1)
 					assert.False(t, okUnder, "cap-1 must reject pat=%q src=%q repl=%q cap=%d", pat, src, repl, len(want)-1)
+
+					_, okUnderC := compiled.ReplaceAllString(src, len(want)-1)
+					assert.False(t, okUnderC, "compiled cap-1 must reject pat=%q src=%q repl=%q cap=%d", pat, src, repl, len(want)-1)
 				}
 			}
 		}
@@ -288,6 +304,79 @@ func TestBoundedReplaceAdversarialMemoryAndCPUBounds(t *testing.T) {
 		assert.False(t, ok)
 		if !raceDetectorEnabled {
 			assert.Less(t, alloc, uint64(80<<20), "anchored multi-group bomb must stay bounded")
+		}
+	})
+}
+
+func TestWithinOutputBoundAndNilSafety(t *testing.T) {
+	assert.False(t, withinOutputBound(-1, 0, 0, 10))
+	assert.False(t, withinOutputBound(0, 0, 0, -1))
+	assert.False(t, withinOutputBound(0, 3, 0, 0))
+	assert.True(t, withinOutputBound(0, 3, 0, 3))
+	assert.False(t, withinOutputBound(1, 3, 0, 6)) // re="" on "a" with "XXX" yields "XXXaXXX" (7 bytes)
+	assert.True(t, withinOutputBound(1, 3, 0, 7))
+	assert.False(t, withinOutputBound(math.MaxInt, 1, 1, DefaultMaxReplaceOutputBytes))
+	assert.False(t, withinOutputBound(math.MaxInt-1, 1, 0, math.MaxInt))
+	assert.True(t, withinOutputBound(100, 0, 0, 100))
+	assert.False(t, withinOutputBound(101, 0, 0, 100))
+
+	var nilReplacer *Replacer
+	assert.Nil(t, NewReplacer(nil, "$1"))
+	_, ok := nilReplacer.ReplaceAllString("abc", DefaultMaxReplaceOutputBytes)
+	assert.False(t, ok)
+	_, ok = BoundedReplaceAllString(nil, "abc", "$1", DefaultMaxReplaceOutputBytes)
+	assert.False(t, ok)
+}
+
+func TestReplacerUnmatchedSubexpZeroAlloc(t *testing.T) {
+	re := regexp.MustCompile(`(?i)([?&"](?:token|access_token|api[_-]?key|password|secret|auth|authorization|cookie)=)[^&\s"]+`)
+	replacer := NewReplacer(re, "$1[REDACTED]")
+	unmatched := `{"level":"info","method":"GET","path":"/api/v1/items?page=1&limit=20","status":200,"latency_ms":12}`
+	matched := `{"level":"info","path":"/api/v1/items?token=secret123&page=1","status":200}`
+
+	got, ok := replacer.ReplaceAllString(matched, DefaultMaxReplaceOutputBytes)
+	require.True(t, ok)
+	assert.Equal(t, re.ReplaceAllString(matched, "$1[REDACTED]"), got)
+
+	if !raceDetectorEnabled {
+		allocs := testing.AllocsPerRun(200, func() {
+			out, ok := replacer.ReplaceAllString(unmatched, DefaultMaxReplaceOutputBytes)
+			if !ok || out != unmatched {
+				t.Fatalf("unexpected result ok=%v out=%q", ok, out)
+			}
+		})
+		assert.Equal(t, float64(0), allocs, "unmatched compiled replacer should perform zero heap allocations")
+	}
+}
+
+func BenchmarkReplacerRedaction(b *testing.B) {
+	re := regexp.MustCompile(`(?i)([?&"](?:token|access_token|api[_-]?key|password|secret|auth|authorization|cookie)=)[^&\s"]+`)
+	replacer := NewReplacer(re, "$1[REDACTED]")
+	unmatched := `{"level":"info","method":"GET","path":"/api/v1/items?page=1&limit=20","status":200,"latency_ms":12}`
+	matched := `{"level":"info","path":"/api/v1/items?token=secret123&page=1","status":200}`
+
+	b.Run("Compiled/Unmatched", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_, _ = replacer.ReplaceAllString(unmatched, DefaultMaxReplaceOutputBytes)
+		}
+	})
+	b.Run("Compiled/Matched", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_, _ = replacer.ReplaceAllString(matched, DefaultMaxReplaceOutputBytes)
+		}
+	})
+	b.Run("Stateless/Unmatched", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_, _ = BoundedReplaceAllString(re, unmatched, "$1[REDACTED]", DefaultMaxReplaceOutputBytes)
+		}
+	})
+	b.Run("Stateless/Matched", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_, _ = BoundedReplaceAllString(re, matched, "$1[REDACTED]", DefaultMaxReplaceOutputBytes)
 		}
 	})
 }
