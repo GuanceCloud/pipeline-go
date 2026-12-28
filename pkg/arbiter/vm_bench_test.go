@@ -9,8 +9,12 @@ import (
 	"testing"
 
 	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp"
+	funcs "github.com/GuanceCloud/pipeline-go/pkg/arbiter/builtin-funcs"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
+	"github.com/GuanceCloud/platypus/pkg/parser"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 )
 
 const loopRule = `
@@ -141,4 +145,62 @@ func BenchmarkArbiterDQL(b *testing.B) {
 			}
 		})
 	}
+}
+
+func BenchmarkArbiterSSACIDRScoringLoop(b *testing.B) {
+	runVMProg := func(b *testing.B, prog *vm.Program) {
+		v := vm.Acquire()
+		defer vm.Release(v)
+		opts := vm.ExecOptions{
+			PrivateV2: map[runtimev2.TaskP]any{funcs.PStdout: io.Discard},
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := v.Execute(prog, opts); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+
+	b.Run("Legacy", func(b *testing.B) {
+		compiled, err := Compile("cidr_leg.p", cidrScoringLegacyEquivRule, WithEngineLegacy())
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := compiled.Run(WithStdout(io.Discard)); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("VM_Wave1_BarrierOn", func(b *testing.B) {
+		// Clone default Arbiter registry with NoLocalMutation forced false for before/after comparison.
+		orig := funcs.BuildArbiterVMRegistry(funcs.Funcs)
+		rb := vm.NewRegistryBuilder()
+		for name := range funcs.Funcs {
+			if sp, ok := orig.Lookup(name); ok {
+				sp.NoLocalMutation = false
+				rb.MustRegister(sp)
+			}
+		}
+		prog, err := vm.CompileSource("cidr_on.p", cidrScoringWaveRule, vm.CompileOptions{
+			Profile:     vm.ProfileArbiterV2,
+			LanguageABI: parser.LanguageABIWave1,
+			Registry:    rb.Build(),
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		runVMProg(b, prog)
+	})
+
+	b.Run("VM_Wave1_BarrierOff", func(b *testing.B) {
+		compiled, err := Compile("cidr_off.p", cidrScoringWaveRule, WithEngineVM(), WithWave1())
+		if err != nil {
+			b.Fatal(err)
+		}
+		runVMProg(b, compiled.script.Program)
+	})
 }

@@ -1119,10 +1119,11 @@ func specGetKey() vm.FunctionSpec {
 
 func specSetTag() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "set_tag",
-		MinArgs: 1,
-		MaxArgs: 2,
-		Effects: vm.EffectReadPoint | vm.EffectWritePoint,
+		Name:            "set_tag",
+		MinArgs:         1,
+		MaxArgs:         2,
+		Effects:         vm.EffectReadPoint | vm.EffectWritePoint,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			if len(expr.Param) != 2 && len(expr.Param) != 1 {
 				return nil, errchain.NewErr(ctx.ScriptName(), expr.NamePos,
@@ -1573,10 +1574,11 @@ func specReplace() vm.FunctionSpec {
 
 func specMatch() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "match",
-		MinArgs: 2,
-		MaxArgs: 2,
-		Effects: vm.EffectReadPoint,
+		Name:            "match",
+		MinArgs:         2,
+		MaxArgs:         2,
+		Effects:         vm.EffectReadPoint,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			if len(expr.Param) != 2 {
 				return nil, errchain.NewErr(ctx.ScriptName(), expr.NamePos,
@@ -1634,10 +1636,11 @@ func specMatch() vm.FunctionSpec {
 
 func specCIDR() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "cidr",
-		MinArgs: 2,
-		MaxArgs: 2,
-		Effects: vm.EffectReadPoint,
+		Name:            "cidr",
+		MinArgs:         2,
+		MaxArgs:         2,
+		Effects:         vm.EffectReadPoint,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			if len(expr.Param) != 2 {
 				return nil, errchain.NewErr(ctx.ScriptName(), expr.NamePos,
@@ -2127,10 +2130,11 @@ func specJSON() vm.FunctionSpec {
 
 func specGJSON() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "gjson",
-		MinArgs: 2,
-		MaxArgs: 3,
-		Effects: vm.EffectReadPoint | vm.EffectWritePoint,
+		Name:            "gjson",
+		MinArgs:         2,
+		MaxArgs:         3,
+		Effects:         vm.EffectReadPoint | vm.EffectWritePoint,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			normParams, srcIdx, err := normalizeDeprecatedArgsCopy(expr.Param, []string{
 				"input", "json_path", "key_name",
@@ -2385,10 +2389,11 @@ func specParseDuration() vm.FunctionSpec {
 
 func specGeoIP() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "geoip",
-		MinArgs: 1,
-		MaxArgs: 2,
-		Effects: vm.EffectReadPoint | vm.EffectWritePoint,
+		Name:            "geoip",
+		MinArgs:         1,
+		MaxArgs:         2,
+		Effects:         vm.EffectReadPoint | vm.EffectWritePoint,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			normParams, srcIdx, err := normalizeDeprecatedArgsCopy(expr.Param, []string{
 				"ip", "prefix",
@@ -2471,10 +2476,11 @@ func specGeoIP() vm.FunctionSpec {
 
 func specUserAgent() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "user_agent",
-		MinArgs: 1,
-		MaxArgs: 2,
-		Effects: vm.EffectReadPoint | vm.EffectWritePoint,
+		Name:            "user_agent",
+		MinArgs:         1,
+		MaxArgs:         2,
+		Effects:         vm.EffectReadPoint | vm.EffectWritePoint,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			normParams, srcIdx, err := normalizeDeprecatedArgsCopy(expr.Param, []string{
 				"key", "prefix",
