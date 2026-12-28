@@ -384,6 +384,15 @@ func BindVMProgramSchema(prog *vm.Program, schema *ptinput.FieldSchema) {
 		case *compiledCoverSite:
 			s.boundSchema = schema
 			s.slot = lookupSchemaSlot(schema, s.normKey)
+		case *compiledPrefixPointSite:
+			s.boundSchema = schema
+			s.srcSlot = lookupSchemaSlot(schema, s.srcNorm)
+			if s.hasStaticPrefix && len(s.outKeys) > 0 {
+				s.outSlots = make([]ptinput.FieldSlot, len(s.outKeys))
+				for j, k := range s.outKeys {
+					s.outSlots[j] = lookupSchemaSlot(schema, k)
+				}
+			}
 		}
 	}
 }
@@ -874,6 +883,9 @@ type compiledDefaultTimeSite struct {
 	rawKey      string
 	normKey     string
 	tz          string
+	staticLoc   *time.Location
+	staticTZErr error
+	hasStaticTZ bool
 	boundSchema *ptinput.FieldSchema
 	slot        ptinput.FieldSlot
 }
@@ -883,13 +895,23 @@ type compiledDefaultTimeWithFmtSite struct {
 	normKey     string
 	goTimeFmt   string
 	tz          string
+	staticLoc   *time.Location
+	staticTZErr error
+	hasStaticTZ bool
 	boundSchema *ptinput.FieldSchema
 	slot        ptinput.FieldSlot
 }
 
 type compiledPrefixPointSite struct {
-	srcRawKey string
-	prefixIdx int // -1 if omitted
+	srcRawKey       string
+	srcNorm         string
+	prefixIdx       int // -1 if omitted
+	hasStaticPrefix bool
+	staticPrefix    string
+	outKeys         []string
+	boundSchema     *ptinput.FieldSchema
+	srcSlot         ptinput.FieldSlot
+	outSlots        []ptinput.FieldSlot
 }
 
 type compiledPtKvsSite struct {
@@ -2258,6 +2280,10 @@ func specDefaultTime() vm.FunctionSpec {
 			ctx.RecordInputKey(norm)
 			ctx.RecordOutputKey(norm)
 			cd := &compiledDefaultTimeSite{rawKey: key, normKey: norm, tz: tz}
+			if tz != "" && tz != "Local" {
+				cd.staticLoc, cd.staticTZErr = loadLocationCached(tz)
+				cd.hasStaticTZ = true
+			}
 			expr.PrivateData = cd
 			return cd, nil
 		},
@@ -2267,7 +2293,19 @@ func specDefaultTime() vm.FunctionSpec {
 			if !ok {
 				return 0, nil
 			}
-			nanots, err := TimestampHandle(cont, cd.tz)
+			var (
+				nanots int64
+				err    error
+			)
+			if cd.hasStaticTZ {
+				if cd.staticTZErr != nil {
+					err = cd.staticTZErr
+				} else {
+					nanots, err = parseTimestampInLocation(cont, cd.staticLoc)
+				}
+			} else {
+				nanots, err = parseTimestampInLocation(cont, time.Local)
+			}
 			if err != nil {
 				pt, _ := vmHostPoint(v)
 				vmSetPointVal(v, runtime.PlRunInfoField, vm.StringValue(fmt.Sprintf("time convert failed: %v", err)), false, false)
@@ -2322,6 +2360,10 @@ func specDefaultTimeWithFmt() vm.FunctionSpec {
 				goTimeFmt: expr.Param[1].StringLiteral().Val,
 				tz:        tz,
 			}
+			if tz != "" && tz != "Local" {
+				cd.staticLoc, cd.staticTZErr = loadLocationCached(tz)
+				cd.hasStaticTZ = true
+			}
 			expr.PrivateData = cd
 			return cd, nil
 		},
@@ -2332,18 +2374,17 @@ func specDefaultTimeWithFmt() vm.FunctionSpec {
 				return 0, nil
 			}
 			timezone := time.Local
-			var err error
-			if cd.tz != "" {
-				timezone, err = loadLocationCached(cd.tz)
-				if err != nil {
+			if cd.hasStaticTZ {
+				if cd.staticTZErr != nil {
 					return 0, nil
 				}
+				timezone = cd.staticLoc
 			}
-			t, err := time.ParseInLocation(cd.goTimeFmt, timeStr, timezone)
+			ts, err := parseTimeWithLayout(cd.goTimeFmt, timeStr, timezone)
 			if err != nil {
 				return 0, nil
 			}
-			vmSetSlotVal(v, cd.normKey, cd.boundSchema, cd.slot, vm.IntValue(t.UnixNano()), false)
+			vmSetSlotVal(v, cd.normKey, cd.boundSchema, cd.slot, vm.IntValue(ts), false)
 			return 0, nil
 		},
 	}
@@ -2413,25 +2454,37 @@ func specGeoIP() vm.FunctionSpec {
 						fmt.Sprintf("expect StringLiteral or Identifier or AttrExpr, got %s", normParams[1].NodeType))
 				}
 			}
-			ctx.RecordInputKey(vmNormKey(key))
+			srcNorm := vmNormKey(key)
+			ctx.RecordInputKey(srcNorm)
+			cd := &compiledPrefixPointSite{
+				srcRawKey: key,
+				srcNorm:   srcNorm,
+				prefixIdx: srcIdx[1],
+			}
 			if normParams[1] == nil || normParams[1].NodeType == ast.TypeStringLiteral {
 				pfx := ""
 				if normParams[1] != nil {
 					pfx = normParams[1].StringLiteral().Val
 				}
-				ctx.RecordOutputKey(pfx + "city")
-				ctx.RecordOutputKey(pfx + "province")
-				ctx.RecordOutputKey(pfx + "country")
-				ctx.RecordOutputKey(pfx + "isp")
+				cd.hasStaticPrefix = true
+				cd.staticPrefix = pfx
+				cd.outKeys = []string{
+					pfx + "city",
+					pfx + "province",
+					pfx + "country",
+					pfx + "isp",
+				}
+				for _, k := range cd.outKeys {
+					ctx.RecordOutputKey(k)
+				}
 			}
-			cd := &compiledPrefixPointSite{srcRawKey: key, prefixIdx: srcIdx[1]}
 			expr.PrivateData = cd
 			return cd, nil
 		},
 		Invoke: func(v *vm.VM, site *vm.CallSite, args []vm.Value, _ []vm.Value) (int, error) {
 			cd := site.ConstData.(*compiledPrefixPointSite)
-			prefix := ""
-			if cd.prefixIdx >= 0 {
+			prefix := cd.staticPrefix
+			if !cd.hasStaticPrefix && cd.prefixIdx >= 0 {
 				pv := args[cd.prefixIdx]
 				if pv.Kind != vm.KindString {
 					pos := site.Pos
@@ -2442,7 +2495,7 @@ func specGeoIP() vm.FunctionSpec {
 				}
 				prefix = pv.Str
 			}
-			ipStr, ok := vmResolveKeyConv2Str(v, cd.srcRawKey)
+			ipStr, ok := vmResolveSlotConv2Str(v, cd.srcRawKey, cd.boundSchema, cd.srcSlot)
 			if !ok {
 				return 0, nil
 			}
@@ -2458,7 +2511,37 @@ func specGeoIP() vm.FunctionSpec {
 			if err != nil || record == nil {
 				return 0, nil
 			}
-			if prefix == "" {
+			if cd.hasStaticPrefix {
+				if len(cd.outSlots) == 4 && cd.boundSchema != nil {
+					if pv, ok := v.HostPoint().(*ptinput.PointView); ok && pv.Schema() == cd.boundSchema {
+						if cd.outSlots[0] != noFieldSlot {
+							pv.SetSlotValue(cd.outSlots[0], vm.StringValue(record.City), false)
+						} else {
+							vmSetPointVal(v, cd.outKeys[0], vm.StringValue(record.City), false, false)
+						}
+						if cd.outSlots[1] != noFieldSlot {
+							pv.SetSlotValue(cd.outSlots[1], vm.StringValue(record.Region), false)
+						} else {
+							vmSetPointVal(v, cd.outKeys[1], vm.StringValue(record.Region), false, false)
+						}
+						if cd.outSlots[2] != noFieldSlot {
+							pv.SetSlotValue(cd.outSlots[2], vm.StringValue(record.Country), false)
+						} else {
+							vmSetPointVal(v, cd.outKeys[2], vm.StringValue(record.Country), false, false)
+						}
+						if cd.outSlots[3] != noFieldSlot {
+							pv.SetSlotValue(cd.outSlots[3], vm.StringValue(record.Isp), false)
+						} else {
+							vmSetPointVal(v, cd.outKeys[3], vm.StringValue(record.Isp), false, false)
+						}
+						return 0, nil
+					}
+				}
+				vmSetPointVal(v, cd.outKeys[0], vm.StringValue(record.City), false, false)
+				vmSetPointVal(v, cd.outKeys[1], vm.StringValue(record.Region), false, false)
+				vmSetPointVal(v, cd.outKeys[2], vm.StringValue(record.Country), false, false)
+				vmSetPointVal(v, cd.outKeys[3], vm.StringValue(record.Isp), false, false)
+			} else if prefix == "" {
 				vmSetPointVal(v, "city", vm.StringValue(record.City), false, false)
 				vmSetPointVal(v, "province", vm.StringValue(record.Region), false, false)
 				vmSetPointVal(v, "country", vm.StringValue(record.Country), false, false)
@@ -2500,29 +2583,41 @@ func specUserAgent() vm.FunctionSpec {
 						fmt.Sprintf("expect StringLiteral or Identifier or AttrExpr, got %s", normParams[1].NodeType))
 				}
 			}
-			ctx.RecordInputKey(vmNormKey(key))
+			srcNorm := vmNormKey(key)
+			ctx.RecordInputKey(srcNorm)
+			cd := &compiledPrefixPointSite{
+				srcRawKey: key,
+				srcNorm:   srcNorm,
+				prefixIdx: srcIdx[1],
+			}
 			if normParams[1] == nil || normParams[1].NodeType == ast.TypeStringLiteral {
 				pfx := ""
 				if normParams[1] != nil {
 					pfx = normParams[1].StringLiteral().Val
 				}
-				ctx.RecordOutputKey(pfx + "isMobile")
-				ctx.RecordOutputKey(pfx + "isBot")
-				ctx.RecordOutputKey(pfx + "os")
-				ctx.RecordOutputKey(pfx + "browser")
-				ctx.RecordOutputKey(pfx + "browserVer")
-				ctx.RecordOutputKey(pfx + "engine")
-				ctx.RecordOutputKey(pfx + "engineVer")
-				ctx.RecordOutputKey(pfx + "ua")
+				cd.hasStaticPrefix = true
+				cd.staticPrefix = pfx
+				cd.outKeys = []string{
+					pfx + "isMobile",
+					pfx + "isBot",
+					pfx + "os",
+					pfx + "browser",
+					pfx + "browserVer",
+					pfx + "engine",
+					pfx + "engineVer",
+					pfx + "ua",
+				}
+				for _, k := range cd.outKeys {
+					ctx.RecordOutputKey(k)
+				}
 			}
-			cd := &compiledPrefixPointSite{srcRawKey: key, prefixIdx: srcIdx[1]}
 			expr.PrivateData = cd
 			return cd, nil
 		},
 		Invoke: func(v *vm.VM, site *vm.CallSite, args []vm.Value, _ []vm.Value) (int, error) {
 			cd := site.ConstData.(*compiledPrefixPointSite)
-			prefix := ""
-			if cd.prefixIdx >= 0 {
+			prefix := cd.staticPrefix
+			if !cd.hasStaticPrefix && cd.prefixIdx >= 0 {
 				pv := args[cd.prefixIdx]
 				if pv.Kind != vm.KindString {
 					pos := site.Pos
@@ -2533,7 +2628,7 @@ func specUserAgent() vm.FunctionSpec {
 				}
 				prefix = pv.Str
 			}
-			cont, ok := vmResolveKeyConv2Str(v, cd.srcRawKey)
+			cont, ok := vmResolveSlotConv2Str(v, cd.srcRawKey, cd.boundSchema, cd.srcSlot)
 			if !ok {
 				return 0, nil
 			}
@@ -2541,27 +2636,51 @@ func specUserAgent() vm.FunctionSpec {
 			if pt == nil {
 				return 0, nil
 			}
-			ua := parseUserAgentBounded(cont)
-			browserName, browserVer := ua.Browser()
-			engineName, engineVer := ua.Engine()
-			if prefix == "" {
-				vmSetPointVal(v, "isMobile", vm.BoolValue(ua.Mobile()), false, false)
-				vmSetPointVal(v, "isBot", vm.BoolValue(ua.Bot()), false, false)
-				vmSetPointVal(v, "os", vm.StringValue(ua.OS()), false, false)
-				vmSetPointVal(v, "browser", vm.StringValue(browserName), false, false)
-				vmSetPointVal(v, "browserVer", vm.StringValue(browserVer), false, false)
-				vmSetPointVal(v, "engine", vm.StringValue(engineName), false, false)
-				vmSetPointVal(v, "engineVer", vm.StringValue(engineVer), false, false)
-				vmSetPointVal(v, "ua", vm.StringValue(ua.Platform()), false, false)
+			parsed := parseUserAgentCached(cont)
+			if cd.hasStaticPrefix {
+				vals := [8]vm.Value{
+					vm.BoolValue(parsed.isMobile),
+					vm.BoolValue(parsed.isBot),
+					vm.StringValue(parsed.os),
+					vm.StringValue(parsed.browser),
+					vm.StringValue(parsed.browserVer),
+					vm.StringValue(parsed.engine),
+					vm.StringValue(parsed.engineVer),
+					vm.StringValue(parsed.ua),
+				}
+				if len(cd.outSlots) == 8 && cd.boundSchema != nil {
+					if pv, ok := v.HostPoint().(*ptinput.PointView); ok && pv.Schema() == cd.boundSchema {
+						for i, mv := range vals {
+							if cd.outSlots[i] != noFieldSlot {
+								pv.SetSlotValue(cd.outSlots[i], mv, false)
+							} else {
+								vmSetPointVal(v, cd.outKeys[i], mv, false, false)
+							}
+						}
+						return 0, nil
+					}
+				}
+				for i, mv := range vals {
+					vmSetPointVal(v, cd.outKeys[i], mv, false, false)
+				}
+			} else if prefix == "" {
+				vmSetPointVal(v, "isMobile", vm.BoolValue(parsed.isMobile), false, false)
+				vmSetPointVal(v, "isBot", vm.BoolValue(parsed.isBot), false, false)
+				vmSetPointVal(v, "os", vm.StringValue(parsed.os), false, false)
+				vmSetPointVal(v, "browser", vm.StringValue(parsed.browser), false, false)
+				vmSetPointVal(v, "browserVer", vm.StringValue(parsed.browserVer), false, false)
+				vmSetPointVal(v, "engine", vm.StringValue(parsed.engine), false, false)
+				vmSetPointVal(v, "engineVer", vm.StringValue(parsed.engineVer), false, false)
+				vmSetPointVal(v, "ua", vm.StringValue(parsed.ua), false, false)
 			} else {
-				vmSetPointVal(v, prefix+"isMobile", vm.BoolValue(ua.Mobile()), false, false)
-				vmSetPointVal(v, prefix+"isBot", vm.BoolValue(ua.Bot()), false, false)
-				vmSetPointVal(v, prefix+"os", vm.StringValue(ua.OS()), false, false)
-				vmSetPointVal(v, prefix+"browser", vm.StringValue(browserName), false, false)
-				vmSetPointVal(v, prefix+"browserVer", vm.StringValue(browserVer), false, false)
-				vmSetPointVal(v, prefix+"engine", vm.StringValue(engineName), false, false)
-				vmSetPointVal(v, prefix+"engineVer", vm.StringValue(engineVer), false, false)
-				vmSetPointVal(v, prefix+"ua", vm.StringValue(ua.Platform()), false, false)
+				vmSetPointVal(v, prefix+"isMobile", vm.BoolValue(parsed.isMobile), false, false)
+				vmSetPointVal(v, prefix+"isBot", vm.BoolValue(parsed.isBot), false, false)
+				vmSetPointVal(v, prefix+"os", vm.StringValue(parsed.os), false, false)
+				vmSetPointVal(v, prefix+"browser", vm.StringValue(parsed.browser), false, false)
+				vmSetPointVal(v, prefix+"browserVer", vm.StringValue(parsed.browserVer), false, false)
+				vmSetPointVal(v, prefix+"engine", vm.StringValue(parsed.engine), false, false)
+				vmSetPointVal(v, prefix+"engineVer", vm.StringValue(parsed.engineVer), false, false)
+				vmSetPointVal(v, prefix+"ua", vm.StringValue(parsed.ua), false, false)
 			}
 			return 0, nil
 		},

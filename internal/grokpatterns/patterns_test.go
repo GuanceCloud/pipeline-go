@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"regexp"
 	"regexp/syntax"
+	"sort"
 	"strings"
 	"testing"
 
@@ -22,11 +23,18 @@ import (
 // Exact original origin/main pattern strings before NFA slimming, kept in
 // tests solely as the ground-truth differential oracle.
 const (
-	origIPV6Pattern   = `(?:(?:(?:[0-9A-Fa-f]{1,4}:){7}(?:[0-9A-Fa-f]{1,4}|:))|(?:(?:[0-9A-Fa-f]{1,4}:){6}(?::[0-9A-Fa-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})|:))|(?:(?:[0-9A-Fa-f]{1,4}:){5}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,2})|:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})|:))|(?:(?:[0-9A-Fa-f]{1,4}:){4}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,3})|(?:(?::[0-9A-Fa-f]{1,4})?:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(?:(?:[0-9A-Fa-f]{1,4}:){3}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,4})|(?:(?::[0-9A-Fa-f]{1,4}){0,2}:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(?:(?:[0-9A-Fa-f]{1,4}:){2}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,5})|(?:(?::[0-9A-Fa-f]{1,4}){0,3}:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(?:(?:[0-9A-Fa-f]{1,4}:){1}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|(?:(?::[0-9A-Fa-f]{1,4}){0,4}:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(?::(?:(?:(?::[0-9A-Fa-f]{1,4}){1,7})|(?:(?::[0-9A-Fa-f]{1,4}){0,5}:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:)))(?:%.+)?`
-	origIPPattern     = `(?:%{IPV6}|%{IPV4})`
-	origMonthPattern  = `\b(?:Jan(?:uary|uar)?|Feb(?:ruary|ruar)?|M(?:a|ä)?r(?:ch|z)?|Apr(?:il)?|Ma(?:y|i)?|Jun(?:e|i)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|O(?:c|k)?t(?:ober)?|Nov(?:ember)?|De(?:c|z)(?:ember)?)\b`
-	origYearPattern   = `(\d\d){1,2}`
-	origHTTPD24ErrLog = `\[%{HTTPDERROR_DATE:timestamp}\] \[%{WORD:module}:%{LOGLEVEL:loglevel}\] \[pid %{POSINT:pid}:tid %{NUMBER:tid}\]( \(%{POSINT:proxy_errorcode}\)%{DATA:proxy_errormessage}:)?( \[client %{IPORHOST:client}:%{POSINT:clientport}\])? %{DATA:errorcode}: %{GREEDYDATA:message}`
+	origIPV6Pattern         = `(?:(?:(?:[0-9A-Fa-f]{1,4}:){7}(?:[0-9A-Fa-f]{1,4}|:))|(?:(?:[0-9A-Fa-f]{1,4}:){6}(?::[0-9A-Fa-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})|:))|(?:(?:[0-9A-Fa-f]{1,4}:){5}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,2})|:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})|:))|(?:(?:[0-9A-Fa-f]{1,4}:){4}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,3})|(?:(?::[0-9A-Fa-f]{1,4})?:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(?:(?:[0-9A-Fa-f]{1,4}:){3}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,4})|(?:(?::[0-9A-Fa-f]{1,4}){0,2}:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(?:(?:[0-9A-Fa-f]{1,4}:){2}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,5})|(?:(?::[0-9A-Fa-f]{1,4}){0,3}:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(?:(?:[0-9A-Fa-f]{1,4}:){1}(?:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|(?:(?::[0-9A-Fa-f]{1,4}){0,4}:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:))|(?::(?:(?:(?::[0-9A-Fa-f]{1,4}){1,7})|(?:(?::[0-9A-Fa-f]{1,4}){0,5}:(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}))|:)))(?:%.+)?`
+	origIPPattern           = `(?:%{IPV6}|%{IPV4})`
+	origMonthPattern        = `\b(?:Jan(?:uary|uar)?|Feb(?:ruary|ruar)?|M(?:a|ä)?r(?:ch|z)?|Apr(?:il)?|Ma(?:y|i)?|Jun(?:e|i)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|O(?:c|k)?t(?:ober)?|Nov(?:ember)?|De(?:c|z)(?:ember)?)\b`
+	origYearPattern         = `(\d\d){1,2}`
+	origHTTPD24ErrLog       = `\[%{HTTPDERROR_DATE:timestamp}\] \[%{WORD:module}:%{LOGLEVEL:loglevel}\] \[pid %{POSINT:pid}:tid %{NUMBER:tid}\]( \(%{POSINT:proxy_errorcode}\)%{DATA:proxy_errormessage}:)?( \[client %{IPORHOST:client}:%{POSINT:clientport}\])? %{DATA:errorcode}: %{GREEDYDATA:message}`
+	origMainMonthPattern    = `\b(?:Jan(?:uary?)?|Feb(?:ruary?)?|M[aä]?r(?:ch|z)?|Apr(?:il)?|Ma[yi]?|Jun[ei]?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|O[ck]?t(?:ober)?|Nov(?:ember)?|De[cz](?:ember)?)\b`
+	origMainMonthDayPattern = `(?:(?:0[1-9])|(?:[12][0-9])|(?:3[01])|[1-9])`
+	origMainDayPattern      = `(?:Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?)`
+	origMainMACPattern      = `(?:%{CISCOMAC}|%{WINDOWSMAC}|%{COMMONMAC})`
+	origMainHostnamePattern = `\b(?:[0-9A-Za-z][0-9A-Za-z-]{0,62})(?:\.(?:[0-9A-Za-z][0-9A-Za-z-]{0,62}))*(?:\.?|\b)`
+	origMainURIPathPattern  = `(?:/[A-Za-z0-9$.+!*'(){},~:;=@#%_\-]*)+`
+	origMainISO8601Sec      = `(?:%{SECOND}|60)`
 )
 
 func originalPatternMap() map[string]string {
@@ -36,6 +44,24 @@ func originalPatternMap() map[string]string {
 	m["MONTH"] = origMonthPattern
 	m["YEAR"] = origYearPattern
 	m["HTTPD24_ERRORLOG"] = origHTTPD24ErrLog
+	m["MONTHDAY"] = origMainMonthDayPattern
+	m["DAY"] = origMainDayPattern
+	m["MAC"] = origMainMACPattern
+	m["HOSTNAME"] = origMainHostnamePattern
+	m["URIPATH"] = origMainURIPathPattern
+	m["ISO8601_SECOND"] = origMainISO8601Sec
+	return m
+}
+
+func originMainPatternMap() map[string]string {
+	m := CopyDefaultPatterns()
+	m["MONTH"] = origMainMonthPattern
+	m["MONTHDAY"] = origMainMonthDayPattern
+	m["DAY"] = origMainDayPattern
+	m["MAC"] = origMainMACPattern
+	m["HOSTNAME"] = origMainHostnamePattern
+	m["URIPATH"] = origMainURIPathPattern
+	m["ISO8601_SECOND"] = origMainISO8601Sec
 	return m
 }
 
@@ -345,6 +371,308 @@ func BenchmarkDefaultPatternsBeforeAfter(b *testing.B) {
 
 	for _, tc := range cases {
 		origRe := regexp.MustCompile(origDe[tc.pattern].Denormalized())
+		slimRe := regexp.MustCompile(slimDe[tc.pattern].Denormalized())
+		b.Run(tc.name+"/Before", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = origRe.FindStringSubmatchIndex(tc.input)
+			}
+		})
+		b.Run(tc.name+"/After", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = slimRe.FindStringSubmatchIndex(tc.input)
+			}
+		})
+	}
+}
+
+// assertProductDFAEquivalent proves exact regular-language equivalence L(orig) == L(slim)
+// over all finite strings by constructing the product DFA over equivalence-class
+// representative runes derived from both compiled syntax.Progs.
+func assertProductDFAEquivalent(t *testing.T, label, origExpr, slimExpr string) {
+	t.Helper()
+	compileProg := func(expr string) *syntax.Prog {
+		re, err := syntax.Parse(expr, syntax.Perl)
+		require.NoError(t, err, label)
+		prog, err := syntax.Compile(re.Simplify())
+		require.NoError(t, err, label)
+		return prog
+	}
+	p1 := compileProg(origExpr)
+	p2 := compileProg(slimExpr)
+
+	// Partition Unicode rune space by collecting all boundary points referenced
+	// in either NFA, yielding a small exact set of representative runes.
+	boundaries := map[rune]struct{}{0: {}, '\n': {}, '\n' + 1: {}, 0x110000: {}}
+	addProgBounds := func(p *syntax.Prog) {
+		for _, inst := range p.Inst {
+			switch inst.Op {
+			case syntax.InstRune1:
+				r := inst.Rune[0]
+				boundaries[r] = struct{}{}
+				boundaries[r+1] = struct{}{}
+			case syntax.InstRune:
+				for i := 0; i < len(inst.Rune); i += 2 {
+					lo, hi := inst.Rune[i], inst.Rune[i+1]
+					boundaries[lo] = struct{}{}
+					boundaries[hi+1] = struct{}{}
+				}
+			case syntax.InstEmptyWidth:
+				require.Equal(t, syntax.EmptyOp(0), syntax.EmptyOp(inst.Arg), "%s: empty-width assertions not supported in product DFA", label)
+			}
+		}
+	}
+	addProgBounds(p1)
+	addProgBounds(p2)
+
+	pts := make([]rune, 0, len(boundaries))
+	for r := range boundaries {
+		pts = append(pts, r)
+	}
+	sort.Slice(pts, func(i, j int) bool { return pts[i] < pts[j] })
+	alphabet := make([]rune, 0, len(pts))
+	for i := 0; i+1 < len(pts); i++ {
+		if pts[i] < 0x110000 {
+			alphabet = append(alphabet, pts[i])
+		}
+	}
+
+	epsClosure := func(p *syntax.Prog, seeds []int) (string, bool) {
+		vis := make([]bool, len(p.Inst))
+		stack := append([]int(nil), seeds...)
+		accept := false
+		for len(stack) > 0 {
+			pc := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if vis[pc] {
+				continue
+			}
+			vis[pc] = true
+			inst := p.Inst[pc]
+			switch inst.Op {
+			case syntax.InstMatch:
+				accept = true
+			case syntax.InstNop, syntax.InstCapture, syntax.InstEmptyWidth:
+				stack = append(stack, int(inst.Out))
+			case syntax.InstAlt, syntax.InstAltMatch:
+				stack = append(stack, int(inst.Out), int(inst.Arg))
+			}
+		}
+		var sb strings.Builder
+		for i, ok := range vis {
+			if ok {
+				if sb.Len() > 0 {
+					sb.WriteByte(',')
+				}
+				fmt.Fprintf(&sb, "%d", i)
+			}
+		}
+		return sb.String(), accept
+	}
+
+	stepNFA := func(p *syntax.Prog, stateKey string, r rune) (string, bool) {
+		if stateKey == "" {
+			return "", false
+		}
+		var next []int
+		for _, tok := range strings.Split(stateKey, ",") {
+			var pc int
+			_, _ = fmt.Sscanf(tok, "%d", &pc)
+			inst := p.Inst[pc]
+			switch inst.Op {
+			case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+				if inst.MatchRune(r) {
+					next = append(next, int(inst.Out))
+				}
+			}
+		}
+		return epsClosure(p, next)
+	}
+
+	s1, a1 := epsClosure(p1, []int{p1.Start})
+	s2, a2 := epsClosure(p2, []int{p2.Start})
+	type pair struct {
+		k1, k2 string
+	}
+	type node struct {
+		p       pair
+		witness string
+	}
+	require.Equal(t, a1, a2, "%s: empty string acceptance mismatch", label)
+
+	visited := map[pair]bool{{s1, s2}: true}
+	queue := []node{{p: pair{s1, s2}, witness: ""}}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, r := range alphabet {
+			n1, acc1 := stepNFA(p1, cur.p.k1, r)
+			n2, acc2 := stepNFA(p2, cur.p.k2, r)
+			if acc1 != acc2 {
+				t.Fatalf("[%s] product DFA counterexample %q: origAccept=%v slimAccept=%v",
+					label, cur.witness+string(r), acc1, acc2)
+			}
+			np := pair{n1, n2}
+			if !visited[np] {
+				visited[np] = true
+				queue = append(queue, node{p: np, witness: cur.witness + string(r)})
+			}
+		}
+	}
+	t.Logf("[%s] product DFA verified 0 counterexamples (%d reachable product states, %d alphabet classes)", label, len(visited), len(alphabet))
+}
+
+func TestRemainingSlimmedPatternsProductDFAAndDifferential(t *testing.T) {
+	mainDe, mainErrs := grok.DenormalizePatternsFromMap(originMainPatternMap())
+	require.Empty(t, mainErrs)
+	slimDe, slimErrs := grok.DenormalizePatternsFromMap(CopyDefaultPatterns())
+	require.Empty(t, slimErrs)
+
+	// 1. Exact product-DFA regular-language equivalence proofs (0 counterexamples over all strings!).
+	assertProductDFAEquivalent(t, "URIPATH", mainDe["URIPATH"].Denormalized(), slimDe["URIPATH"].Denormalized())
+	assertProductDFAEquivalent(t, "MAC", mainDe["MAC"].Denormalized(), slimDe["MAC"].Denormalized())
+	assertProductDFAEquivalent(t, "MONTHDAY", mainDe["MONTHDAY"].Denormalized(), slimDe["MONTHDAY"].Denormalized())
+	assertProductDFAEquivalent(t, "DAY", mainDe["DAY"].Denormalized(), slimDe["DAY"].Denormalized())
+	assertProductDFAEquivalent(t, "ISO8601_SECOND", mainDe["ISO8601_SECOND"].Denormalized(), slimDe["ISO8601_SECOND"].Denormalized())
+	assertProductDFAEquivalent(t, "MONTH_inner",
+		strings.TrimSuffix(strings.TrimPrefix(origMainMonthPattern, `\b`), `\b`),
+		strings.TrimSuffix(strings.TrimPrefix(defaultPatterns["MONTH"], `\b`), `\b`))
+
+	// 2. Exhaustive leftmost-first + continuation-context differential proofs against origin/main.
+	t.Run("MONTHDAY_exhaustive_all_digits_and_continuations", func(t *testing.T) {
+		corpus := make([]string, 0, 1200)
+		corpus = append(corpus, "", "a", "0", "00", "000")
+		for i := 0; i < 10; i++ {
+			corpus = append(corpus, fmt.Sprintf("%d", i), fmt.Sprintf("x%dy", i))
+		}
+		for i := 0; i < 100; i++ {
+			corpus = append(corpus, fmt.Sprintf("%02d", i), fmt.Sprintf("%02d5", i), fmt.Sprintf("%02d9", i), fmt.Sprintf("x%02dy", i))
+		}
+		origExpr := mainDe["MONTHDAY"].Denormalized()
+		slimExpr := slimDe["MONTHDAY"].Denormalized()
+		for _, suffix := range []string{"", "$", "5", "9", "[0-9]", "/"} {
+			assertRegexpExactEquivalence(t, "MONTHDAY_suf_"+suffix,
+				regexp.MustCompile(`(?P<d>`+origExpr+`)`+suffix),
+				regexp.MustCompile(`(?P<d>`+slimExpr+`)`+suffix),
+				corpus)
+		}
+	})
+
+	t.Run("URIPATH_and_URI_differential_and_continuations", func(t *testing.T) {
+		corpus := []string{
+			"", "/", "//", "///", "/a", "/a/", "/a/b/c", "/a//b///c",
+			"/api/v1/orders/123?limit=50&sort=asc",
+			"/a/b/foo", "/foo", "prefix /a/b/c suffix", "no-slash-here",
+			"https://api.example.com:8443/v1/items?a=1&b=2",
+			"http://user:pass@192.168.1.1:80/a/b/c?x=1",
+			"http://[2001:db8::1]/path",
+			"git+ssh://git@host.example.com./repo/path",
+			"https://example.com.",
+			"https://example.com./a/b",
+		}
+		origPath := mainDe["URIPATH"].Denormalized()
+		slimPath := slimDe["URIPATH"].Denormalized()
+		for _, suf := range []string{"", "/foo", "b", `\?`} {
+			assertRegexpExactEquivalence(t, "URIPATH_suf_"+suf,
+				regexp.MustCompile(`(?P<p>`+origPath+`)`+suf),
+				regexp.MustCompile(`(?P<p>`+slimPath+`)`+suf),
+				corpus)
+		}
+		assertRegexpExactEquivalence(t, "URI",
+			regexp.MustCompile(mainDe["URI"].Denormalized()),
+			regexp.MustCompile(slimDe["URI"].Denormalized()),
+			corpus)
+	})
+
+	t.Run("HOSTNAME_differential_and_continuations", func(t *testing.T) {
+		lbl63 := strings.Repeat("a", 63)
+		lbl64 := strings.Repeat("a", 64)
+		corpus := []string{
+			"", ".", "..", "-", "-a", "a", "a.", "a..", "a.b", "a.b.", "a.b.-bad",
+			"web-01.example.com", "web-01.example.com.", "web-01.example.com.foo",
+			"foo.bar.baz:8080", "foo.bar.baz/path", "foo.bar. ",
+			lbl63, lbl64, lbl63 + "." + lbl63, lbl64 + ".com", "x." + lbl64,
+			"192.168.1.1", "a-b-c.d-e-f.", "prefix a.b. suffix", "a.b.c.d",
+		}
+		origH := mainDe["HOSTNAME"].Denormalized()
+		slimH := slimDe["HOSTNAME"].Denormalized()
+		for _, suf := range []string{"", `\.foo`, `\.`, `:80`, `/`, `$`} {
+			assertRegexpExactEquivalence(t, "HOSTNAME_suf_"+suf,
+				regexp.MustCompile(`(?P<h>`+origH+`)`+suf),
+				regexp.MustCompile(`(?P<h>`+slimH+`)`+suf),
+				corpus)
+		}
+	})
+
+	t.Run("MAC_DAY_HTTPDATE_SYSLOG_ISO8601_composites", func(t *testing.T) {
+		corpus := []string{
+			"", "00:1a:2b:3c:4d:5e", "00-1A-2B-3C-4D-5E", "001a.2b3c.4d5e",
+			"00:1a-2b:3c-4d:5e", "zz:1a:2b:3c:4d:5e", "001a.2b3c.4d5",
+			"Mon", "Monday", "Tue", "Tuesday", "Wed", "Wednesday", "Thu", "Thursday",
+			"Fri", "Friday", "Sat", "Saturday", "Sun", "Sunday", "Tueday", "Thuday", "Satday",
+			"15/Jun/2026:13:55:36 -0700", "01/Jan/2026:00:00:00 +0800", "31/Dec/2026:23:59:59 +0000",
+			"02/Februar/2026:01:02:03 +0000", "03/März/2026:01:02:03 +0000",
+			"Jun 15 13:55:36", "May  2 04:05:06", "Oct 31 23:59:59",
+			"2026-06-15T13:55:36.123Z", "2026-06-15 13:55:60+08:00", "60", "59.123", "00",
+			"Jun 15 13:55:36 web-01.example.com sshd[1234]: Accepted publickey",
+			"Jun 15 13:55:36 <1.2> 192.168.1.50 nginx: started",
+			`192.168.1.50 - frank [15/Jun/2026:13:55:36 -0700] "GET /api/v1/orders?limit=50 HTTP/1.1" 200 2326 "https://example.com/shop" "Mozilla/5.0"`,
+			`[Mon Jun 15 13:55:36 2026] [core:error] [pid 1234:tid 5678] [client 192.168.1.50:54321] AH00126: failed`,
+			`[2026-06-15T13:55:36.123Z] "GET /api/v1/orders?limit=50 HTTP/1.1" 200 - 0 1234 15 12 "10.0.0.1" "curl/8.6" "req-1" "example.com" "svc"`,
+		}
+		for _, name := range []string{
+			"MAC", "DAY", "MONTH", "ISO8601_SECOND",
+			"HTTPDATE", "SYSLOGTIMESTAMP", "TIMESTAMP_ISO8601",
+			"SYSLOGBASE", "COMMONAPACHELOG", "COMBINEDAPACHELOG",
+			"HTTPD_ERRORLOG", "COMMONENVOYACCESSLOG",
+		} {
+			assertRegexpExactEquivalence(t, name,
+				regexp.MustCompile(mainDe[name].Denormalized()),
+				regexp.MustCompile(slimDe[name].Denormalized()),
+				corpus)
+		}
+	})
+
+	// 3. Verify NFA NumInst strictly decreased vs origin/main for every slimmed pattern & composite.
+	for _, name := range []string{
+		"URIPATH", "MAC", "HOSTNAME", "MONTH", "MONTHDAY", "DAY", "ISO8601_SECOND",
+		"HTTPDATE", "SYSLOGTIMESTAMP", "TIMESTAMP_ISO8601", "URI", "IPORHOST",
+		"SYSLOGBASE", "COMMONAPACHELOG", "COMBINEDAPACHELOG", "HTTPD_ERRORLOG", "COMMONENVOYACCESSLOG",
+	} {
+		before := nfaNumInst(t, mainDe[name].Denormalized())
+		after := nfaNumInst(t, slimDe[name].Denormalized())
+		assert.Less(t, after, before, "%s NFA NumInst must decrease vs origin/main (before=%d after=%d)", name, before, after)
+	}
+}
+
+func BenchmarkRemainingSlimmedPatternsVsOriginMain(b *testing.B) {
+	mainDe, mainErrs := grok.DenormalizePatternsFromMap(originMainPatternMap())
+	if len(mainErrs) > 0 {
+		b.Fatal(mainErrs)
+	}
+	slimDe, slimErrs := grok.DenormalizePatternsFromMap(CopyDefaultPatterns())
+	if len(slimErrs) > 0 {
+		b.Fatal(slimErrs)
+	}
+
+	cases := []struct {
+		name    string
+		pattern string
+		input   string
+	}{
+		{"HTTPDATE_Match", "HTTPDATE", "15/Jun/2026:13:55:36 -0700"},
+		{"SYSLOGTIMESTAMP_Match", "SYSLOGTIMESTAMP", "Jun 15 13:55:36"},
+		{"SYSLOGTIMESTAMP_Mismatch", "SYSLOGTIMESTAMP", "not a valid syslog timestamp 1234567890"},
+		{"URI_Match", "URI", "https://api.example.com:8443/v1/orders/123?env=prod&limit=10"},
+		{"MAC_Match", "MAC", "00:1a:2b:3c:4d:5e"},
+		{"URIPATH_Match", "URIPATH", "/api/v1/orders/12345/items"},
+		{"COMMONAPACHELOG_Match", "COMMONAPACHELOG", `192.168.1.50 - frank [15/Jun/2026:13:55:36 -0700] "GET /apache_pb.gif HTTP/1.0" 200 2326`},
+		{"COMBINEDAPACHELOG_Match", "COMBINEDAPACHELOG", `192.168.1.50 - frank [15/Jun/2026:13:55:36 -0700] "GET /api/v1/orders?limit=50 HTTP/1.1" 200 2326 "https://example.com/shop" "Mozilla/5.0"`},
+	}
+
+	for _, tc := range cases {
+		origRe := regexp.MustCompile(mainDe[tc.pattern].Denormalized())
 		slimRe := regexp.MustCompile(slimDe[tc.pattern].Denormalized())
 		b.Run(tc.name+"/Before", func(b *testing.B) {
 			b.ReportAllocs()

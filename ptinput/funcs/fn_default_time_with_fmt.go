@@ -54,7 +54,7 @@ func DefaultTimeWithFmt(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlE
 	var err error
 	var goTimeFmt string
 	var tz string
-	var t time.Time
+	var ts int64
 	timezone := time.Local
 
 	if len(funcExpr.Param) < 2 {
@@ -98,7 +98,7 @@ func DefaultTimeWithFmt(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlE
 	}
 
 	if err == nil {
-		t, err = time.ParseInLocation(goTimeFmt, timeStr, timezone)
+		ts, err = parseTimeWithLayout(goTimeFmt, timeStr, timezone)
 	}
 
 	if err != nil {
@@ -106,7 +106,7 @@ func DefaultTimeWithFmt(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlE
 			timeStr, goTimeFmt, tz, err)
 		return nil
 	} else {
-		_ = addKey2PtWithVal(ctx.InData(), key, t.UnixNano(), ast.Int, ptinput.KindPtDefault)
+		_ = addKey2PtWithVal(ctx.InData(), key, ts, ast.Int, ptinput.KindPtDefault)
 		return nil
 	}
 }
