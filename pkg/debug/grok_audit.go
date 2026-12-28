@@ -195,6 +195,7 @@ func denormalizeMapBounded(rawMap map[string]string, base map[string]*grok.GrokP
 func AnalyzeGrokPattern(pattern string, customPatterns map[string]string) GrokAuditEntry {
 	var layers []map[string]*grok.GrokPattern
 	defaults := realDefaultDenormPatterns()
+	var customInvalidErr string
 	if len(customPatterns) > 0 {
 		customDenorm, over, invalid := denormalizeMapBounded(customPatterns, defaults)
 		if len(over) > 0 {
@@ -220,19 +221,24 @@ func AnalyzeGrokPattern(pattern string, customPatterns map[string]string) GrokAu
 				names = append(names, k)
 			}
 			sort.Strings(names)
-			return GrokAuditEntry{
-				Pattern:      pattern,
-				Valid:        false,
-				CompileError: fmt.Sprintf("invalid custom pattern %q: %s", names[0], invalid[names[0]]),
-				Risk:         grok.RiskHigh.String(),
-			}
+			customInvalidErr = fmt.Sprintf("invalid custom pattern %q: %s", names[0], invalid[names[0]])
 		}
 		if len(customDenorm) > 0 {
 			layers = append(layers, customDenorm)
 		}
 	}
 	layers = append(layers, defaults)
-	return analyzeGrokWithStorage(pattern, layeredPatternStorage(layers), nil)
+	entry := analyzeGrokWithStorage(pattern, layeredPatternStorage(layers), nil)
+	if customInvalidErr != "" {
+		if entry.Risk == grok.RiskCritical.String() {
+			entry.Warnings = append(entry.Warnings, customInvalidErr)
+		} else {
+			entry.Valid = false
+			entry.CompileError = customInvalidErr
+			entry.Risk = grok.RiskHigh.String()
+		}
+	}
+	return entry
 }
 
 func analyzeGrokWithStorage(pattern string, storage grok.PatternStorageIface, oversized map[string]int) GrokAuditEntry {
@@ -351,7 +357,12 @@ func auditScriptGrokWithSafety(scriptName string, stmts ast.Stmts, extraPatterns
 	baseLayers := []map[string]*grok.GrokPattern{defaults}
 	baseOversized := map[string]int{}
 	var safetyDiags []Diagnostic
+	var baseRawExtra map[string]string
 	if len(extraPatterns) > 0 {
+		baseRawExtra = make(map[string]string, len(extraPatterns))
+		for k, v := range extraPatterns {
+			baseRawExtra[k] = v
+		}
 		denorm, over, _ := denormalizeMapBounded(extraPatterns, defaults)
 		if len(denorm) > 0 {
 			baseLayers = []map[string]*grok.GrokPattern{denorm, defaults}
@@ -374,6 +385,8 @@ func auditScriptGrokWithSafety(scriptName string, stmts ast.Stmts, extraPatterns
 
 	w := &grokAuditWalker{
 		scriptName:      scriptName,
+		defaults:        defaults,
+		baseRawExtra:    baseRawExtra,
 		baseLayers:      baseLayers,
 		baseOversized:   baseOversized,
 		scopes:          []map[string]*grok.GrokPattern{{}},
@@ -386,6 +399,8 @@ func auditScriptGrokWithSafety(scriptName string, stmts ast.Stmts, extraPatterns
 
 type grokAuditWalker struct {
 	scriptName      string
+	defaults        map[string]*grok.GrokPattern
+	baseRawExtra    map[string]string
 	baseLayers      []map[string]*grok.GrokPattern
 	baseOversized   map[string]int
 	scopes          []map[string]*grok.GrokPattern // outermost at index 0, innermost at end
@@ -638,10 +653,24 @@ func (w *grokAuditWalker) handleCallExpr(ce *ast.CallExpr) {
 		var extraOverErr string
 		var extraOverBytes int
 		var extraErr string
+		remergedWithBase := false
 		if len(extraRaw) > 0 {
-			mergedBase := w.flattenVisiblePatterns()
+			// Match runtime Arbiter semantics: merge raw request-level ExtraPatterns
+			// underneath raw call-site extra_patterns BEFORE denormalization so a
+			// call-site override of a leaf pattern expanding an unused ExtraPatterns
+			// chain past 64 KiB is caught identically to runtime.
+			mergedRaw := make(map[string]string, len(w.baseRawExtra)+len(extraRaw))
+			for k, v := range w.baseRawExtra {
+				mergedRaw[k] = v
+			}
+			for k, v := range extraRaw {
+				mergedRaw[k] = v
+			}
+			remergedWithBase = true
+
+			mergedBase := w.flattenVisibleWithoutBaseExtra()
 			var invalid map[string]string
-			extraDenorm, extraOver, invalid = denormalizeMapBounded(extraRaw, mergedBase)
+			extraDenorm, extraOver, invalid = denormalizeMapBounded(mergedRaw, mergedBase)
 			if len(extraOver) > 0 {
 				// Arbiter FnGrokCheck / DenormalizePatternsFromMap expands EVERY key
 				// in extra_patterns even if pat never references it, so ANY oversized
@@ -667,8 +696,7 @@ func (w *grokAuditWalker) handleCallExpr(ce *ast.CallExpr) {
 		}
 		if hasPat {
 			var entry GrokAuditEntry
-			switch {
-			case extraOverErr != "":
+			if extraOverErr != "" {
 				entry = GrokAuditEntry{
 					Pattern:       pat,
 					Valid:         false,
@@ -678,15 +706,26 @@ func (w *grokAuditWalker) handleCallExpr(ce *ast.CallExpr) {
 					Warnings:      []string{extraOverErr},
 					Suggestions:   []string{"remove or simplify oversized entries in extra_patterns to prevent exponential regex expansion"},
 				}
-			case extraErr != "":
-				entry = GrokAuditEntry{
-					Pattern:      pat,
-					Valid:        false,
-					CompileError: extraErr,
-					Risk:         grok.RiskHigh.String(),
+			} else {
+				// NEVER skip auditing pat when extraErr != "": arbfuncs.lookupGrok
+				// ignores DenormalizePatternsFromMap errors and still compiles pat,
+				// so a critical/oversized main pattern must always be surfaced.
+				var storage grok.PatternStorageIface
+				if remergedWithBase {
+					storage = w.storageWithMergedExtra(extraDenorm)
+				} else {
+					storage = w.storageWithExtra(extraDenorm)
 				}
-			default:
-				entry = analyzeGrokWithStorage(pat, w.storageWithExtra(extraDenorm), w.mergedOversized(extraOver))
+				entry = analyzeGrokWithStorage(pat, storage, w.mergedOversized(extraOver))
+				if extraErr != "" {
+					if entry.Risk == grok.RiskCritical.String() {
+						entry.Warnings = append(entry.Warnings, extraErr)
+					} else {
+						entry.Valid = false
+						entry.CompileError = extraErr
+						entry.Risk = grok.RiskHigh.String()
+					}
+				}
 			}
 
 			if dynamicExtra {
@@ -736,13 +775,10 @@ func isUnresolvedPatternErr(msg string) bool {
 		strings.Contains(low, "invalid pattern")
 }
 
-func (w *grokAuditWalker) flattenVisiblePatterns() map[string]*grok.GrokPattern {
-	merged := make(map[string]*grok.GrokPattern, len(realDefaultDenormPatterns())+8)
-	// Outermost to innermost so inner scopes override outer scopes.
-	for i := len(w.baseLayers) - 1; i >= 0; i-- {
-		for k, v := range w.baseLayers[i] {
-			merged[k] = v
-		}
+func (w *grokAuditWalker) flattenVisibleWithoutBaseExtra() map[string]*grok.GrokPattern {
+	merged := make(map[string]*grok.GrokPattern, len(w.defaults)+8)
+	for k, v := range w.defaults {
+		merged[k] = v
 	}
 	for _, sc := range w.scopes {
 		for k, v := range sc {
@@ -750,6 +786,22 @@ func (w *grokAuditWalker) flattenVisiblePatterns() map[string]*grok.GrokPattern 
 		}
 	}
 	return merged
+}
+
+func (w *grokAuditWalker) storageWithMergedExtra(mergedExtra map[string]*grok.GrokPattern) layeredPatternStorage {
+	layers := make([]map[string]*grok.GrokPattern, 0, 2+len(w.scopes))
+	if len(mergedExtra) > 0 {
+		layers = append(layers, mergedExtra)
+	}
+	for i := len(w.scopes) - 1; i >= 0; i-- {
+		if len(w.scopes[i]) > 0 {
+			layers = append(layers, w.scopes[i])
+		}
+	}
+	if len(w.defaults) > 0 {
+		layers = append(layers, w.defaults)
+	}
+	return layeredPatternStorage(layers)
 }
 
 func extractAddPatternArgs(ce *ast.CallExpr) (string, string, bool) {

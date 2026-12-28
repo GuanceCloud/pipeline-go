@@ -1101,17 +1101,23 @@ func mcpArbiterInvokeDQLTimeRange() vm.BuiltinFunc {
 
 func mcpArbiterInvokeSetopt() vm.BuiltinFunc {
 	return func(v *vm.VM, site *vm.CallSite, args, _ []vm.Value) (int, error) {
-		vals, err := unpackArbiterTier1Args(v, site, arbfuncs.FnSetoptDesc.Params, args)
-		if err != nil {
-			return 0, err
-		}
-		ka, _ := anyToInt64(vals[0])
+		var injectedOpt *opt.Option
+		hasInjected := false
 		if pv, has := v.PrivateV2(arbfuncs.POptions); has {
 			o, ok := pv.(*opt.Option)
 			if !ok || isNilContextValue(o) {
 				return 0, fmt.Errorf("context data %s type is unexpected", arbfuncs.POptions)
 			}
-			o.SetTriggerKeepalive(int(ka))
+			injectedOpt = o
+			hasInjected = true
+		}
+		vals, err := unpackArbiterTier1Args(v, site, arbfuncs.FnSetoptDesc.Params, args)
+		if err != nil {
+			return 0, err
+		}
+		ka, _ := anyToInt64(vals[0])
+		if hasInjected {
+			injectedOpt.SetTriggerKeepalive(int(ka))
 			return 0, nil
 		}
 		if rawOut, ok := v.PrivateV2(mcp.PrivateV2OutputKey); ok {
