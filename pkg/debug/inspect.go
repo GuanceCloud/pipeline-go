@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strconv"
-	"strings"
 
 	arbfuncs "github.com/GuanceCloud/pipeline-go/pkg/arbiter/builtin-funcs"
 	ptfuncs "github.com/GuanceCloud/pipeline-go/ptinput/funcs"
@@ -18,7 +16,6 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/GuanceCloud/platypus/pkg/parser"
-	"github.com/GuanceCloud/platypus/pkg/token"
 	"github.com/GuanceCloud/platypus/pkg/vm"
 )
 
@@ -81,8 +78,12 @@ func InspectPipeline(req InspectRequest) InspectReport {
 		return report
 	}
 
-	reg := ptfuncs.DefaultPipelineVMRegistry()
-	optProg, ssaIR, compErr := compilePipelineForInspect(name, req.Script, req.Scripts, req.ExtraPatterns, reg, abi, false, includeSSA)
+	reg, regErr := pipelineRegistryWithExtraPatterns(ptfuncs.DefaultPipelineVMRegistry(), req.ExtraPatterns)
+	if regErr != nil {
+		report.Diagnostics = []Diagnostic{diagnosticFromError(regErr, "grok_audit")}
+		return report
+	}
+	optProg, ssaIR, compErr := compilePipelineForInspect(name, req.Script, req.Scripts, reg, abi, false, includeSSA)
 	if compErr != nil {
 		report.Diagnostics = []Diagnostic{diagnosticFromError(compErr, "compiler")}
 		return report
@@ -99,7 +100,7 @@ func InspectPipeline(req InspectRequest) InspectReport {
 
 	if includeDisasm {
 		report.DisasmOpt = optProg.Disassemble()
-		noOptProg, _, noOptErr := compilePipelineForInspect(name, req.Script, req.Scripts, req.ExtraPatterns, reg, abi, true, false)
+		noOptProg, _, noOptErr := compilePipelineForInspect(name, req.Script, req.Scripts, reg, abi, true, false)
 		if noOptErr == nil && noOptProg != nil {
 			report.InstCountNoOpt = len(noOptProg.Code)
 			report.DisasmNoOpt = noOptProg.Disassemble()
@@ -152,9 +153,12 @@ func InspectArbiter(req InspectRequest) InspectReport {
 		return report
 	}
 
-	arbFns := arbiterFuncsWithExtraPatterns(req.ExtraPatterns)
-	reg := arbfuncs.BuildArbiterVMRegistry(arbFns)
-	optProg, compErr := compileArbiterProgramWithFuncs(name, req.Script, arbFns, reg, abi, false, false)
+	reg, regErr := arbiterRegistryWithExtraPatterns(req.ExtraPatterns)
+	if regErr != nil {
+		report.Diagnostics = []Diagnostic{diagnosticFromError(regErr, "grok_audit")}
+		return report
+	}
+	optProg, compErr := compileArbiterProgramWithFuncs(name, req.Script, arbfuncs.Funcs, reg, abi, false, false)
 	if compErr != nil {
 		report.Diagnostics = []Diagnostic{diagnosticFromError(compErr, "compiler")}
 		return report
@@ -171,7 +175,7 @@ func InspectArbiter(req InspectRequest) InspectReport {
 
 	if includeDisasm {
 		report.DisasmOpt = optProg.Disassemble()
-		noOptProg, noOptErr := compileArbiterProgramWithFuncs(name, req.Script, arbFns, reg, abi, true, false)
+		noOptProg, noOptErr := compileArbiterProgramWithFuncs(name, req.Script, arbfuncs.Funcs, reg, abi, true, false)
 		if noOptErr == nil && noOptProg != nil {
 			report.InstCountNoOpt = len(noOptProg.Code)
 			report.DisasmNoOpt = noOptProg.Disassemble()
@@ -179,16 +183,12 @@ func InspectArbiter(req InspectRequest) InspectReport {
 		}
 	}
 	if includeSSA {
-		if len(req.ExtraPatterns) == 0 {
-			if _, ssaDump, err := vm.CompileSSA(name, req.Script, vm.CompileOptions{
-				Profile:     vm.ProfileArbiterV2,
-				Registry:    reg,
-				LanguageABI: abi,
-			}); err == nil && ssaDump != "" {
-				report.SSAIR = ssaDump
-			} else {
-				report.SSAIR = optProg.DisassembleSSA()
-			}
+		if _, ssaDump, err := vm.CompileSSA(name, req.Script, vm.CompileOptions{
+			Profile:     vm.ProfileArbiterV2,
+			Registry:    reg,
+			LanguageABI: abi,
+		}); err == nil && ssaDump != "" {
+			report.SSAIR = ssaDump
 		} else {
 			report.SSAIR = optProg.DisassembleSSA()
 		}
@@ -234,95 +234,45 @@ func parseWithDiagnostics(name, src string, abi parser.LanguageABI) (ast.Stmts, 
 	return res.Stmts, res.MinLanguageABI, res.Errors
 }
 
-// buildExtraPatternStmts creates synthetic add_pattern(k, denorm) AST nodes
-// ordered cleanly so Pipeline scripts honor InspectRequest.ExtraPatterns /
-// PipelineDebugRequest.ExtraPatterns without shifting user source line numbers.
-func buildExtraPatternStmts(extraPatterns map[string]string) (ast.Stmts, error) {
-	if len(extraPatterns) == 0 {
-		return nil, nil
-	}
-	denorm, oversized, invalid := denormalizeMapBounded(extraPatterns, realDefaultDenormPatterns())
-	if len(oversized) > 0 {
-		keys := make([]string, 0, len(oversized))
-		for k := range oversized {
-			keys = append(keys, k)
+// checkScriptGrokSafety runs the bounded static Grok NFA audit against src and
+// any companion scripts BEFORE compiler invocation so exponential macro bombs
+// are rejected in CompareScript / DebugBatchCompare paths too.
+func checkScriptGrokSafety(
+	name, src string,
+	companions map[string]string,
+	extraPatterns map[string]string,
+	abi parser.LanguageABI,
+) *Diagnostic {
+	if stmts, _, _ := parseWithDiagnostics(name, src, abi); len(stmts) > 0 {
+		if _, sDiags := auditScriptGrokWithSafety(name, stmts, extraPatterns); len(sDiags) > 0 {
+			d := sDiags[0]
+			return &d
 		}
-		sort.Strings(keys)
-		return nil, fmt.Errorf("extra_patterns[%q] expanded size (%d bytes) exceeds limit %d bytes", keys[0], oversized[keys[0]], maxAuditExpandedPatternBytes)
 	}
-	if len(invalid) > 0 {
-		keys := make([]string, 0, len(invalid))
-		for k := range invalid {
-			keys = append(keys, k)
+	if len(companions) > 0 {
+		compNames := make([]string, 0, len(companions))
+		for k := range companions {
+			if k == name {
+				continue
+			}
+			compNames = append(compNames, k)
 		}
-		sort.Strings(keys)
-		return nil, fmt.Errorf("invalid extra_patterns[%q]: %s", keys[0], invalid[keys[0]])
-	}
-
-	keys := make([]string, 0, len(denorm))
-	for k := range denorm {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	stmts := make(ast.Stmts, 0, len(keys))
-	for _, k := range keys {
-		stmts = append(stmts, ast.WrapCallExpr(&ast.CallExpr{
-			Name:    "add_pattern",
-			NamePos: token.InvalidLnColPos,
-			Param: []*ast.Node{
-				ast.WrapStringLiteral(&ast.StringLiteral{Val: k}),
-				ast.WrapStringLiteral(&ast.StringLiteral{Val: denorm[k].Denormalized()}),
-			},
-		}))
-	}
-	return stmts, nil
-}
-
-// buildExtraPatternSourcePrefix produces a single-line prefix of add_pattern()
-// statements for bundle / legacy compilation paths that accept raw source text.
-func buildExtraPatternSourcePrefix(extraPatterns map[string]string) (string, error) {
-	if len(extraPatterns) == 0 {
-		return "", nil
-	}
-	denorm, oversized, invalid := denormalizeMapBounded(extraPatterns, realDefaultDenormPatterns())
-	if len(oversized) > 0 {
-		keys := make([]string, 0, len(oversized))
-		for k := range oversized {
-			keys = append(keys, k)
+		sort.Strings(compNames)
+		for _, childName := range compNames {
+			if childStmts, _, _ := parseWithDiagnostics(childName, companions[childName], abi); len(childStmts) > 0 {
+				if _, sDiags := auditScriptGrokWithSafety(childName, childStmts, extraPatterns); len(sDiags) > 0 {
+					d := sDiags[0]
+					return &d
+				}
+			}
 		}
-		sort.Strings(keys)
-		return "", fmt.Errorf("extra_patterns[%q] expanded size (%d bytes) exceeds limit %d bytes", keys[0], oversized[keys[0]], maxAuditExpandedPatternBytes)
 	}
-	if len(invalid) > 0 {
-		keys := make([]string, 0, len(invalid))
-		for k := range invalid {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		return "", fmt.Errorf("invalid extra_patterns[%q]: %s", keys[0], invalid[keys[0]])
-	}
-	keys := make([]string, 0, len(denorm))
-	for k := range denorm {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	var sb strings.Builder
-	for _, k := range keys {
-		sb.WriteString("add_pattern(")
-		sb.WriteString(strconv.Quote(k))
-		sb.WriteString(", ")
-		sb.WriteString(strconv.Quote(denorm[k].Denormalized()))
-		sb.WriteString(")\n")
-	}
-	return sb.String(), nil
+	return nil
 }
 
 func compilePipelineForInspect(
 	name, src string,
 	companions map[string]string,
-	extraPatterns map[string]string,
 	reg *vm.FunctionRegistry,
 	abi parser.LanguageABI,
 	disableOpt bool,
@@ -335,15 +285,11 @@ func compilePipelineForInspect(
 		DisableOptimizations: disableOpt,
 	}
 	if len(companions) > 0 {
-		prefix, err := buildExtraPatternSourcePrefix(extraPatterns)
-		if err != nil {
-			return nil, "", err
-		}
 		bundle := make(map[string]string, len(companions)+1)
 		for k, v := range companions {
-			bundle[k] = prefix + v
+			bundle[k] = v
 		}
-		bundle[name] = prefix + src
+		bundle[name] = src
 		progs, errs := vm.CompileBundle(bundle, opts)
 		if err := errs[name]; err != nil {
 			return nil, "", err
@@ -356,32 +302,6 @@ func compilePipelineForInspect(
 				}
 			}
 			return nil, "", fmt.Errorf("failed to compile pipeline bundle %q", name)
-		}
-		var ssaIR string
-		if withSSA {
-			ssaIR = prog.DisassembleSSA()
-		}
-		return prog, ssaIR, nil
-	}
-
-	if len(extraPatterns) > 0 {
-		prefixStmts, err := buildExtraPatternStmts(extraPatterns)
-		if err != nil {
-			return nil, "", err
-		}
-		stmts, minABI, parseErrs := parseWithDiagnostics(name, src, abi)
-		if len(parseErrs) > 0 {
-			return nil, "", parseErrs[0]
-		}
-		combined := make(ast.Stmts, 0, len(prefixStmts)+len(stmts))
-		combined = append(combined, prefixStmts...)
-		combined = append(combined, stmts...)
-		prog, err := vm.CompileAST(name, combined, opts)
-		if err != nil {
-			return nil, "", err
-		}
-		if int(minABI) > prog.MinLanguageABI {
-			prog.MinLanguageABI = int(minABI)
 		}
 		var ssaIR string
 		if withSSA {

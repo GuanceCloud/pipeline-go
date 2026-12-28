@@ -290,6 +290,8 @@ func (s *FullPlaygroundServer) handleRun(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
+	req.Fuel = s.boundFuel(req.Fuel)
+	req.MaxSteps = s.boundMaxSteps(req.MaxSteps)
 	req.IncludeDisasm = true
 	req.IncludeSSA = true
 	res := s.engine.RunTrace(req)
@@ -389,7 +391,7 @@ func (s *FullPlaygroundServer) handleDebugPipeline(w http.ResponseWriter, r *htt
 		writePlaygroundJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request: %v", err))
 		return
 	}
-	normalizeJSONNumbersMap(req.Input.Fields)
+	req.Input.Fields = normalizeJSONNumbersMap(req.Input.Fields)
 	req.Fuel = s.boundFuel(req.Fuel)
 	req.MaxStringBytes = s.boundMaxStringBytes(req.MaxStringBytes)
 	req.MaxSteps = s.boundMaxSteps(req.MaxSteps)
@@ -442,7 +444,7 @@ func (s *FullPlaygroundServer) handleDebugCompare(w http.ResponseWriter, r *http
 		return
 	}
 	for i := range req.Inputs {
-		normalizeJSONNumbersMap(req.Inputs[i].Fields)
+		req.Inputs[i].Fields = normalizeJSONNumbersMap(req.Inputs[i].Fields)
 	}
 	for i := range req.ArbiterRuns {
 		for k, m := range req.ArbiterRuns[i].DQLMocks {

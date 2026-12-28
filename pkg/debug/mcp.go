@@ -20,6 +20,8 @@ import (
 
 	"github.com/GuanceCloud/cliutils/point"
 	arbfuncs "github.com/GuanceCloud/pipeline-go/pkg/arbiter/builtin-funcs"
+	dffunc "github.com/GuanceCloud/pipeline-go/pkg/arbiter/df-func"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/opt"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/request"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
@@ -90,8 +92,12 @@ func FullMCPServerOptions(opts FullMCPOptions) mcp.ServerOptions {
 
 // --- Persistent per-execution *ptinput.Pt backed by weak.Pointer[*plinput.Point] ---
 
+// mcpPtState holds the authoritative *ptinput.Pt backing a single MCP execution's
+// *plinput.Point. Each *plinput.Point execution runs on a single goroutine and
+// may re-enter point builtins via Wave 1 user functions (e.g. create_point arg
+// invoking a user fn that calls set_tag/add_key), so no non-reentrant lock is
+// held across builtin callbacks; mcpPtStatesMu synchronizes map access only.
 type mcpPtState struct {
-	mu sync.Mutex
 	pt *ptinput.Pt
 }
 
@@ -525,8 +531,6 @@ func wrapTier1PipelinePtSpec(
 		}
 
 		state := getOrCreateMCPPtState(inPt)
-		state.mu.Lock()
-		defer state.mu.Unlock()
 
 		subTask := plruntime.GetContext()
 		defer plruntime.PutContext(subTask)
@@ -655,8 +659,6 @@ func adaptPipelineCallForMCP(fn plruntime.FuncCall, adaptedAll map[string]plrunt
 		}
 
 		state := getOrCreateMCPPtState(inPt)
-		state.mu.Lock()
-		defer state.mu.Unlock()
 
 		subTask := plruntime.GetContext()
 		defer plruntime.PutContext(subTask)
@@ -779,6 +781,8 @@ func buildMCPArbiterBundle(allowNetwork bool) mcpArbiterBundle {
 	}
 	sort.Strings(names)
 
+	strfmtSpec, _ := realReg.Lookup("strfmt")
+
 	b := vm.NewRegistryBuilder()
 	for _, name := range names {
 		realSpec, ok := realReg.Lookup(name)
@@ -789,7 +793,7 @@ func buildMCPArbiterBundle(allowNetwork bool) mcpArbiterBundle {
 		case "trigger":
 			b.MustRegister(makeMCPArbiterTier1Spec(name, realSpec, arbfuncs.FnTriggerDesc.Params, false, mcpArbiterInvokeTrigger(realSpec)))
 		case "printf":
-			b.MustRegister(makeMCPArbiterTier1Spec(name, realSpec, arbfuncs.FnPrintfDesc.Params, true, mcpArbiterInvokePrintf(realSpec)))
+			b.MustRegister(makeMCPArbiterTier1Spec(name, realSpec, arbfuncs.FnPrintfDesc.Params, true, mcpArbiterInvokePrintf(realSpec, strfmtSpec)))
 		case "push_log":
 			b.MustRegister(makeMCPArbiterTier1Spec(name, realSpec, arbfuncs.FnPushLogDesc.Params, false, mcpArbiterInvokePushLog(realSpec)))
 		case "dql":
@@ -933,7 +937,9 @@ func mcpArbiterInvokeTrigger(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
 	}
 }
 
-func mcpArbiterInvokePrintf(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
+var mcpArbiterStrfmtSite = vm.CallSite{Name: "strfmt"}
+
+func mcpArbiterInvokePrintf(realSpec, strfmtSpec *vm.FunctionSpec) vm.BuiltinFunc {
 	return func(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) {
 		if _, has := v.PrivateV2(arbfuncs.PStdout); has && realSpec.Invoke != nil {
 			return realSpec.Invoke(v, site, args, dst)
@@ -941,24 +947,27 @@ func mcpArbiterInvokePrintf(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
 		if len(args) == 0 || args[0].Kind != vm.KindString {
 			return 0, errors.New("param format with unsupported value type")
 		}
-		format := args[0].Str
+		// Delegate formatting to arbfuncs's real Tier-1 strfmt fastInvoke so MCP
+		// printf shares 100% identical JSON marshaling for maps/lists ({"a":1})
+		// and boundedFormat 1 MiB width / 16 MiB output guards with Legacy.
 		var out string
-		if len(args) == 1 && !strings.Contains(format, "%") {
-			out = format
-		} else {
-			fmtArgs := make([]any, len(args)-1)
-			for i := 1; i < len(args); i++ {
-				goVal, _ := v.Objects.ToAny(args[i])
-				fmtArgs[i-1] = sanitizeDebugValue(goVal)
+		if strfmtSpec != nil && strfmtSpec.Invoke != nil {
+			var outVal [1]vm.Value
+			if _, err := strfmtSpec.Invoke(v, &mcpArbiterStrfmtSite, args, outVal[:]); err != nil {
+				return 0, errors.New(strings.Replace(err.Error(), "strfmt ", "printf ", 1))
 			}
-			out = fmt.Sprintf(format, fmtArgs...)
+			out = outVal[0].Str
+		} else {
+			out = args[0].Str
 		}
 		if len(out) > maxCapturedStdoutBytes {
 			out = out[:maxCapturedStdoutBytes]
 		}
-		if rawRec, ok := v.PrivateV2(mcp.PrivateV2StdoutKey); ok {
-			if sr, okSR := rawRec.(*mcp.StdoutRecorder); okSR && sr != nil {
-				sr.WriteLine(strings.TrimRight(out, "\n"))
+		if out != "" {
+			if rawRec, ok := v.PrivateV2(mcp.PrivateV2StdoutKey); ok {
+				if sr, okSR := rawRec.(*mcp.StdoutRecorder); okSR && sr != nil {
+					sr.WriteLine(strings.TrimRight(out, "\n"))
+				}
 			}
 		}
 		return 0, nil
@@ -1057,8 +1066,15 @@ func mcpArbiterInvokeDQL(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
 
 func mcpArbiterInvokeDQLTimeRange() vm.BuiltinFunc {
 	return func(v *vm.VM, _ *vm.CallSite, _ []vm.Value, dst []vm.Value) (int, error) {
-		mockCli := mockDQLFromLookup(v.PrivateV2)
-		tr := mockCli.TimeRange()
+		var tr []int64
+		if pv, has := v.PrivateV2(arbfuncs.PDQLCli); has {
+			if cli, ok := pv.(dql.DQL); ok && cli != nil {
+				tr = cli.TimeRange()
+			}
+		}
+		if len(tr) != 2 {
+			tr = mockDQLFromLookup(v.PrivateV2).TimeRange()
+		}
 		list := []any{tr[0], tr[1]}
 		if len(dst) > 0 {
 			dst[0] = v.Objects.FromAny(list, ast.List)
@@ -1132,7 +1148,13 @@ func mcpArbiterInvokeCallFunc() vm.BuiltinFunc {
 		}
 		name, _ := vals[0].(string)
 		kwargs, _ := vals[1].(map[string]any)
-		result := blockedDFCall{}.Call(name, kwargs)
+		var cli dffunc.DFCall = blockedDFCall{}
+		if pv, has := v.PrivateV2(arbfuncs.PCallFunc); has {
+			if injected, ok := pv.(dffunc.DFCall); ok && injected != nil {
+				cli = injected
+			}
+		}
+		result := cli.Call(name, kwargs)
 		if len(dst) > 0 {
 			dst[0] = v.Objects.FromAny(result, ast.Map)
 		}

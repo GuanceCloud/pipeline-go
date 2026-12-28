@@ -92,8 +92,16 @@ func DebugRunPipeline(req PipelineDebugRequest) PipelineDebugResult {
 		return res
 	}
 
-	reg, legacyCallMap, legacyDispatch := selectPipelineRegistry(req.AllowOutboundNetwork)
-	prog, compErr := compilePipelineProgram(name, req.Script, req.Scripts, req.ExtraPatterns, reg, abi, true)
+	baseReg, legacyCallMap, legacyDispatch := selectPipelineRegistry(req.AllowOutboundNetwork)
+	reg, regErr := pipelineRegistryWithExtraPatterns(baseReg, req.ExtraPatterns)
+	if regErr != nil {
+		diag := diagnosticFromError(regErr, "grok_audit")
+		res.Inspect.OK = false
+		res.Inspect.Diagnostics = append(res.Inspect.Diagnostics, diag)
+		res.Error = diag.Message
+		return res
+	}
+	prog, compErr := compilePipelineProgram(name, req.Script, req.Scripts, reg, abi, true)
 	if compErr != nil {
 		diag := diagnosticFromError(compErr, "compiler")
 		res.Inspect.OK = false
@@ -115,7 +123,7 @@ func DebugRunPipeline(req PipelineDebugRequest) PipelineDebugResult {
 	ptfuncs.BindVMProgramSchema(prog, schema)
 
 	beforePlpt := buildPipelinePt(req.Input, cat, baseTime, req.DisableStatusMapping, req.IPDB, req.RefTable)
-	beforeCombined := combinePointMap(beforePlpt.Fields(), beforePlpt.Tags())
+	beforeCombined := combineRawPointMap(beforePlpt.Fields(), beforePlpt.Tags())
 
 	vmSnap, trace, vmErr := executePipelineVM(
 		prog, schema, legacyDispatch,
@@ -133,7 +141,7 @@ func DebugRunPipeline(req PipelineDebugRequest) PipelineDebugResult {
 	res.FuelUsed = computeFuelUsed(fuelLimit, trace, vmErr)
 	res.TraceTruncated = trace != nil && trace.Truncated
 	res.BuiltinProfile = ExtractBuiltinProfile(trace, slowThresholdNs, topN)
-	res.Diff = mcp.ComputeFieldDiff(beforeCombined, combinePointMap(vmSnap.fields, vmSnap.tags))
+	res.Diff = sanitizeFieldDiff(mcp.ComputeFieldDiff(beforeCombined, combineRawPointMap(vmSnap.rawFields, vmSnap.tags)))
 	if req.CaptureTrace {
 		res.Trace = trace
 	}
@@ -165,14 +173,16 @@ func DebugRunPipeline(req PipelineDebugRequest) PipelineDebugResult {
 }
 
 type pipelineSnapshot struct {
-	measurement string
-	timeNs      int64
-	tags        map[string]string
-	fields      map[string]any
-	dropped     bool
-	subPoints   []SubPointSnapshot
-	durationNs  int64
-	errStr      string
+	measurement  string
+	timeNs       int64
+	tags         map[string]string
+	fields       map[string]any // bounded JSON-safe view returned in results
+	rawFields    map[string]any // unsanitized full fields for accurate diffing past 8,191 keys
+	dropped      bool
+	subPoints    []SubPointSnapshot // bounded JSON-safe view returned in results
+	rawSubPoints []SubPointSnapshot // unsanitized full sub-points for accurate diffing
+	durationNs   int64
+	errStr       string
 }
 
 func selectPipelineRegistry(allowNetwork bool) (*vm.FunctionRegistry, map[string]plruntime.FuncCall, map[string]plruntime.FuncCall) {
@@ -185,7 +195,6 @@ func selectPipelineRegistry(allowNetwork bool) (*vm.FunctionRegistry, map[string
 func compilePipelineProgram(
 	name, src string,
 	companions map[string]string,
-	extraPatterns map[string]string,
 	reg *vm.FunctionRegistry,
 	abi parser.LanguageABI,
 	debugMode bool,
@@ -197,15 +206,11 @@ func compilePipelineProgram(
 		Debug:       debugMode,
 	}
 	if len(companions) > 0 {
-		prefix, err := buildExtraPatternSourcePrefix(extraPatterns)
-		if err != nil {
-			return nil, err
-		}
 		bundle := make(map[string]string, len(companions)+1)
 		for k, v := range companions {
-			bundle[k] = prefix + v
+			bundle[k] = v
 		}
-		bundle[name] = prefix + src
+		bundle[name] = src
 		progs, errs := vm.CompileBundle(bundle, opts)
 		if err := errs[name]; err != nil {
 			return nil, err
@@ -218,27 +223,6 @@ func compilePipelineProgram(
 				}
 			}
 			return nil, fmt.Errorf("failed to compile pipeline bundle %q", name)
-		}
-		return prog, nil
-	}
-	if len(extraPatterns) > 0 {
-		prefixStmts, err := buildExtraPatternStmts(extraPatterns)
-		if err != nil {
-			return nil, err
-		}
-		stmts, minABI, parseErrs := parseWithDiagnostics(name, src, abi)
-		if len(parseErrs) > 0 {
-			return nil, parseErrs[0]
-		}
-		combined := make(ast.Stmts, 0, len(prefixStmts)+len(stmts))
-		combined = append(combined, prefixStmts...)
-		combined = append(combined, stmts...)
-		prog, err := vm.CompileAST(name, combined, opts)
-		if err != nil {
-			return nil, err
-		}
-		if int(minABI) > prog.MinLanguageABI {
-			prog.MinLanguageABI = int(minABI)
 		}
 		return prog, nil
 	}
@@ -477,11 +461,13 @@ func executePipelineVM(
 }
 
 func snapshotPipelinePt(plpt ptinput.PlInputPt, durationNs int64, runErr error) pipelineSnapshot {
+	rawFields := plpt.Fields()
 	snap := pipelineSnapshot{
 		measurement: plpt.GetPtName(),
 		timeNs:      plpt.PtTime().UnixNano(),
 		tags:        cloneStringMap(plpt.Tags()),
-		fields:      sanitizeDebugMap(plpt.Fields()),
+		fields:      sanitizeDebugMap(rawFields),
+		rawFields:   rawFields,
 		dropped:     plpt.Dropped(),
 		durationNs:  durationNs,
 	}
@@ -491,20 +477,30 @@ func snapshotPipelinePt(plpt ptinput.PlInputPt, durationNs int64, runErr error) 
 	subs := plpt.GetSubPoint()
 	if len(subs) > 0 {
 		snap.subPoints = make([]SubPointSnapshot, 0, len(subs))
+		snap.rawSubPoints = make([]SubPointSnapshot, 0, len(subs))
 		for _, sub := range subs {
+			subTags := cloneStringMap(sub.Tags())
+			subRawFields := sub.Fields()
+			snap.rawSubPoints = append(snap.rawSubPoints, SubPointSnapshot{
+				Category:    sub.Category().String(),
+				Measurement: sub.GetPtName(),
+				TimeNs:      sub.PtTime().UnixNano(),
+				Tags:        subTags,
+				Fields:      subRawFields,
+			})
 			snap.subPoints = append(snap.subPoints, SubPointSnapshot{
 				Category:    sub.Category().String(),
 				Measurement: sub.GetPtName(),
 				TimeNs:      sub.PtTime().UnixNano(),
-				Tags:        cloneStringMap(sub.Tags()),
-				Fields:      sanitizeDebugMap(sub.Fields()),
+				Tags:        subTags,
+				Fields:      sanitizeDebugMap(subRawFields),
 			})
 		}
 	}
 	return snap
 }
 
-func combinePointMap(fields map[string]any, tags map[string]string) map[string]any {
+func combineRawPointMap(fields map[string]any, tags map[string]string) map[string]any {
 	out := make(map[string]any, len(fields)+len(tags))
 	for k, v := range fields {
 		out[k] = v
@@ -512,7 +508,44 @@ func combinePointMap(fields map[string]any, tags map[string]string) map[string]a
 	for k, v := range tags {
 		out[k] = v
 	}
-	return sanitizeDebugMap(out)
+	return out
+}
+
+func sanitizeFieldDiff(fd *FieldDiff) *FieldDiff {
+	if fd == nil || fd.IsEmpty() {
+		return fd
+	}
+	out := &FieldDiff{}
+	if len(fd.Added) > 0 {
+		out.Added = make(map[string]FieldEntry, len(fd.Added))
+		for k, e := range fd.Added {
+			out.Added[k] = FieldEntry{
+				Value: sanitizeDebugValue(e.Value),
+				Type:  e.Type,
+			}
+		}
+	}
+	if len(fd.Removed) > 0 {
+		out.Removed = make(map[string]FieldEntry, len(fd.Removed))
+		for k, e := range fd.Removed {
+			out.Removed[k] = FieldEntry{
+				Value: sanitizeDebugValue(e.Value),
+				Type:  e.Type,
+			}
+		}
+	}
+	if len(fd.Modified) > 0 {
+		out.Modified = make(map[string]FieldChange, len(fd.Modified))
+		for k, ch := range fd.Modified {
+			out.Modified[k] = FieldChange{
+				Before:     sanitizeDebugValue(ch.Before),
+				After:      sanitizeDebugValue(ch.After),
+				BeforeType: ch.BeforeType,
+				AfterType:  ch.AfterType,
+			}
+		}
+	}
+	return out
 }
 
 func runPipelineLegacyCompare(
@@ -544,7 +577,7 @@ func runPipelineLegacyCompare(
 		return cmp
 	}
 
-	prefix, err := buildExtraPatternSourcePrefix(extraPatterns)
+	checkMap, err := pipelineLegacyCheckWithExtraPatterns(extraPatterns)
 	if err != nil {
 		cmp.LegacyError = err.Error()
 		return cmp
@@ -552,11 +585,11 @@ func runPipelineLegacyCompare(
 
 	bundle := make(map[string]string, len(companions)+1)
 	for k, v := range companions {
-		bundle[k] = prefix + v
+		bundle[k] = v
 	}
-	bundle[name] = prefix + src
+	bundle[name] = src
 
-	scripts, errs := plengine.ParseScript(bundle, legacyCallMap, ptfuncs.FuncsCheckMap)
+	scripts, errs := plengine.ParseScript(bundle, legacyCallMap, checkMap)
 	if lErr := errs[name]; lErr != nil {
 		cmp.LegacyError = lErr.Error()
 		cmp.Diffs = []CompareDiff{{
@@ -655,7 +688,17 @@ func runPipelineScriptCompare(
 		OldDurationNs: oldSnap.durationNs,
 		OldError:      oldSnap.errStr,
 	}
-	newProg, compErr := compilePipelineProgram(name, candidateSrc, companions, extraPatterns, reg, abi, false)
+	if safetyDiag := checkScriptGrokSafety(name, candidateSrc, companions, extraPatterns, abi); safetyDiag != nil {
+		cmp.NewError = safetyDiag.Message
+		cmp.Diffs = []CompareDiff{{
+			Scope:  "error",
+			Left:   oldSnap.errStr,
+			Right:  safetyDiag.Message,
+			Detail: "candidate script failed Grok safety audit",
+		}}
+		return cmp
+	}
+	newProg, compErr := compilePipelineProgram(name, candidateSrc, companions, reg, abi, false)
 	if compErr != nil {
 		cmp.NewError = compErr.Error()
 		cmp.Diffs = []CompareDiff{{
@@ -751,8 +794,17 @@ func diffPipelineSnapshots(left, right pipelineSnapshot, strictErrors bool) ([]C
 		}
 	}
 
-	// Field diff
-	fDiff := mcp.ComputeFieldDiff(left.fields, right.fields)
+	// Field diff: compare unsanitized full fields so differences beyond the
+	// 16,384-node output sanitization cap are never masked, then sanitize diff values.
+	leftFields := left.rawFields
+	if leftFields == nil {
+		leftFields = left.fields
+	}
+	rightFields := right.rawFields
+	if rightFields == nil {
+		rightFields = right.fields
+	}
+	fDiff := sanitizeFieldDiff(mcp.ComputeFieldDiff(leftFields, rightFields))
 	if !fDiff.IsEmpty() {
 		for _, k := range sortedFieldEntryKeys(fDiff.Added) {
 			diffs = append(diffs, CompareDiff{
@@ -782,13 +834,22 @@ func diffPipelineSnapshots(left, right pipelineSnapshot, strictErrors bool) ([]C
 		}
 	}
 
-	// Sub-point diff (includes Category, Measurement, TimeNs, Tags, Fields)
-	if !reflect.DeepEqual(left.subPoints, right.subPoints) {
+	// Sub-point diff (compares raw unsanitized sub-points including Category,
+	// Measurement, TimeNs, Tags, Fields; returns sanitized snapshots in diff).
+	leftSubs := left.rawSubPoints
+	if leftSubs == nil {
+		leftSubs = left.subPoints
+	}
+	rightSubs := right.rawSubPoints
+	if rightSubs == nil {
+		rightSubs = right.subPoints
+	}
+	if !reflect.DeepEqual(leftSubs, rightSubs) {
 		diffs = append(diffs, CompareDiff{
 			Scope:  "sub_point",
 			Left:   left.subPoints,
 			Right:  right.subPoints,
-			Detail: fmt.Sprintf("sub-points differ (left=%d, right=%d)", len(left.subPoints), len(right.subPoints)),
+			Detail: fmt.Sprintf("sub-points differ (left=%d, right=%d)", len(leftSubs), len(rightSubs)),
 		})
 	}
 

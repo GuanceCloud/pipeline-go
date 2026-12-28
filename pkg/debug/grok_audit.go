@@ -23,7 +23,8 @@ const (
 	maxAuditExpandedPatternBytes = 64 << 10 // 64 KiB expanded regex cap before CompilePattern2/AnalyzePattern
 )
 
-var grokRefTokenRE = regexp.MustCompile(`%\{([A-Za-z0-9_]+)(?::[^}]*)?\}`)
+// Match grok.isPatternName syntax: word bytes plus interior '.' or '-' separators.
+var grokRefTokenRE = regexp.MustCompile(`%\{([A-Za-z0-9_]+(?:[.-][A-Za-z0-9_]+)*)(?::[^}]*)?\}`)
 
 var (
 	defaultDenormPatternsOnce sync.Once

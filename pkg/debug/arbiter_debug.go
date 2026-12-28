@@ -68,9 +68,15 @@ func DebugRunArbiter(req ArbiterDebugRequest) ArbiterDebugResult {
 		return res
 	}
 
-	arbFns := arbiterFuncsWithExtraPatterns(req.ExtraPatterns)
-	reg := arbfuncs.BuildArbiterVMRegistry(arbFns)
-	prog, compErr := compileArbiterProgramWithFuncs(name, req.Script, arbFns, reg, abi, false, true)
+	reg, regErr := arbiterRegistryWithExtraPatterns(req.ExtraPatterns)
+	if regErr != nil {
+		diag := diagnosticFromError(regErr, "grok_audit")
+		res.Inspect.OK = false
+		res.Inspect.Diagnostics = append(res.Inspect.Diagnostics, diag)
+		res.Error = diag.Message
+		return res
+	}
+	prog, compErr := compileArbiterProgramWithFuncs(name, req.Script, arbfuncs.Funcs, reg, abi, false, true)
 	if compErr != nil {
 		diag := diagnosticFromError(compErr, "compiler")
 		res.Inspect.OK = false
@@ -127,14 +133,14 @@ func DebugRunArbiter(req ArbiterDebugRequest) ArbiterDebugResult {
 
 	if req.CompareLegacy {
 		res.LegacyCompare = runArbiterLegacyCompare(
-			name, req.Script, arbFns, inspect.MinLanguageABI,
+			name, req.Script, arbiterLegacyFuncsWithExtraPatterns(req.ExtraPatterns), inspect.MinLanguageABI,
 			vmSnap, vmErr, envCfg,
 		)
 	}
 
 	if strings.TrimSpace(req.CompareScript) != "" {
 		res.ScriptCompare = runArbiterScriptCompare(
-			name, req.CompareScript, arbFns, reg, abi,
+			name, req.CompareScript, req.ExtraPatterns, arbfuncs.Funcs, reg, abi,
 			vmSnap, envCfg,
 			fuelLimit, maxCallDepth, maxStringBytes,
 		)
@@ -383,6 +389,7 @@ func executeArbiterLegacy(script *runtimev2.Script, envCfg arbiterRunEnvConfig) 
 
 func runArbiterScriptCompare(
 	name, candidateSrc string,
+	extraPatterns map[string]string,
 	fns map[string]*runtimev2.Fn,
 	reg *vm.FunctionRegistry,
 	abi parser.LanguageABI,
@@ -395,6 +402,16 @@ func runArbiterScriptCompare(
 	cmp := &ScriptCompareResult{
 		OldDurationNs: oldSnap.durationNs,
 		OldError:      oldSnap.errStr,
+	}
+	if safetyDiag := checkScriptGrokSafety(name, candidateSrc, nil, extraPatterns, abi); safetyDiag != nil {
+		cmp.NewError = safetyDiag.Message
+		cmp.Diffs = []CompareDiff{{
+			Scope:  "error",
+			Left:   oldSnap.errStr,
+			Right:  safetyDiag.Message,
+			Detail: "candidate script failed Grok safety audit",
+		}}
+		return cmp
 	}
 	newProg, compErr := compileArbiterProgramWithFuncs(name, candidateSrc, fns, reg, abi, false, false)
 	if compErr != nil {
@@ -517,13 +534,22 @@ func runPipelineBatchCompare(
 		return res
 	}
 
+	if safetyDiag := checkScriptGrokSafety("old.p", req.OldScript, nil, nil, abi); safetyDiag != nil {
+		res.Error = fmt.Sprintf("old_script grok safety audit: %s", safetyDiag.Message)
+		return res
+	}
+	if safetyDiag := checkScriptGrokSafety("new.p", req.NewScript, nil, nil, abi); safetyDiag != nil {
+		res.Error = fmt.Sprintf("new_script grok safety audit: %s", safetyDiag.Message)
+		return res
+	}
+
 	reg, _, legacyDispatch := sandboxedPipelineFuncs()
-	oldProg, err := compilePipelineProgram("old.p", req.OldScript, nil, nil, reg, abi, false)
+	oldProg, err := compilePipelineProgram("old.p", req.OldScript, nil, reg, abi, false)
 	if err != nil {
 		res.Error = fmt.Sprintf("compile old_script: %v", err)
 		return res
 	}
-	newProg, err := compilePipelineProgram("new.p", req.NewScript, nil, nil, reg, abi, false)
+	newProg, err := compilePipelineProgram("new.p", req.NewScript, nil, reg, abi, false)
 	if err != nil {
 		res.Error = fmt.Sprintf("compile new_script: %v", err)
 		return res
@@ -595,6 +621,15 @@ func runArbiterBatchCompare(
 	}
 	if len(runs) > maxBatchCompareCases {
 		res.Error = fmt.Sprintf("arbiter_runs count %d exceeds max limit %d", len(runs), maxBatchCompareCases)
+		return res
+	}
+
+	if safetyDiag := checkScriptGrokSafety("old.p", req.OldScript, nil, nil, abi); safetyDiag != nil {
+		res.Error = fmt.Sprintf("old_script grok safety audit: %s", safetyDiag.Message)
+		return res
+	}
+	if safetyDiag := checkScriptGrokSafety("new.p", req.NewScript, nil, nil, abi); safetyDiag != nil {
+		res.Error = fmt.Sprintf("new_script grok safety audit: %s", safetyDiag.Message)
 		return res
 	}
 
