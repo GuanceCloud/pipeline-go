@@ -32,45 +32,33 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	plinput "github.com/GuanceCloud/platypus/pkg/inimpl/guancecloud/input"
-	"github.com/GuanceCloud/platypus/pkg/mcp"
+	"github.com/GuanceCloud/platypus/pkg/inspect"
 	"github.com/GuanceCloud/platypus/pkg/token"
 	"github.com/GuanceCloud/platypus/pkg/vm"
 )
 
-// FullMCPOptions configures NewFullMCPServer and FullMCPServerOptions.
-type FullMCPOptions struct {
+// FullEngineOptions configures NewFullEngine and FullInspectOptions.
+type FullEngineOptions struct {
 	DefaultFuel          int64
 	MaxStringBytes       int
 	DefaultMaxSteps      int
-	MaxLineBytes         int
-	ServerName           string
-	ServerVersion        string
 	AllowOutboundNetwork bool
 }
 
-// NewFullMCPServer constructs a platypus/pkg/mcp.Server injected with pipeline-go's
+// NewFullEngine constructs a platypus/pkg/inspect.Engine injected with pipeline-go's
 // full 120 real builtins (76 Pipeline v1 + 44 Arbiter v2), matching Legacy v1/v2
 // oracle maps, and complete builtin documentation.
-func NewFullMCPServer(opts FullMCPOptions) *mcp.Server {
-	return mcp.NewServer(FullMCPServerOptions(opts))
+func NewFullEngine(opts FullEngineOptions) *inspect.Engine {
+	return inspect.NewEngine(FullInspectOptions(opts))
 }
 
-// FullMCPServerOptions builds mcp.ServerOptions wired to pipeline-go's 76 Pipeline
+// FullInspectOptions builds inspect.EngineOptions wired to pipeline-go's 76 Pipeline
 // + 44 Arbiter registries, Legacy oracle maps, and 120 builtin docs.
-func FullMCPServerOptions(opts FullMCPOptions) mcp.ServerOptions {
-	name := strings.TrimSpace(opts.ServerName)
-	if name == "" {
-		name = "pipeline-go-mcp"
-	}
-	version := strings.TrimSpace(opts.ServerVersion)
-	if version == "" {
-		version = "1.0.0"
-	}
+func FullInspectOptions(opts FullEngineOptions) inspect.EngineOptions {
+	pipeReg, pipeLegacyCall, pipeLegacyCheck := getEnginePipelineBundle(opts.AllowOutboundNetwork)
+	arbReg, arbLegacyFuncs := getEngineArbiterBundle(opts.AllowOutboundNetwork)
 
-	pipeReg, pipeLegacyCall, pipeLegacyCheck := getMCPPipelineBundle(opts.AllowOutboundNetwork)
-	arbReg, arbLegacyFuncs := getMCPArbiterBundle(opts.AllowOutboundNetwork)
-
-	return mcp.ServerOptions{
+	return inspect.EngineOptions{
 		RegistryForProfile: func(profile vm.EvalProfile) *vm.FunctionRegistry {
 			if profile == vm.ProfileArbiterV2 {
 				return arbReg
@@ -84,52 +72,49 @@ func FullMCPServerOptions(opts FullMCPOptions) mcp.ServerOptions {
 		DefaultFuel:     clampFuel(opts.DefaultFuel),
 		MaxStringBytes:  clampMaxStringBytes(opts.MaxStringBytes),
 		DefaultMaxSteps: clampMaxSteps(opts.DefaultMaxSteps),
-		MaxLineBytes:    opts.MaxLineBytes,
-		ServerName:      name,
-		ServerVersion:   version,
 	}
 }
 
 // --- Persistent per-execution *ptinput.Pt backed by weak.Pointer[*plinput.Point] ---
 
-// mcpPtState holds the authoritative *ptinput.Pt backing a single MCP execution's
+// enginePtState holds the authoritative *ptinput.Pt backing a single Engine execution's
 // *plinput.Point. Each *plinput.Point execution runs on a single goroutine and
 // may re-enter point builtins via Wave 1 user functions (e.g. create_point arg
 // invoking a user fn that calls set_tag/add_key), so no non-reentrant lock is
-// held across builtin callbacks; mcpPtStatesMu synchronizes map access only.
-type mcpPtState struct {
+// held across builtin callbacks; enginePtStatesMu synchronizes map access only.
+type enginePtState struct {
 	pt *ptinput.Pt
 }
 
 var (
-	mcpPtStatesMu sync.Mutex
-	mcpPtStates   = map[weak.Pointer[plinput.Point]]*mcpPtState{}
+	enginePtStatesMu sync.Mutex
+	enginePtStates   = map[weak.Pointer[plinput.Point]]*enginePtState{}
 )
 
-// getOrCreateMCPPtState returns the persistent *mcpPtState (backed by a real
+// getOrCreateEnginePtState returns the persistent *enginePtState (backed by a real
 // *ptinput.Pt) associated with inPt for the lifetime of inPt, automatically
 // cleaned up via runtime.AddCleanup when inPt is garbage-collected.
-func getOrCreateMCPPtState(inPt *plinput.Point) *mcpPtState {
+func getOrCreateEnginePtState(inPt *plinput.Point) *enginePtState {
 	wp := weak.Make(inPt)
 
-	mcpPtStatesMu.Lock()
-	st, ok := mcpPtStates[wp]
+	enginePtStatesMu.Lock()
+	st, ok := enginePtStates[wp]
 	if !ok {
-		st = &mcpPtState{pt: newPtFromMCPPoint(inPt)}
-		mcpPtStates[wp] = st
+		st = &enginePtState{pt: newPtFromEnginePoint(inPt)}
+		enginePtStates[wp] = st
 		runtime.AddCleanup(inPt, func(k weak.Pointer[plinput.Point]) {
-			mcpPtStatesMu.Lock()
-			delete(mcpPtStates, k)
-			mcpPtStatesMu.Unlock()
+			enginePtStatesMu.Lock()
+			delete(enginePtStates, k)
+			enginePtStatesMu.Unlock()
 		}, wp)
 	}
-	mcpPtStatesMu.Unlock()
+	enginePtStatesMu.Unlock()
 	return st
 }
 
-// newPtFromMCPPoint constructs a real *ptinput.Pt from *plinput.Point with
+// newPtFromEnginePoint constructs a real *ptinput.Pt from *plinput.Point with
 // deterministically sorted tag and field keys so pt_kvs_keys() is stable.
-func newPtFromMCPPoint(inPt *plinput.Point) *ptinput.Pt {
+func newPtFromEnginePoint(inPt *plinput.Point) *ptinput.Pt {
 	kvs := make(point.KVs, 0, len(inPt.Tags)+len(inPt.Fields))
 	if len(inPt.Tags) > 0 {
 		tagKeys := make([]string, 0, len(inPt.Tags))
@@ -210,8 +195,8 @@ func newPtFromMCPPoint(inPt *plinput.Point) *ptinput.Pt {
 }
 
 // syncBackTo projects the authoritative *ptinput.Pt state back into inPt so VM
-// OpLoadKey reads and platypus/pkg/mcp's materializePoint observe every mutation.
-func (s *mcpPtState) syncBackTo(inPt *plinput.Point) {
+// OpLoadKey reads and platypus/pkg/inspect's materializePoint observe every mutation.
+func (s *enginePtState) syncBackTo(inPt *plinput.Point) {
 	if inPt == nil || s.pt == nil {
 		return
 	}
@@ -252,37 +237,37 @@ func (s *mcpPtState) syncBackTo(inPt *plinput.Point) {
 	}
 }
 
-// --- Cached MCP Pipeline v1 bundle (76 real ptinput/funcs builtins, Tier-1 preserved!) ---
+// --- Cached Engine Pipeline v1 bundle (76 real ptinput/funcs builtins, Tier-1 preserved!) ---
 
-type mcpPipelineBundle struct {
+type enginePipelineBundle struct {
 	reg         *vm.FunctionRegistry
 	legacyCall  map[string]plruntime.FuncCall
 	legacyCheck map[string]plruntime.FuncCheck
 }
 
 var (
-	mcpPipelineSandboxOnce sync.Once
-	mcpPipelineSandbox     mcpPipelineBundle
+	enginePipelineSandboxOnce sync.Once
+	enginePipelineSandbox     enginePipelineBundle
 
-	mcpPipelineNetOnce sync.Once
-	mcpPipelineNet     mcpPipelineBundle
+	enginePipelineNetOnce sync.Once
+	enginePipelineNet     enginePipelineBundle
 )
 
-func getMCPPipelineBundle(allowNetwork bool) (*vm.FunctionRegistry, map[string]plruntime.FuncCall, map[string]plruntime.FuncCheck) {
+func getEnginePipelineBundle(allowNetwork bool) (*vm.FunctionRegistry, map[string]plruntime.FuncCall, map[string]plruntime.FuncCheck) {
 	if allowNetwork {
-		mcpPipelineNetOnce.Do(func() {
-			mcpPipelineNet = buildMCPPipelineBundle(true)
+		enginePipelineNetOnce.Do(func() {
+			enginePipelineNet = buildEnginePipelineBundle(true)
 		})
-		return mcpPipelineNet.reg, mcpPipelineNet.legacyCall, mcpPipelineNet.legacyCheck
+		return enginePipelineNet.reg, enginePipelineNet.legacyCall, enginePipelineNet.legacyCheck
 	}
-	mcpPipelineSandboxOnce.Do(func() {
-		mcpPipelineSandbox = buildMCPPipelineBundle(false)
+	enginePipelineSandboxOnce.Do(func() {
+		enginePipelineSandbox = buildEnginePipelineBundle(false)
 	})
-	return mcpPipelineSandbox.reg, mcpPipelineSandbox.legacyCall, mcpPipelineSandbox.legacyCheck
+	return enginePipelineSandbox.reg, enginePipelineSandbox.legacyCall, enginePipelineSandbox.legacyCheck
 }
 
 // purePipelineBuiltins never call vmHostPoint(v) and run 100% natively from
-// ptfuncs.DefaultPipelineVMRegistry() without any MCP point wrapping.
+// ptfuncs.DefaultPipelineVMRegistry() without any engine point wrapping.
 var purePipelineBuiltins = map[string]bool{
 	"len":          true,
 	"strlen":       true,
@@ -317,7 +302,7 @@ var pipelineKeyNameParam0 = map[string]bool{
 	"parse_date": true,
 }
 
-func buildMCPPipelineBundle(allowNetwork bool) mcpPipelineBundle {
+func buildEnginePipelineBundle(allowNetwork bool) enginePipelineBundle {
 	realReg := ptfuncs.DefaultPipelineVMRegistry()
 
 	adaptedCalls := make(map[string]plruntime.FuncCall, len(ptfuncs.FuncsMap))
@@ -337,7 +322,7 @@ func buildMCPPipelineBundle(allowNetwork bool) mcpPipelineBundle {
 		if name == "http_request" && !allowNetwork {
 			rawCall = blockedPipelineHTTPRequest
 		}
-		adaptedCalls[name] = adaptPipelineCallForMCP(rawCall, adaptedCalls)
+		adaptedCalls[name] = adaptPipelineCallForEngine(rawCall, adaptedCalls)
 	}
 
 	builder := vm.NewRegistryBuilder()
@@ -375,24 +360,24 @@ func buildMCPPipelineBundle(allowNetwork bool) mcpPipelineBundle {
 		builder.MustRegister(&spec)
 	}
 
-	return mcpPipelineBundle{
+	return enginePipelineBundle{
 		reg:         builder.Build(),
 		legacyCall:  adaptedCalls,
 		legacyCheck: checkMap,
 	}
 }
 
-type mcpTier1SlotPlan struct {
+type engineTier1SlotPlan struct {
 	origIdx         int
 	keepOriginalAST bool
 	namedLHS        []*ast.Node
 	startPos        token.LnColPos
 }
 
-type mcpTier1PtConstData struct {
+type engineTier1PtConstData struct {
 	realCD     any
 	normExpr   *ast.CallExpr
-	slots      []mcpTier1SlotPlan
+	slots      []engineTier1SlotPlan
 	key0Raw    string
 	key0IsName bool
 }
@@ -447,10 +432,10 @@ func wrapTier1PipelinePtSpec(
 			}
 		}
 
-		slots := make([]mcpTier1SlotPlan, len(normExpr.Param))
+		slots := make([]engineTier1SlotPlan, len(normExpr.Param))
 		for s, node := range normExpr.Param {
 			if node == nil {
-				slots[s] = mcpTier1SlotPlan{origIdx: -1}
+				slots[s] = engineTier1SlotPlan{origIdx: -1}
 				continue
 			}
 			origIdx, ok := nodeToOrig[node]
@@ -484,7 +469,7 @@ func wrapTier1PipelinePtSpec(
 					}
 				}
 			}
-			slots[s] = mcpTier1SlotPlan{
+			slots[s] = engineTier1SlotPlan{
 				origIdx:         origIdx,
 				keepOriginalAST: keepAST,
 				namedLHS:        namedLHS,
@@ -492,7 +477,7 @@ func wrapTier1PipelinePtSpec(
 			}
 		}
 
-		cd := &mcpTier1PtConstData{
+		cd := &engineTier1PtConstData{
 			realCD:     realCD,
 			normExpr:   &normExpr,
 			slots:      slots,
@@ -505,8 +490,8 @@ func wrapTier1PipelinePtSpec(
 	}
 
 	spec.Invoke = func(v *vm.VM, site *vm.CallSite, args []vm.Value, dst []vm.Value) (int, error) {
-		cd, _ := site.ConstData.(*mcpTier1PtConstData)
-		// If running on a real ptinput.PlInputPt (e.g. non-MCP host), delegate
+		cd, _ := site.ConstData.(*engineTier1PtConstData)
+		// If running on a real ptinput.PlInputPt (e.g. direct host), delegate
 		// directly to the original zero-boxing Tier-1 Invoke.
 		if _, isRealHP := v.HostPoint().(ptinput.PlInputPt); isRealHP {
 			siteCopy := *site
@@ -533,7 +518,7 @@ func wrapTier1PipelinePtSpec(
 			v.SetLocal(site.ArgNames[1], args[1])
 		}
 
-		state := getOrCreateMCPPtState(inPt)
+		state := getOrCreateEnginePtState(inPt)
 
 		subTask := plruntime.GetContext()
 		defer plruntime.PutContext(subTask)
@@ -645,10 +630,10 @@ func extractSimpleKeyName(n *ast.Node) string {
 	}
 }
 
-// adaptPipelineCallForMCP bridges platypus/pkg/mcp's *input.Point into the
+// adaptPipelineCallForEngine bridges platypus/pkg/inspect's *input.Point into the
 // persistent per-execution *ptinput.Pt so Tier-2 RawInvoke Pipeline builtins
 // AND Legacy AST oracle execution share identical point/sub-point semantics.
-func adaptPipelineCallForMCP(fn plruntime.FuncCall, adaptedAll map[string]plruntime.FuncCall) plruntime.FuncCall {
+func adaptPipelineCallForEngine(fn plruntime.FuncCall, adaptedAll map[string]plruntime.FuncCall) plruntime.FuncCall {
 	return func(ctx *plruntime.Task, expr *ast.CallExpr) *errchain.PlError {
 		if ctx == nil {
 			return fn(ctx, expr)
@@ -661,7 +646,7 @@ func adaptPipelineCallForMCP(fn plruntime.FuncCall, adaptedAll map[string]plrunt
 			return fn(ctx, expr)
 		}
 
-		state := getOrCreateMCPPtState(inPt)
+		state := getOrCreateEnginePtState(inPt)
 
 		subTask := plruntime.GetContext()
 		defer plruntime.PutContext(subTask)
@@ -741,42 +726,42 @@ func adaptPipelineCallForMCP(fn plruntime.FuncCall, adaptedAll map[string]plrunt
 	}
 }
 
-// --- Cached MCP Arbiter v2 bundle (44 real pkg/arbiter/builtin-funcs builtins, ALL Tier-1!) ---
+// --- Cached Engine Arbiter v2 bundle (44 real pkg/arbiter/builtin-funcs builtins, ALL Tier-1!) ---
 
-type mcpArbiterBundle struct {
+type engineArbiterBundle struct {
 	reg         *vm.FunctionRegistry
 	legacyFuncs map[string]*runtimev2.Fn
 }
 
 var (
-	mcpArbiterSandboxOnce sync.Once
-	mcpArbiterSandbox     mcpArbiterBundle
+	engineArbiterSandboxOnce sync.Once
+	engineArbiterSandbox     engineArbiterBundle
 
-	mcpArbiterNetOnce sync.Once
-	mcpArbiterNet     mcpArbiterBundle
+	engineArbiterNetOnce sync.Once
+	engineArbiterNet     engineArbiterBundle
 )
 
-func getMCPArbiterBundle(allowNetwork bool) (*vm.FunctionRegistry, map[string]*runtimev2.Fn) {
+func getEngineArbiterBundle(allowNetwork bool) (*vm.FunctionRegistry, map[string]*runtimev2.Fn) {
 	if allowNetwork {
-		mcpArbiterNetOnce.Do(func() {
-			mcpArbiterNet = buildMCPArbiterBundle(true)
+		engineArbiterNetOnce.Do(func() {
+			engineArbiterNet = buildEngineArbiterBundle(true)
 		})
-		return mcpArbiterNet.reg, mcpArbiterNet.legacyFuncs
+		return engineArbiterNet.reg, engineArbiterNet.legacyFuncs
 	}
-	mcpArbiterSandboxOnce.Do(func() {
-		mcpArbiterSandbox = buildMCPArbiterBundle(false)
+	engineArbiterSandboxOnce.Do(func() {
+		engineArbiterSandbox = buildEngineArbiterBundle(false)
 	})
-	return mcpArbiterSandbox.reg, mcpArbiterSandbox.legacyFuncs
+	return engineArbiterSandbox.reg, engineArbiterSandbox.legacyFuncs
 }
 
-// buildMCPArbiterBundle keeps all 36 pure/data Arbiter builtins on their exact
+// buildEngineArbiterBundle keeps all 36 pure/data Arbiter builtins on their exact
 // Tier-1 fastInvoke specs from arbfuncs.BuildArbiterVMRegistry(nil) and upgrades
 // all 8 context-bound Arbiter builtins (dql, dql_timerange_get, trigger, printf,
 // push_log, setopt, http_request, call_func) to Tier-1 Invoke specs so Wave-1
 // expressions (??, f()[0], fn defaults) work inside every Arbiter builtin call.
-func buildMCPArbiterBundle(allowNetwork bool) mcpArbiterBundle {
+func buildEngineArbiterBundle(allowNetwork bool) engineArbiterBundle {
 	realReg := arbfuncs.BuildArbiterVMRegistry(nil)
-	legacyFns := buildMCPArbiterLegacyFuncs(allowNetwork)
+	legacyFns := buildEngineArbiterLegacyFuncs(allowNetwork)
 
 	names := make([]string, 0, len(arbfuncs.Funcs))
 	for name := range arbfuncs.Funcs {
@@ -794,34 +779,34 @@ func buildMCPArbiterBundle(allowNetwork bool) mcpArbiterBundle {
 		}
 		switch name {
 		case "trigger":
-			b.MustRegister(makeMCPArbiterTier1Spec(name, realSpec, arbfuncs.FnTriggerDesc.Params, false, mcpArbiterInvokeTrigger(realSpec)))
+			b.MustRegister(makeEngineArbiterTier1Spec(name, realSpec, arbfuncs.FnTriggerDesc.Params, false, engineArbiterInvokeTrigger(realSpec)))
 		case "printf":
-			b.MustRegister(makeMCPArbiterTier1Spec(name, realSpec, arbfuncs.FnPrintfDesc.Params, true, mcpArbiterInvokePrintf(realSpec, strfmtSpec)))
+			b.MustRegister(makeEngineArbiterTier1Spec(name, realSpec, arbfuncs.FnPrintfDesc.Params, true, engineArbiterInvokePrintf(realSpec, strfmtSpec)))
 		case "push_log":
-			b.MustRegister(makeMCPArbiterTier1Spec(name, realSpec, arbfuncs.FnPushLogDesc.Params, false, mcpArbiterInvokePushLog(realSpec)))
+			b.MustRegister(makeEngineArbiterTier1Spec(name, realSpec, arbfuncs.FnPushLogDesc.Params, false, engineArbiterInvokePushLog(realSpec)))
 		case "dql":
-			b.MustRegister(makeMCPArbiterTier1Spec(name, realSpec, arbfuncs.FnDQLDesc.Params, false, mcpArbiterInvokeDQL(realSpec)))
+			b.MustRegister(makeEngineArbiterTier1Spec(name, realSpec, arbfuncs.FnDQLDesc.Params, false, engineArbiterInvokeDQL(realSpec)))
 		case "dql_timerange_get":
-			b.MustRegister(makeMCPArbiterTier1Spec(name, realSpec, arbfuncs.FnDQLTimerangeGetDesc.Params, false, mcpArbiterInvokeDQLTimeRange()))
+			b.MustRegister(makeEngineArbiterTier1Spec(name, realSpec, arbfuncs.FnDQLTimerangeGetDesc.Params, false, engineArbiterInvokeDQLTimeRange()))
 		case "setopt":
-			b.MustRegister(makeMCPArbiterTier1Spec(name, realSpec, arbfuncs.FnSetoptDesc.Params, false, mcpArbiterInvokeSetopt()))
+			b.MustRegister(makeEngineArbiterTier1Spec(name, realSpec, arbfuncs.FnSetoptDesc.Params, false, engineArbiterInvokeSetopt()))
 		case "http_request":
-			b.MustRegister(makeMCPArbiterTier1Spec(name, realSpec, arbfuncs.FnHTTPRequestDesc.Params, false, mcpArbiterInvokeHTTPRequest(allowNetwork)))
+			b.MustRegister(makeEngineArbiterTier1Spec(name, realSpec, arbfuncs.FnHTTPRequestDesc.Params, false, engineArbiterInvokeHTTPRequest(allowNetwork)))
 		case "call_func":
-			b.MustRegister(makeMCPArbiterTier1Spec(name, realSpec, arbfuncs.FnCallFuncDesc.Params, false, mcpArbiterInvokeCallFunc()))
+			b.MustRegister(makeEngineArbiterTier1Spec(name, realSpec, arbfuncs.FnCallFuncDesc.Params, false, engineArbiterInvokeCallFunc()))
 		default:
 			// All 36 pure/data builtins stay 100% untouched on real Tier-1 fastInvoke.
 			b.MustRegister(realSpec)
 		}
 	}
 
-	return mcpArbiterBundle{
+	return engineArbiterBundle{
 		reg:         b.Build(),
 		legacyFuncs: legacyFns,
 	}
 }
 
-func makeMCPArbiterTier1Spec(
+func makeEngineArbiterTier1Spec(
 	name string,
 	realSpec *vm.FunctionSpec,
 	params []*runtimev2.Param,
@@ -904,7 +889,7 @@ func matchArbiterDType(allowed []ast.DType, dt ast.DType) bool {
 	return false
 }
 
-func mcpArbiterInvokeTrigger(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
+func engineArbiterInvokeTrigger(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
 	return func(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) {
 		if _, has := v.PrivateV2(arbfuncs.PTrigger); has && realSpec.Invoke != nil {
 			return realSpec.Invoke(v, site, args, dst)
@@ -921,8 +906,8 @@ func mcpArbiterInvokeTrigger(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
 
 		tr := trigger.NewTr()
 		tr.Trigger(resVal, status, sanitizeDebugMap(dimTags), sanitizeDebugMap(relData), wsUUID)
-		if rawRec, ok := v.PrivateV2(mcp.PrivateV2TriggersKey); ok {
-			if rec, okR := rawRec.(*mcp.TriggerRecorder); okR && rec != nil {
+		if rawRec, ok := v.PrivateV2(inspect.PrivateV2TriggersKey); ok {
+			if rec, okR := rawRec.(*inspect.TriggerRecorder); okR && rec != nil {
 				for _, td := range tr.Result() {
 					entry := map[string]any{
 						"result":         sanitizeDebugValue(td.Result),
@@ -941,9 +926,9 @@ func mcpArbiterInvokeTrigger(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
 	}
 }
 
-var mcpArbiterStrfmtSite = vm.CallSite{Name: "strfmt"}
+var engineArbiterStrfmtSite = vm.CallSite{Name: "strfmt"}
 
-func mcpArbiterInvokePrintf(realSpec, strfmtSpec *vm.FunctionSpec) vm.BuiltinFunc {
+func engineArbiterInvokePrintf(realSpec, strfmtSpec *vm.FunctionSpec) vm.BuiltinFunc {
 	return func(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) {
 		if _, has := v.PrivateV2(arbfuncs.PStdout); has && realSpec.Invoke != nil {
 			return realSpec.Invoke(v, site, args, dst)
@@ -951,13 +936,13 @@ func mcpArbiterInvokePrintf(realSpec, strfmtSpec *vm.FunctionSpec) vm.BuiltinFun
 		if len(args) == 0 || args[0].Kind != vm.KindString {
 			return 0, errors.New("param format with unsupported value type")
 		}
-		// Delegate formatting to arbfuncs's real Tier-1 strfmt fastInvoke so MCP
+		// Delegate formatting to arbfuncs's real Tier-1 strfmt fastInvoke so
 		// printf shares 100% identical JSON marshaling for maps/lists ({"a":1})
 		// and boundedFormat 1 MiB width / 16 MiB output guards with Legacy.
 		var out string
 		if strfmtSpec != nil && strfmtSpec.Invoke != nil {
 			var outVal [1]vm.Value
-			if _, err := strfmtSpec.Invoke(v, &mcpArbiterStrfmtSite, args, outVal[:]); err != nil {
+			if _, err := strfmtSpec.Invoke(v, &engineArbiterStrfmtSite, args, outVal[:]); err != nil {
 				return 0, errors.New(strings.Replace(err.Error(), "strfmt ", "printf ", 1))
 			}
 			out = outVal[0].Str
@@ -968,8 +953,8 @@ func mcpArbiterInvokePrintf(realSpec, strfmtSpec *vm.FunctionSpec) vm.BuiltinFun
 			out = out[:maxCapturedStdoutBytes]
 		}
 		if out != "" {
-			if rawRec, ok := v.PrivateV2(mcp.PrivateV2StdoutKey); ok {
-				if sr, okSR := rawRec.(*mcp.StdoutRecorder); okSR && sr != nil {
+			if rawRec, ok := v.PrivateV2(inspect.PrivateV2StdoutKey); ok {
+				if sr, okSR := rawRec.(*inspect.StdoutRecorder); okSR && sr != nil {
 					sr.WriteLine(strings.TrimRight(out, "\n"))
 				}
 			}
@@ -978,7 +963,7 @@ func mcpArbiterInvokePrintf(realSpec, strfmtSpec *vm.FunctionSpec) vm.BuiltinFun
 	}
 }
 
-func mcpArbiterInvokePushLog(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
+func engineArbiterInvokePushLog(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
 	return func(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) {
 		if _, has := v.PrivateV2(arbfuncs.PLogWriter); has && realSpec.Invoke != nil {
 			return realSpec.Invoke(v, site, args, dst)
@@ -994,7 +979,7 @@ func mcpArbiterInvokePushLog(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
 		if slice, ok := data.([]any); ok {
 			accepted = int64(len(slice))
 		}
-		recordMCPPushLog(v.PrivateV2, index, data)
+		recordEnginePushLog(v.PrivateV2, index, data)
 
 		result := map[string]any{
 			"ok":       true,
@@ -1008,8 +993,8 @@ func mcpArbiterInvokePushLog(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
 	}
 }
 
-func recordMCPPushLog(lookup func(runtimev2.TaskP) (any, bool), index string, data any) {
-	rawOut, ok := lookup(mcp.PrivateV2OutputKey)
+func recordEnginePushLog(lookup func(runtimev2.TaskP) (any, bool), index string, data any) {
+	rawOut, ok := lookup(inspect.PrivateV2OutputKey)
 	if !ok {
 		return
 	}
@@ -1029,7 +1014,7 @@ func recordMCPPushLog(lookup func(runtimev2.TaskP) (any, bool), index string, da
 	outMap["push_logs"] = existing
 }
 
-func mcpArbiterInvokeDQL(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
+func engineArbiterInvokeDQL(realSpec *vm.FunctionSpec) vm.BuiltinFunc {
 	return func(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) {
 		if _, has := v.PrivateV2(arbfuncs.PDQLCli); has && realSpec.Invoke != nil {
 			return realSpec.Invoke(v, site, args, dst)
@@ -1079,7 +1064,7 @@ func isNilContextValue(v any) bool {
 	return false
 }
 
-func mcpArbiterInvokeDQLTimeRange() vm.BuiltinFunc {
+func engineArbiterInvokeDQLTimeRange() vm.BuiltinFunc {
 	return func(v *vm.VM, _ *vm.CallSite, _ []vm.Value, dst []vm.Value) (int, error) {
 		var tr []int64
 		if pv, has := v.PrivateV2(arbfuncs.PDQLCli); has {
@@ -1103,7 +1088,7 @@ func mcpArbiterInvokeDQLTimeRange() vm.BuiltinFunc {
 	}
 }
 
-func mcpArbiterInvokeSetopt() vm.BuiltinFunc {
+func engineArbiterInvokeSetopt() vm.BuiltinFunc {
 	return func(v *vm.VM, site *vm.CallSite, args, _ []vm.Value) (int, error) {
 		var injectedOpt *opt.Option
 		hasInjected := false
@@ -1124,7 +1109,7 @@ func mcpArbiterInvokeSetopt() vm.BuiltinFunc {
 			injectedOpt.SetTriggerKeepalive(int(ka))
 			return 0, nil
 		}
-		if rawOut, ok := v.PrivateV2(mcp.PrivateV2OutputKey); ok {
+		if rawOut, ok := v.PrivateV2(inspect.PrivateV2OutputKey); ok {
 			if outMap, okM := rawOut.(map[string]any); okM {
 				outMap["options"] = map[string]any{
 					"trigger_keepalive": int(ka),
@@ -1135,7 +1120,7 @@ func mcpArbiterInvokeSetopt() vm.BuiltinFunc {
 	}
 }
 
-func mcpArbiterInvokeHTTPRequest(allowNetwork bool) vm.BuiltinFunc {
+func engineArbiterInvokeHTTPRequest(allowNetwork bool) vm.BuiltinFunc {
 	return func(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) {
 		var cli request.HTTPCli
 		if pv, has := v.PrivateV2(arbfuncs.PHTTPClient); has {
@@ -1172,7 +1157,7 @@ func mcpArbiterInvokeHTTPRequest(allowNetwork bool) vm.BuiltinFunc {
 	}
 }
 
-func mcpArbiterInvokeCallFunc() vm.BuiltinFunc {
+func engineArbiterInvokeCallFunc() vm.BuiltinFunc {
 	return func(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) {
 		var cli dffunc.DFCall
 		if pv, has := v.PrivateV2(arbfuncs.PCallFunc); has {
@@ -1199,9 +1184,9 @@ func mcpArbiterInvokeCallFunc() vm.BuiltinFunc {
 	}
 }
 
-// buildMCPArbiterLegacyFuncs builds the Legacy AST v2 oracle dispatch map matching
-// the Tier-1 MCP Arbiter VM registry.
-func buildMCPArbiterLegacyFuncs(allowNetwork bool) map[string]*runtimev2.Fn {
+// buildEngineArbiterLegacyFuncs builds the Legacy AST v2 oracle dispatch map matching
+// the Tier-1 Engine Arbiter VM registry.
+func buildEngineArbiterLegacyFuncs(allowNetwork bool) map[string]*runtimev2.Fn {
 	fns := make(map[string]*runtimev2.Fn, len(arbfuncs.Funcs))
 	for name, fn := range arbfuncs.Funcs {
 		fns[name] = fn
@@ -1247,8 +1232,8 @@ func buildMCPArbiterLegacyFuncs(allowNetwork bool) map[string]*runtimev2.Fn {
 		if err != nil {
 			return err
 		}
-		if rawRec, ok := ctx.PValue(mcp.PrivateV2TriggersKey); ok {
-			if rec, okR := rawRec.(*mcp.TriggerRecorder); okR && rec != nil {
+		if rawRec, ok := ctx.PValue(inspect.PrivateV2TriggersKey); ok {
+			if rec, okR := rawRec.(*inspect.TriggerRecorder); okR && rec != nil {
 				for _, td := range tr.Result() {
 					entry := map[string]any{
 						"result":         sanitizeDebugValue(td.Result),
@@ -1278,8 +1263,8 @@ func buildMCPArbiterLegacyFuncs(allowNetwork bool) map[string]*runtimev2.Fn {
 			return err
 		}
 		if s := buf.String(); s != "" {
-			if rawRec, ok := ctx.PValue(mcp.PrivateV2StdoutKey); ok {
-				if sr, okSR := rawRec.(*mcp.StdoutRecorder); okSR && sr != nil {
+			if rawRec, ok := ctx.PValue(inspect.PrivateV2StdoutKey); ok {
+				if sr, okSR := rawRec.(*inspect.StdoutRecorder); okSR && sr != nil {
 					sr.WriteLine(strings.TrimRight(s, "\n"))
 				}
 			}
@@ -1299,7 +1284,7 @@ func buildMCPArbiterLegacyFuncs(allowNetwork bool) map[string]*runtimev2.Fn {
 			return err
 		}
 		for _, e := range logRec.Entries() {
-			recordMCPPushLog(ctx.PValue, e.Index, e.Data)
+			recordEnginePushLog(ctx.PValue, e.Index, e.Data)
 		}
 		return nil
 	})
@@ -1315,7 +1300,7 @@ func buildMCPArbiterLegacyFuncs(allowNetwork bool) map[string]*runtimev2.Fn {
 		if err != nil {
 			return err
 		}
-		if rawOut, ok := ctx.PValue(mcp.PrivateV2OutputKey); ok {
+		if rawOut, ok := ctx.PValue(inspect.PrivateV2OutputKey); ok {
 			if outMap, okM := rawOut.(map[string]any); okM {
 				outMap["options"] = map[string]any{
 					"trigger_keepalive": o.GetTriggerKeepalive(),
@@ -1359,10 +1344,10 @@ func runArbiterWithInjectedPrivate(
 ) *errchain.PlError {
 	priv := make(map[runtimev2.TaskP]any, len(injected)+4)
 	for _, k := range []runtimev2.TaskP{
-		mcp.PrivateV2InputKey,
-		mcp.PrivateV2OutputKey,
-		mcp.PrivateV2TriggersKey,
-		mcp.PrivateV2StdoutKey,
+		inspect.PrivateV2InputKey,
+		inspect.PrivateV2OutputKey,
+		inspect.PrivateV2TriggersKey,
+		inspect.PrivateV2StdoutKey,
 		arbfuncs.PDQLCli,
 		arbfuncs.PTrigger,
 		arbfuncs.PLogWriter,
@@ -1453,14 +1438,14 @@ func runArbiterWithInjectedPrivate(
 }
 
 // mockDQLFromLookup synthesizes a safe zero-network MockDQLClient from
-// platypus/pkg/mcp's JSON input payload. When dql_time_range is omitted,
+// platypus/pkg/inspect's JSON input payload. When dql_time_range is omitted,
 // it uses a deterministic hour-aligned 15-minute window so VM vs Legacy
 // oracle comparisons remain identical without millisecond drift.
 func mockDQLFromLookup(lookup func(runtimev2.TaskP) (any, bool)) *MockDQLClient {
 	mocks := map[string]map[string]any{}
 	var timeRange []int64
 
-	if raw, ok := lookup(mcp.PrivateV2InputKey); ok {
+	if raw, ok := lookup(inspect.PrivateV2InputKey); ok {
 		if inMap, okM := raw.(map[string]any); okM {
 			if rawMocks, okMocks := inMap["dql_mocks"].(map[string]any); okMocks {
 				for k, v := range rawMocks {

@@ -17,49 +17,39 @@ import (
 
 	arbfuncs "github.com/GuanceCloud/pipeline-go/pkg/arbiter/builtin-funcs"
 	dffunc "github.com/GuanceCloud/pipeline-go/pkg/arbiter/df-func"
-	"github.com/GuanceCloud/platypus/pkg/mcp"
+	"github.com/GuanceCloud/platypus/pkg/inspect"
 	"github.com/GuanceCloud/platypus/pkg/parser"
 	"github.com/GuanceCloud/platypus/pkg/vm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// Round-2 Bug #1: Re-entrant MCP Pipeline builtin (Tier-2 create_point evaluating
+// Round-2 Bug #1: Re-entrant Engine Pipeline builtin (Tier-2 create_point evaluating
 // a Wave 1 fn that calls Tier-1 set_tag) must NOT deadlock and must preserve mutations.
-func TestRound2_Bug1_MCPPipelineReentrantNoDeadlock(t *testing.T) {
-	srv := NewFullMCPServer(FullMCPOptions{})
+func TestRound2_Bug1_EnginePipelineReentrantNoDeadlock(t *testing.T) {
+	eng := NewFullEngine(FullEngineOptions{})
 	script := `fn side_effect(x str) -> str {
     set_tag(inside_fn, "yes")
     return x + "-tagged"
 }
 create_point("child", {}, {"k": side_effect("hello")})
 `
-	done := make(chan mcp.RPCResponse, 1)
+	done := make(chan inspect.RunTraceResult, 1)
 	go func() {
-		done <- callMCPRPC(t, srv, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      2001,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "platypus_run_trace",
-				"arguments": map[string]any{
-					"profile": "pipeline",
-					"script":  script,
-					"input":   map[string]any{"message": "reentrant"},
-				},
-			},
+		done <- eng.RunTrace(inspect.RunTraceRequest{
+			Profile: "pipeline",
+			Script:  script,
+			Input:   mustMarshalRaw(t, map[string]any{"message": "reentrant"}),
 		})
 	}()
 
 	select {
-	case resp := <-done:
-		res, isErr := decodeToolPayload[mcp.RunTraceResult](t, resp)
-		assert.False(t, isErr)
+	case res := <-done:
 		require.True(t, res.OK, "err=%s", res.Error)
 		assert.Equal(t, "yes", res.Output["inside_fn"])
 		assert.Equal(t, "yes", res.Tags["inside_fn"])
 	case <-time.After(5 * time.Second):
-		t.Fatal("deadlock: MCP Pipeline re-entrant create_point -> fn -> set_tag did not finish within 5s")
+		t.Fatal("deadlock: Engine Pipeline re-entrant create_point -> fn -> set_tag did not finish within 5s")
 	}
 }
 
@@ -219,46 +209,26 @@ grok(_, "%{A.5:x}")
 	})
 }
 
-// Round-2 Bug #4: MCP Arbiter Tier-1 printf formats maps/lists as JSON ({"a":1})
-// matching Legacy in platypus_oracle_diff AND enforces boundedFormat width/output caps.
-func TestRound2_Bug4_MCPArbiterPrintfParityAndBoundedFormat(t *testing.T) {
-	srv := NewFullMCPServer(FullMCPOptions{})
+// Round-2 Bug #4: Engine Arbiter Tier-1 printf formats maps/lists as JSON ({"a":1})
+// matching Legacy in OracleDiff AND enforces boundedFormat width/output caps.
+func TestRound2_Bug4_EngineArbiterPrintfParityAndBoundedFormat(t *testing.T) {
+	eng := NewFullEngine(FullEngineOptions{})
 
 	t.Run("json_map_formatting_and_oracle_parity", func(t *testing.T) {
 		script := `printf("%v", {"a": 1})`
-		runResp := callMCPRPC(t, srv, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      2041,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "platypus_run_trace",
-				"arguments": map[string]any{
-					"profile": "arbiter",
-					"script":  script,
-					"input":   map[string]any{},
-				},
-			},
+		runRes := eng.RunTrace(inspect.RunTraceRequest{
+			Profile: "arbiter",
+			Script:  script,
+			Input:   json.RawMessage(`{}`),
 		})
-		runRes, isErr := decodeToolPayload[mcp.RunTraceResult](t, runResp)
-		assert.False(t, isErr)
 		require.True(t, runRes.OK, "err=%s", runRes.Error)
 		assert.Equal(t, []string{`{"a":1}`}, runRes.Stdout)
 
-		diffResp := callMCPRPC(t, srv, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      2042,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "platypus_oracle_diff",
-				"arguments": map[string]any{
-					"profile": "arbiter",
-					"script":  script,
-					"inputs":  []map[string]any{{}},
-				},
-			},
+		diffRes := eng.OracleDiff(inspect.OracleDiffRequest{
+			Profile: "arbiter",
+			Script:  script,
+			Inputs:  []json.RawMessage{json.RawMessage(`{}`)},
 		})
-		diffRes, isErr := decodeToolPayload[mcp.OracleDiffResult](t, diffResp)
-		assert.False(t, isErr)
 		require.True(t, diffRes.OK, "err=%s", diffRes.Error)
 		assert.Equal(t, 1, diffRes.Matches)
 		assert.Equal(t, 0, diffRes.Mismatches, "cases: %+v", diffRes.Cases)
@@ -266,40 +236,20 @@ func TestRound2_Bug4_MCPArbiterPrintfParityAndBoundedFormat(t *testing.T) {
 
 	t.Run("width_guard_blocks_20mb_allocation", func(t *testing.T) {
 		script := `printf("%20000000s", "x")`
-		runResp := callMCPRPC(t, srv, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      2043,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "platypus_run_trace",
-				"arguments": map[string]any{
-					"profile": "arbiter",
-					"script":  script,
-					"input":   map[string]any{},
-				},
-			},
+		runRes := eng.RunTrace(inspect.RunTraceRequest{
+			Profile: "arbiter",
+			Script:  script,
+			Input:   json.RawMessage(`{}`),
 		})
-		runRes, isErr := decodeToolPayload[mcp.RunTraceResult](t, runResp)
-		assert.True(t, isErr)
 		assert.False(t, runRes.OK)
 		assert.Contains(t, runRes.Error, "printf")
 		assert.Contains(t, runRes.Error, "exceeds")
 
-		diffResp := callMCPRPC(t, srv, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      2044,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "platypus_oracle_diff",
-				"arguments": map[string]any{
-					"profile": "arbiter",
-					"script":  script,
-					"inputs":  []map[string]any{{}},
-				},
-			},
+		diffRes := eng.OracleDiff(inspect.OracleDiffRequest{
+			Profile: "arbiter",
+			Script:  script,
+			Inputs:  []json.RawMessage{json.RawMessage(`{}`)},
 		})
-		diffRes, isErr := decodeToolPayload[mcp.OracleDiffResult](t, diffResp)
-		assert.False(t, isErr)
 		require.True(t, diffRes.OK, "err=%s", diffRes.Error)
 		assert.Equal(t, 0, diffRes.Mismatches, "VM and Legacy must both reject giant width cleanly: %+v", diffRes.Cases)
 	})
@@ -532,11 +482,11 @@ func (s stubDFCall) Call(name string, kwargs map[string]any) map[string]any {
 
 var _ dffunc.DFCall = stubDFCall{}
 
-// Round-2 Bug #7: MCP Arbiter dql_timerange_get / call_func respect injected PrivateV2
+// Round-2 Bug #7: Engine Arbiter dql_timerange_get / call_func respect injected PrivateV2
 // contexts (7a), and Playground /api/run clamps client fuel/max_steps overrides (7b).
-func TestRound2_Bug7_MCPInjectedContextAndPlaygroundRunClamp(t *testing.T) {
-	t.Run("7a_mcp_arbiter_respects_injected_dql_and_call_func", func(t *testing.T) {
-		opts := FullMCPServerOptions(FullMCPOptions{})
+func TestRound2_Bug7_EngineInjectedContextAndPlaygroundRunClamp(t *testing.T) {
+	t.Run("7a_engine_arbiter_respects_injected_dql_and_call_func", func(t *testing.T) {
+		opts := FullInspectOptions(FullEngineOptions{})
 		reg := opts.RegistryForProfile(vm.ProfileArbiterV2)
 
 		script := `tr = dql_timerange_get()
@@ -583,7 +533,7 @@ trigger(result=cf["called"], status="info", related_data={"start": tr[0], "end":
 			"fuel": 999999
 		}`))
 		require.NoError(t, err)
-		var fuelRes mcp.RunTraceResult
+		var fuelRes inspect.RunTraceResult
 		require.NoError(t, json.NewDecoder(resp.Body).Decode(&fuelRes))
 		_ = resp.Body.Close()
 		assert.False(t, fuelRes.OK)
@@ -597,7 +547,7 @@ trigger(result=cf["called"], status="info", related_data={"start": tr[0], "end":
 			"max_steps": 5000
 		}`))
 		require.NoError(t, err)
-		var stepRes mcp.RunTraceResult
+		var stepRes inspect.RunTraceResult
 		require.NoError(t, json.NewDecoder(resp2.Body).Decode(&stepRes))
 		_ = resp2.Body.Close()
 		require.True(t, stepRes.OK, "err=%s", stepRes.Error)

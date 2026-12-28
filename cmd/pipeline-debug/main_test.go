@@ -19,10 +19,29 @@ import (
 	"time"
 
 	pldebug "github.com/GuanceCloud/pipeline-go/pkg/debug"
-	"github.com/GuanceCloud/platypus/pkg/mcp"
+	"github.com/GuanceCloud/platypus/pkg/inspect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCLI_HelpExcludesMCPAndRejectsMCPSubcommand(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"help"}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, 0, code)
+	out := stdout.String()
+	assert.Contains(t, out, "inspect")
+	assert.Contains(t, out, "run")
+	assert.Contains(t, out, "builtins")
+	assert.Contains(t, out, "oracle-diff")
+	assert.Contains(t, out, "ui")
+	assert.NotContains(t, strings.ToLower(out), "mcp")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"mcp"}, strings.NewReader(""), &stdout, &stderr)
+	assert.Equal(t, 2, code)
+	assert.Contains(t, stderr.String(), `unknown subcommand "mcp"`)
+}
 
 func TestCLI_InspectSubcommand(t *testing.T) {
 	t.Run("pipeline_file_valid_and_grok_audit", func(t *testing.T) {
@@ -94,43 +113,106 @@ m, ok = grok("abc-1", "^%{DYN:v}$", extra_patterns=pats)`
 	})
 }
 
-func TestCLI_MCPSubcommand(t *testing.T) {
-	inR, inW := io.Pipe()
-	outR, outW := io.Pipe()
-	var stderr bytes.Buffer
+func TestCLI_BuiltinsSubcommand(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"builtins"}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, 0, code, "stderr=%s", stderr.String())
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	var all inspect.ListBuiltinsResult
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &all))
+	assert.Equal(t, 120, all.Count)
 
-	done := make(chan int, 1)
-	go func() {
-		done <- run(ctx, []string{"mcp"}, inR, outW, &stderr)
-		_ = outW.Close()
-	}()
+	stdout.Reset()
+	code = run(context.Background(), []string{"builtins", "--profile", "arbiter", "--filter", "dql"}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, 0, code)
 
-	req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"platypus_list_builtins","arguments":{}}}` + "\n"
-	_, err := io.WriteString(inW, req)
-	require.NoError(t, err)
-	require.NoError(t, inW.Close())
+	var filtered inspect.ListBuiltinsResult
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &filtered))
+	assert.GreaterOrEqual(t, filtered.Count, 4)
+	for _, b := range filtered.Builtins {
+		assert.Equal(t, "arbiter", b.Profile)
+	}
+}
 
-	line, err := bufio.NewReader(outR).ReadBytes('\n')
-	require.NoError(t, err)
+func TestCLI_RunSubcommand(t *testing.T) {
+	t.Run("pipeline_real_builtins_and_diff", func(t *testing.T) {
+		dir := t.TempDir()
+		scriptPath := filepath.Join(dir, "pipe.p")
+		inputPath := filepath.Join(dir, "in.json")
+		require.NoError(t, os.WriteFile(scriptPath, []byte(`if grok(_, "^%{IPV4:client_ip} %{INT:status:int}$") {
+    set_tag(service, "edge")
+}
+kv_split(attrs, include_keys=["env"])
+`), 0o600))
+		require.NoError(t, os.WriteFile(inputPath, []byte(`{"message":"10.0.0.9 200","attrs":"env=prod secret=skip"}`), 0o600))
 
-	var rpcResp mcp.RPCResponse
-	require.NoError(t, json.Unmarshal(bytes.TrimSpace(line), &rpcResp))
-	require.Nil(t, rpcResp.Error)
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"run", "--profile", "pipeline", "--input", inputPath, scriptPath}, strings.NewReader(""), &stdout, &stderr)
+		require.Equal(t, 0, code, "stderr=%s stdout=%s", stderr.String(), stdout.String())
 
-	rawRes, _ := json.Marshal(rpcResp.Result)
-	var toolRes mcp.ToolCallResult
-	require.NoError(t, json.Unmarshal(rawRes, &toolRes))
-	require.NotEmpty(t, toolRes.Content)
+		var res inspect.RunTraceResult
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &res))
+		assert.True(t, res.OK)
+		assert.Equal(t, "10.0.0.9", res.Output["client_ip"])
+		assert.Equal(t, float64(200), res.Output["status"])
+		assert.Equal(t, "prod", res.Output["env"])
+		assert.Equal(t, "edge", res.Tags["service"])
+		require.NotNil(t, res.Diff)
+		assert.Contains(t, res.Diff.Added, "client_ip")
+		require.NotNil(t, res.Trace)
+		assert.Greater(t, len(res.Trace.Steps), 0)
+	})
 
-	var builtins mcp.ListBuiltinsResult
-	require.NoError(t, json.Unmarshal([]byte(toolRes.Content[0].Text), &builtins))
-	assert.GreaterOrEqual(t, builtins.Count, 120)
+	t.Run("arbiter_inline_input_and_fuel_limit", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{
+			"run", "--profile", "arbiter", "--fuel", "200",
+			"--input", `{}`,
+		}, strings.NewReader("while true {}"), &stdout, &stderr)
+		assert.Equal(t, 1, code)
 
-	assert.Equal(t, 0, <-done)
-	assert.Empty(t, stderr.String())
+		var res inspect.RunTraceResult
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &res))
+		assert.False(t, res.OK)
+		assert.Contains(t, res.Error, "fuel exhausted")
+	})
+}
+
+func TestCLI_OracleDiffSubcommand(t *testing.T) {
+	dir := t.TempDir()
+	oldPath := filepath.Join(dir, "old.p")
+	newPath := filepath.Join(dir, "new.p")
+	inputsPath := filepath.Join(dir, "inputs.json")
+
+	require.NoError(t, os.WriteFile(oldPath, []byte(`if status >= 500 { add_key(level, "error") } else { add_key(level, "ok") }`), 0o600))
+	require.NoError(t, os.WriteFile(newPath, []byte(`if status >= 400 { add_key(level, "error") } else { add_key(level, "ok") }`), 0o600))
+	require.NoError(t, os.WriteFile(inputsPath, []byte(`[{"status": 503}, {"status": 404}]`), 0o600))
+
+	t.Run("legacy_vs_vm_parity", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"oracle-diff", "--profile", "pipeline", "--inputs", inputsPath, oldPath}, strings.NewReader(""), &stdout, &stderr)
+		require.Equal(t, 0, code, "stderr=%s stdout=%s", stderr.String(), stdout.String())
+
+		var res inspect.OracleDiffResult
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &res))
+		assert.True(t, res.OK)
+		assert.Equal(t, "legacy_vs_vm", res.Mode)
+		assert.Equal(t, 2, res.Matches)
+		assert.Equal(t, 0, res.Mismatches)
+	})
+
+	t.Run("script_diff_detects_mismatch", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"oracle-diff", "--profile", "pipeline", "--new-script", newPath, "--inputs", inputsPath, oldPath}, strings.NewReader(""), &stdout, &stderr)
+		assert.Equal(t, 1, code)
+
+		var res inspect.OracleDiffResult
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &res))
+		assert.True(t, res.OK)
+		assert.Equal(t, "script_diff", res.Mode)
+		assert.Equal(t, 1, res.Matches)
+		assert.Equal(t, 1, res.Mismatches)
+	})
 }
 
 func TestCLI_UISubcommand(t *testing.T) {
@@ -164,7 +246,7 @@ func TestCLI_UISubcommand(t *testing.T) {
 		client := &http.Client{Timeout: 3 * time.Second}
 		resp, err := client.Get(url + "/api/builtins")
 		require.NoError(t, err)
-		var builtins mcp.ListBuiltinsResult
+		var builtins inspect.ListBuiltinsResult
 		require.NoError(t, json.NewDecoder(resp.Body).Decode(&builtins))
 		_ = resp.Body.Close()
 		assert.Equal(t, http.StatusOK, resp.StatusCode)

@@ -24,7 +24,7 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	plengine "github.com/GuanceCloud/platypus/pkg/engine"
 	plruntime "github.com/GuanceCloud/platypus/pkg/engine/runtime"
-	"github.com/GuanceCloud/platypus/pkg/mcp"
+	plinspect "github.com/GuanceCloud/platypus/pkg/inspect"
 	"github.com/GuanceCloud/platypus/pkg/parser"
 	"github.com/GuanceCloud/platypus/pkg/vm"
 )
@@ -141,7 +141,7 @@ func DebugRunPipeline(req PipelineDebugRequest) PipelineDebugResult {
 	res.FuelUsed = computeFuelUsed(fuelLimit, trace, vmErr)
 	res.TraceTruncated = trace != nil && trace.Truncated
 	res.BuiltinProfile = ExtractBuiltinProfile(trace, slowThresholdNs, topN)
-	res.Diff = sanitizeFieldDiff(mcp.ComputeFieldDiff(beforeCombined, combineRawPointMap(vmSnap.rawFields, vmSnap.tags)))
+	res.Diff = sanitizeFieldDiff(plinspect.ComputeFieldDiff(beforeCombined, combineRawPointMap(vmSnap.rawFields, vmSnap.tags)))
 	if req.CaptureTrace {
 		res.Trace = trace
 	}
@@ -804,7 +804,7 @@ func diffPipelineSnapshots(left, right pipelineSnapshot, strictErrors bool) ([]C
 	if rightFields == nil {
 		rightFields = right.fields
 	}
-	fDiff := sanitizeFieldDiff(mcp.ComputeFieldDiff(leftFields, rightFields))
+	fDiff := sanitizeFieldDiff(plinspect.ComputeFieldDiff(leftFields, rightFields))
 	if !fDiff.IsEmpty() {
 		for _, k := range sortedFieldEntryKeys(fDiff.Added) {
 			diffs = append(diffs, CompareDiff{
