@@ -830,7 +830,20 @@ func specLoadJSON() vm.FunctionSpec {
 				return 0, errchain.NewErr(v.Program().Name, site.Pos,
 					fmt.Sprintf("load_json input exceeds max size %d bytes", maxJSONInputBytes))
 			}
-			if !checkJSONDepth(jsonStr, maxJSONNestingDepth) {
+			pv, _ := v.HostPoint().(*ptinput.PointView)
+			depthOK := false
+			if pv != nil {
+				var hit bool
+				_, depthOK, hit = pv.CachedJSONDepth(jsonStr)
+				if !hit {
+					var depth int
+					depth, depthOK = jsonMaxDepth(jsonStr, maxJSONNestingDepth)
+					pv.CacheJSONDepth(jsonStr, depth, depthOK)
+				}
+			} else {
+				depthOK = checkJSONDepth(jsonStr, maxJSONNestingDepth)
+			}
+			if !depthOK {
 				return 0, errchain.NewErr(v.Program().Name, site.Pos,
 					fmt.Sprintf("load_json input exceeds max nesting depth %d", maxJSONNestingDepth))
 			}

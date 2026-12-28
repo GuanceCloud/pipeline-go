@@ -51,15 +51,17 @@ func ReplaceChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErro
 			reflect.TypeOf(funcExpr.Param[1]).String(), err.Error()), funcExpr.Param[1].StartPos())
 	}
 
-	funcExpr.PrivateData = reg
-
+	var dz string
 	switch funcExpr.Param[2].NodeType { //nolint:exhaustive
 	case ast.TypeStringLiteral:
+		dz = funcExpr.Param[2].StringLiteral().Val
 	default:
 		return runtime.NewRunError(ctx, fmt.Sprintf(
 			"expect StringLiteral, got %s",
 			funcExpr.Param[2].NodeType), funcExpr.Param[2].StartPos())
 	}
+
+	funcExpr.PrivateData = saferegexp.NewReplacer(reg, dz)
 	return nil
 }
 
@@ -69,24 +71,30 @@ func Replace(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			"func %s expects 3 args", funcExpr.Name), funcExpr.NamePos)
 	}
 
-	reg, ok := funcExpr.PrivateData.(*regexp.Regexp)
-	if !ok {
-		return runtime.NewRunError(ctx, "regexp obj not found", funcExpr.Param[1].StartPos())
-	}
-
 	key, err := getKeyName(funcExpr.Param[0])
 	if err != nil {
 		return runtime.NewRunError(ctx, err.Error(), funcExpr.Param[0].StartPos())
 	}
 
-	var dz string
-
-	switch funcExpr.Param[2].NodeType { //nolint:exhaustive
-	case ast.TypeStringLiteral:
-		dz = funcExpr.Param[2].StringLiteral().Val
+	var (
+		replacer *saferegexp.Replacer
+		reg      *regexp.Regexp
+		dz       string
+	)
+	switch v := funcExpr.PrivateData.(type) {
+	case *saferegexp.Replacer:
+		replacer = v
+	case *regexp.Regexp:
+		reg = v
+		switch funcExpr.Param[2].NodeType { //nolint:exhaustive
+		case ast.TypeStringLiteral:
+			dz = funcExpr.Param[2].StringLiteral().Val
+		default:
+			return runtime.NewRunError(ctx, fmt.Sprintf("expect StringLiteral, got %s",
+				funcExpr.Param[2].NodeType), funcExpr.Param[2].StartPos())
+		}
 	default:
-		return runtime.NewRunError(ctx, fmt.Sprintf("expect StringLiteral, got %s",
-			funcExpr.Param[2].NodeType), funcExpr.Param[2].StartPos())
+		return runtime.NewRunError(ctx, "regexp obj not found", funcExpr.Param[1].StartPos())
 	}
 
 	cont, err := ctx.GetKeyConv2Str(key)
@@ -95,7 +103,15 @@ func Replace(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		return nil //nolint:nilerr
 	}
 
-	newCont, ok := boundedReplaceAllString(reg, cont, dz)
+	var (
+		newCont string
+		ok      bool
+	)
+	if replacer != nil {
+		newCont, ok = replacer.ReplaceAllString(cont, maxReplaceOutputBytes)
+	} else {
+		newCont, ok = boundedReplaceAllString(reg, cont, dz)
+	}
 	if !ok {
 		return runtime.NewRunError(ctx, fmt.Sprintf("replace output exceeds max size %d bytes", maxReplaceOutputBytes), funcExpr.NamePos)
 	}

@@ -55,8 +55,32 @@ var FnReplaceDesc = runtimev2.FnDesc{
 	},
 }
 
+type compiledArbiterReplace struct {
+	replacer *saferegexp.Replacer
+	valid    bool
+}
+
 func FnReplaceCheck(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
-	return runtimev2.CheckPassParam(ctx, funcExpr, FnReplaceDesc.Params)
+	if err := runtimev2.CheckPassParam(ctx, funcExpr, FnReplaceDesc.Params); err != nil {
+		return err
+	}
+	if len(funcExpr.ParamNormalized) > 2 &&
+		funcExpr.ParamNormalized[1] != nil &&
+		funcExpr.ParamNormalized[2] != nil &&
+		funcExpr.ParamNormalized[1].NodeType == ast.TypeStringLiteral &&
+		funcExpr.ParamNormalized[2].NodeType == ast.TypeStringLiteral {
+		pat := funcExpr.ParamNormalized[1].StringLiteral().Val
+		repl := funcExpr.ParamNormalized[2].StringLiteral().Val
+		if re, err := regexpCache.Get(pat); err == nil {
+			funcExpr.PrivateData = &compiledArbiterReplace{
+				replacer: saferegexp.NewReplacer(re, repl),
+				valid:    true,
+			}
+		} else {
+			funcExpr.PrivateData = &compiledArbiterReplace{valid: false}
+		}
+	}
+	return nil
 }
 
 func FnReplace(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
@@ -64,6 +88,25 @@ func FnReplace(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if err != nil {
 		return err
 	}
+	if compiled, ok := funcExpr.PrivateData.(*compiledArbiterReplace); ok && compiled != nil {
+		if !compiled.valid || compiled.replacer == nil {
+			ctx.Regs.ReturnAppend(
+				runtimev2.V{V: val, T: ast.String},
+				runtimev2.V{V: false, T: ast.Bool},
+			)
+			return nil
+		}
+		replaced, withinLimit := compiled.replacer.ReplaceAllString(val, maxReplaceOutputBytes)
+		if !withinLimit {
+			return runtimev2.NewRunError(ctx, fmt.Sprintf("replace output exceeds max size %d bytes", maxReplaceOutputBytes), funcExpr.NamePos)
+		}
+		ctx.Regs.ReturnAppend(
+			runtimev2.V{V: replaced, T: ast.String},
+			runtimev2.V{V: true, T: ast.Bool},
+		)
+		return nil
+	}
+
 	pattern, err := runtimev2.GetParamString(ctx, funcExpr, FnReplaceDesc.Params, 1)
 	if err != nil {
 		return err

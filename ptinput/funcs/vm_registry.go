@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/GuanceCloud/grok"
+	"github.com/GuanceCloud/pipeline-go/internal/saferegexp"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
@@ -838,8 +839,7 @@ type compiledTrimSite struct {
 type compiledReplaceSite struct {
 	rawKey      string
 	normKey     string
-	re          *regexp.Regexp
-	replacement string
+	replacer    *saferegexp.Replacer
 	boundSchema *ptinput.FieldSchema
 	slot        ptinput.FieldSlot
 }
@@ -1477,7 +1477,32 @@ func specValidJSON(name string) vm.FunctionSpec {
 			}
 			valid := false
 			if args[0].Kind == vm.KindString {
-				valid = safeJSONValid(args[0].Str)
+				s := args[0].Str
+				pv, _ := v.HostPoint().(*ptinput.PointView)
+				if pv != nil && pv.IsValidJSONCached(s) {
+					valid = true
+				} else if len(s) <= maxJSONInputBytes {
+					var (
+						depth   int
+						depthOK bool
+					)
+					if pv != nil {
+						var hit bool
+						depth, depthOK, hit = pv.CachedJSONDepth(s)
+						if !hit {
+							depth, depthOK = jsonMaxDepth(s, maxJSONNestingDepth)
+							pv.CacheJSONDepth(s, depth, depthOK)
+						}
+					} else {
+						depth, depthOK = jsonMaxDepth(s, maxJSONNestingDepth)
+					}
+					if depthOK && gjson.Valid(s) {
+						valid = true
+						if pv != nil {
+							pv.CacheValidJSON(s)
+						}
+					}
+				}
 			}
 			if len(dst) > 0 {
 				dst[0].SetBool(valid)
@@ -1572,10 +1597,9 @@ func specReplace() vm.FunctionSpec {
 			ctx.RecordInputKey(norm)
 			ctx.RecordOutputKey(norm)
 			cd := &compiledReplaceSite{
-				rawKey:      key,
-				normKey:     norm,
-				re:          re,
-				replacement: expr.Param[2].StringLiteral().Val,
+				rawKey:   key,
+				normKey:  norm,
+				replacer: saferegexp.NewReplacer(re, expr.Param[2].StringLiteral().Val),
 			}
 			expr.PrivateData = cd
 			return cd, nil
@@ -1586,7 +1610,7 @@ func specReplace() vm.FunctionSpec {
 			if !ok {
 				return 0, nil
 			}
-			newCont, withinLimit := boundedReplaceAllString(cd.re, cont, cd.replacement)
+			newCont, withinLimit := cd.replacer.ReplaceAllString(cont, maxReplaceOutputBytes)
 			if !withinLimit {
 				return 0, errchain.NewErr(v.Program().Name, site.Pos, fmt.Sprintf("replace output exceeds max size %d bytes", maxReplaceOutputBytes))
 			}
@@ -2232,7 +2256,21 @@ func specGJSON() vm.FunctionSpec {
 			if len(cont) > maxJSONInputBytes {
 				return 0, nil
 			}
-			depth, depthOK := jsonMaxDepth(cont, maxJSONNestingDepth)
+			pv, _ := v.HostPoint().(*ptinput.PointView)
+			var (
+				depth   int
+				depthOK bool
+			)
+			if pv != nil {
+				var hit bool
+				depth, depthOK, hit = pv.CachedJSONDepth(cont)
+				if !hit {
+					depth, depthOK = jsonMaxDepth(cont, maxJSONNestingDepth)
+					pv.CacheJSONDepth(cont, depth, depthOK)
+				}
+			} else {
+				depth, depthOK = jsonMaxDepth(cont, maxJSONNestingDepth)
+			}
 			if !depthOK || !validateGJSONPath(cont, depth, pathVal.Str) {
 				return 0, nil
 			}

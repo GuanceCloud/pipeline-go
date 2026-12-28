@@ -171,7 +171,11 @@ type PointView struct {
 	timeSet   bool
 	timeNano  int64
 
-	lastValidJSON string // memoizes last gjson.Valid-verified string during one point execution
+	lastValidJSON   string // memoizes last gjson.Valid-verified string during one point execution
+	lastDepthJSON   string // memoizes last jsonMaxDepth-scanned string during one point execution
+	lastJSONDepth   int
+	lastJSONDepthOK bool
+	hasJSONDepth    bool
 
 	disableStatusMapping bool
 	aggBuckets           *plmap.AggBuckets
@@ -233,6 +237,10 @@ func (pv *PointView) Reset() {
 	pv.timeSet = false
 	pv.timeNano = 0
 	pv.lastValidJSON = ""
+	pv.lastDepthJSON = ""
+	pv.lastJSONDepth = 0
+	pv.lastJSONDepthOK = false
+	pv.hasJSONDepth = false
 	pv.disableStatusMapping = false
 	pv.aggBuckets = nil
 	pv.ipdb = nil
@@ -387,6 +395,24 @@ func (pv *PointView) CacheValidJSON(s string) {
 	pv.lastValidJSON = s
 }
 
+// CachedJSONDepth returns a memoized jsonMaxDepth result for s within the
+// current point execution (O(1) pointer+length check for identical strings).
+func (pv *PointView) CachedJSONDepth(s string) (depth int, withinLimit bool, hit bool) {
+	if pv.hasJSONDepth && pv.lastDepthJSON == s {
+		return pv.lastJSONDepth, pv.lastJSONDepthOK, true
+	}
+	return 0, false, false
+}
+
+// CacheJSONDepth records the jsonMaxDepth scan outcome for s within the
+// current point execution.
+func (pv *PointView) CacheJSONDepth(s string, depth int, withinLimit bool) {
+	pv.lastDepthJSON = s
+	pv.lastJSONDepth = depth
+	pv.lastJSONDepthOK = withinLimit
+	pv.hasJSONDepth = true
+}
+
 // StatusSlot returns the cached FieldSlot for "status" in the bound schema, if present.
 func (pv *PointView) StatusSlot() (FieldSlot, bool) {
 	if pv.schema != nil && pv.schema.statusSlot >= 0 {
@@ -403,6 +429,10 @@ func (pv *PointView) bindPoint(pt *point.Point, cat point.Category, schema *Fiel
 	pv.timeSet = false
 	pv.timeNano = 0
 	pv.lastValidJSON = ""
+	pv.lastDepthJSON = ""
+	pv.lastJSONDepth = 0
+	pv.lastJSONDepthOK = false
+	pv.hasJSONDepth = false
 	pv.dirtyList = pv.dirtyList[:0]
 	pv.slotAdapter.pv = pv
 
