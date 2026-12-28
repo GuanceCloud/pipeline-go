@@ -275,11 +275,10 @@ func vmCell(v *vm.VM, col *dql.Column, i int) vm.Value {
 }
 
 func vmSeries(v *vm.VM, input vm.Value, name string, first bool) vm.Value {
-	m, _ := v.Objects.GetMap(input.Ref)
 	var groups []vm.Value
 	var empty []int
 	var view *dql.QueryView
-	if hv, exists := m[viewHandle]; exists && hv.Kind == vm.KindInt {
+	if hv, exists := v.Objects.MapGet(input.Ref, viewHandle); exists && hv.Kind == vm.KindInt {
 		view = vmView(v, hv.Int())
 	}
 	if view != nil {
@@ -313,13 +312,14 @@ func vmSeries(v *vm.VM, input vm.Value, name string, first bool) vm.Value {
 	} else {
 		// Hand-built results and clients with only Query are ordinary VM
 		// containers. Retain the legacy first matching source per series.
-		if m["series"].Kind != vm.KindList {
+		seriesVal, ok := v.Objects.MapGet(input.Ref, "series")
+		if !ok || seriesVal.Kind != vm.KindList {
 			if first {
 				return vm.NilValue()
 			}
 			return vm.ListRefValue(v.Objects.PutList(nil))
 		}
-		series, _ := v.Objects.ListSlice(m["series"])
+		series, _ := v.Objects.ListSlice(seriesVal)
 		for _, s := range series {
 			var rows []vm.Value
 			if s.Kind == vm.KindList {
@@ -331,23 +331,21 @@ func vmSeries(v *vm.VM, input vm.Value, name string, first bool) vm.Value {
 			}
 			source := ""
 			for i, row := range rows {
-				var point map[string]vm.Value
-				if row.Kind == vm.KindMap {
-					point, _ = v.Objects.GetMap(row.Ref)
-				}
 				value := vm.NilValue()
-				for _, key := range []string{"columns", "tags"} {
-					if source != "" && source != key {
-						continue
-					}
-					if point[key].Kind != vm.KindMap {
-						continue
-					}
-					fields, _ := v.Objects.GetMap(point[key].Ref)
-					if field, exists := fields[name]; exists {
-						source = key
-						value = field
-						break
+				if row.Kind == vm.KindMap {
+					for _, key := range []string{"columns", "tags"} {
+						if source != "" && source != key {
+							continue
+						}
+						subMap, ok := v.Objects.MapGet(row.Ref, key)
+						if !ok || subMap.Kind != vm.KindMap {
+							continue
+						}
+						if field, exists := v.Objects.MapGet(subMap.Ref, name); exists {
+							source = key
+							value = field
+							break
+						}
 					}
 				}
 				if first {

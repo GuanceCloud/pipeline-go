@@ -80,20 +80,39 @@ func fixYear(now time.Time, x int64) (int, error) {
 func fixMonth(now time.Time, x string) (time.Month, error) {
 	if x == DefaultStr {
 		return now.Month(), nil
-	} else {
-		if v, err := strconv.ParseInt(x, 10, 64); err == nil { // digital month: i.e., 01, 11
+	}
+	if len(x) == 1 && isASCIIDigit(x[0]) {
+		v := int(x[0] - '0')
+		if v < 1 || v > 12 {
+			return time.Month(-1), fmt.Errorf("month should between [1,12], got %x,", x)
+		}
+		return time.Month(v), nil
+	}
+	if len(x) == 2 {
+		if v, ok := parse2Digits(x, 0); ok {
 			if v < 1 || v > 12 {
 				return time.Month(-1), fmt.Errorf("month should between [1,12], got %x,", x)
 			}
 			return time.Month(v), nil
-		} else { // month like aug/august, january/jan
-			v, ok := monthMaps[strings.ToLower(x)]
-			if !ok {
-				return InvalidInt, fmt.Errorf("unknown month %s", x)
-			}
-			return v, nil
 		}
 	}
+	if len(x) == 3 {
+		if m, ok := parseMonth3(x, 0); ok {
+			return m, nil
+		}
+	}
+	if v, err := strconv.ParseInt(x, 10, 64); err == nil { // digital month: i.e., 01, 11
+		if v < 1 || v > 12 {
+			return time.Month(-1), fmt.Errorf("month should between [1,12], got %x,", x)
+		}
+		return time.Month(v), nil
+	}
+	// month like aug/august, january/jan
+	v, ok := monthMaps[strings.ToLower(x)]
+	if !ok {
+		return InvalidInt, fmt.Errorf("unknown month %s", x)
+	}
+	return v, nil
 }
 
 func fixDay(now time.Time, x int64) (int, error) {

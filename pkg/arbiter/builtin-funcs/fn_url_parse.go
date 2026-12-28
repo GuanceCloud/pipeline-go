@@ -36,7 +36,10 @@ func parseURLBounded(urlStr string) (*url.URL, bool, error) {
 }
 
 func parseURLQueryVM(v *vm.VM, query string) vm.Value {
-	ref, params := v.Objects.AllocMap(0)
+	if query == "" {
+		return vm.MapRefValue(v.Objects.AllocSmallMap(0))
+	}
+	ref := v.Objects.AllocSmallMap(4)
 	for query != "" {
 		var key string
 		key, query, _ = strings.Cut(query, "&")
@@ -53,13 +56,13 @@ func parseURLQueryVM(v *vm.VM, query string) vm.Value {
 		if err != nil {
 			continue
 		}
-		if existing, ok := params[key]; ok {
+		if existing, ok := v.Objects.MapGet(ref, key); ok {
 			list, _ := v.Objects.GetList(existing.Ref)
 			list = append(list, vm.StringValue(value))
 			v.Objects.SetList(existing.Ref, list)
 		} else {
 			listRef := v.Objects.PutList([]vm.Value{vm.StringValue(value)})
-			params[key] = vm.ListRefValue(listRef)
+			v.Objects.MapSet(ref, key, vm.ListRefValue(listRef))
 		}
 	}
 	return vm.MapRefValue(ref)

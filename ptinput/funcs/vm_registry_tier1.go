@@ -82,6 +82,7 @@ type compiledURLParseSite struct {
 	prefixIdx       int
 	staticPrefix    string
 	hasStaticPrefix bool
+	staticKeys      [5]string // scheme, host, port, path, params (pre-prefixed)
 	boundSchema     *ptinput.FieldSchema
 	srcSlot         ptinput.FieldSlot
 }
@@ -220,10 +221,10 @@ func parseValidJSONToVM(store *vm.ObjectStore, s string, i int) (vm.Value, int, 
 	case '{':
 		i = skipJSONWS(s, i+1)
 		if i < len(s) && s[i] == '}' {
-			ref, _ := store.AllocMap(0)
+			ref := store.AllocSmallMap(0)
 			return vm.MapRefValue(ref), i + 1, true
 		}
-		ref, mp := store.AllocMap(4)
+		ref := store.AllocSmallMap(4)
 		for i < len(s) {
 			if s[i] != '"' {
 				return vm.NilValue(), i, false
@@ -246,7 +247,7 @@ func parseValidJSONToVM(store *vm.ObjectStore, s string, i int) (vm.Value, int, 
 			if !ok {
 				return vm.NilValue(), nextI, false
 			}
-			mp[key] = val
+			store.MapSet(ref, key, val)
 			i = skipJSONWS(s, nextI)
 			if i >= len(s) {
 				return vm.NilValue(), i, false
@@ -982,7 +983,9 @@ func specURLParse() vm.FunctionSpec {
 				staticPrefix    string
 				hasStaticPrefix bool
 			)
-			if normParams[1] != nil {
+			if normParams[1] == nil {
+				hasStaticPrefix = true
+			} else {
 				switch normParams[1].NodeType {
 				case ast.TypeStringLiteral:
 					staticPrefix = normParams[1].StringLiteral().Val
@@ -1002,6 +1005,15 @@ func specURLParse() vm.FunctionSpec {
 				prefixIdx:       srcIdx[1],
 				staticPrefix:    staticPrefix,
 				hasStaticPrefix: hasStaticPrefix,
+			}
+			if hasStaticPrefix {
+				cd.staticKeys = [5]string{
+					staticPrefix + "scheme",
+					staticPrefix + "host",
+					staticPrefix + "port",
+					staticPrefix + "path",
+					staticPrefix + "params",
+				}
 			}
 			expr.PrivateData = cd
 			return cd, nil
@@ -1039,29 +1051,26 @@ func specURLParse() vm.FunctionSpec {
 					fmt.Sprintf("url_parse query parameter count exceeds max limit %d", maxURLQueryParams))
 			}
 
-			q := uu.Query()
-			pRef, pMap := v.Objects.AllocMap(len(q))
-			for k, vs := range q {
-				if len(vs) == 1 {
-					pMap[k] = vm.StringValue(vs[0])
-				} else {
-					pMap[k] = vm.StringValue(strings.Join(vs, ","))
-				}
-			}
-
-			rRef, rMap := v.Objects.AllocMap(5)
-			if prefix == "" {
-				rMap["scheme"] = vm.StringValue(uu.Scheme)
-				rMap["host"] = vm.StringValue(uu.Host)
-				rMap["port"] = vm.StringValue(uu.Port())
-				rMap["path"] = vm.StringValue(uu.Path)
-				rMap["params"] = vm.MapRefValue(pRef)
+			pRef := parsePipelineURLQueryVM(v, uu)
+			rRef := v.Objects.AllocSmallMap(5)
+			if cd.hasStaticPrefix {
+				v.Objects.MapSet(rRef, cd.staticKeys[0], vm.StringValue(uu.Scheme))
+				v.Objects.MapSet(rRef, cd.staticKeys[1], vm.StringValue(uu.Host))
+				v.Objects.MapSet(rRef, cd.staticKeys[2], vm.StringValue(uu.Port()))
+				v.Objects.MapSet(rRef, cd.staticKeys[3], vm.StringValue(uu.Path))
+				v.Objects.MapSet(rRef, cd.staticKeys[4], vm.MapRefValue(pRef))
+			} else if prefix == "" {
+				v.Objects.MapSet(rRef, "scheme", vm.StringValue(uu.Scheme))
+				v.Objects.MapSet(rRef, "host", vm.StringValue(uu.Host))
+				v.Objects.MapSet(rRef, "port", vm.StringValue(uu.Port()))
+				v.Objects.MapSet(rRef, "path", vm.StringValue(uu.Path))
+				v.Objects.MapSet(rRef, "params", vm.MapRefValue(pRef))
 			} else {
-				rMap[prefix+"scheme"] = vm.StringValue(uu.Scheme)
-				rMap[prefix+"host"] = vm.StringValue(uu.Host)
-				rMap[prefix+"port"] = vm.StringValue(uu.Port())
-				rMap[prefix+"path"] = vm.StringValue(uu.Path)
-				rMap[prefix+"params"] = vm.MapRefValue(pRef)
+				v.Objects.MapSet(rRef, prefix+"scheme", vm.StringValue(uu.Scheme))
+				v.Objects.MapSet(rRef, prefix+"host", vm.StringValue(uu.Host))
+				v.Objects.MapSet(rRef, prefix+"port", vm.StringValue(uu.Port()))
+				v.Objects.MapSet(rRef, prefix+"path", vm.StringValue(uu.Path))
+				v.Objects.MapSet(rRef, prefix+"params", vm.MapRefValue(pRef))
 			}
 			if len(dst) > 0 {
 				dst[0] = vm.MapRefValue(rRef)
@@ -1069,6 +1078,51 @@ func specURLParse() vm.FunctionSpec {
 			return 1, nil
 		},
 	}
+}
+
+func parsePipelineURLQueryVM(v *vm.VM, uu *url.URL) uint32 {
+	query := uu.RawQuery
+	if query == "" {
+		return v.Objects.AllocSmallMap(0)
+	}
+	// For large queries, delegate to uu.Query() so many repeated keys join in
+	// linear time while still storing the result via AllocSmallMap/MapSet.
+	if len(query) > 1024 {
+		q := uu.Query()
+		pRef := v.Objects.AllocSmallMap(len(q))
+		for k, vs := range q {
+			if len(vs) == 1 {
+				v.Objects.MapSet(pRef, k, vm.StringValue(vs[0]))
+			} else {
+				v.Objects.MapSet(pRef, k, vm.StringValue(strings.Join(vs, ",")))
+			}
+		}
+		return pRef
+	}
+	pRef := v.Objects.AllocSmallMap(4)
+	for query != "" {
+		var key string
+		key, query, _ = strings.Cut(query, "&")
+		if strings.Contains(key, ";") || key == "" {
+			continue
+		}
+		key, value, _ := strings.Cut(key, "=")
+		var err error
+		key, err = url.QueryUnescape(key)
+		if err != nil {
+			continue
+		}
+		value, err = url.QueryUnescape(value)
+		if err != nil {
+			continue
+		}
+		if existing, ok := v.Objects.MapGet(pRef, key); ok {
+			v.Objects.MapSet(pRef, key, vm.StringValue(existing.Str+","+value))
+		} else {
+			v.Objects.MapSet(pRef, key, vm.StringValue(value))
+		}
+	}
+	return pRef
 }
 
 func specURLDecode() vm.FunctionSpec {
@@ -1504,6 +1558,21 @@ func specParseDate() vm.FunctionSpec {
 				s := argStr(slot)
 				if s == "" {
 					return DefaultInt
+				}
+				if len(s) <= 9 {
+					var val int64
+					allDigits := true
+					for i := 0; i < len(s); i++ {
+						d := s[i] - '0'
+						if d > 9 {
+							allDigits = false
+							break
+						}
+						val = val*10 + int64(d)
+					}
+					if allDigits {
+						return val
+					}
 				}
 				n, err := strconv.ParseInt(s, 10, 64)
 				if err != nil {
@@ -2068,14 +2137,14 @@ func specPtKvsSetMap() vm.FunctionSpec {
 				return 1, nil
 			}
 
-			values, _ := v.Objects.GetMap(slots[0].Ref)
+			mapRef := slots[0].Ref
 			asTag := slots[3].Bool()
 			raw := slots[4].Bool()
 
 			var count int64
 			if len(patterns) == 0 {
 				for _, key := range exactKeyList {
-					mv, ok := values[key]
+					mv, ok := v.Objects.MapGet(mapRef, key)
 					if !ok {
 						continue
 					}
@@ -2085,16 +2154,27 @@ func specPtKvsSetMap() vm.FunctionSpec {
 					}
 				}
 			} else {
-				keys := make([]string, 0, len(values))
-				for k := range values {
-					keys = append(keys, k)
+				n, _ := v.Objects.MapLen(mapRef)
+				var keyStack [8]string
+				var keys []string
+				if n <= len(keyStack) {
+					keys = keyStack[:0]
+				} else {
+					keys = make([]string, 0, n)
 				}
+				v.Objects.MapRange(mapRef, func(k string, _ vm.Value) bool {
+					if ptKvsKeyMatched(k, exactKeys, patterns) {
+						keys = append(keys, k)
+					}
+					return true
+				})
 				sort.Strings(keys)
 				for _, key := range keys {
-					if !ptKvsKeyMatched(key, exactKeys, patterns) {
+					mv, ok := v.Objects.MapGet(mapRef, key)
+					if !ok {
 						continue
 					}
-					if vmSetPointVal(v, key, values[key], asTag, raw) {
+					if vmSetPointVal(v, key, mv, asTag, raw) {
 						count++
 					}
 				}

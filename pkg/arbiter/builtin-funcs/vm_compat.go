@@ -64,11 +64,10 @@ func (s *hostShapes) restoreAt(v *vm.VM, x vm.Value, raw any, depth int) (any, b
 		if depth == 0 || len(s.nilContainers) == 0 {
 			return raw, false
 		}
-		fields, _ := v.Objects.GetMap(x.Ref)
 		var out map[string]any
-		for k, field := range fields {
+		v.Objects.MapRange(x.Ref, func(k string, field vm.Value) bool {
 			if field.Kind != vm.KindMap && field.Kind != vm.KindList {
-				continue
+				return true
 			}
 			value, changed := s.restoreAt(v, field, data[k], depth-1)
 			if k == "series" && s.nilSeries[x.Ref] {
@@ -82,7 +81,8 @@ func (s *hostShapes) restoreAt(v *vm.VM, x vm.Value, raw any, depth int) (any, b
 				}
 				out[k] = value
 			}
-		}
+			return true
+		})
 		if out != nil {
 			return out, true
 		}
@@ -205,8 +205,7 @@ func toDQLVMValue(host *vm.VM, result map[string]any) vm.Value {
 	// getSeries distinguishes an empty result from a missing series,
 	// and an omitted tags map from an explicitly empty object.
 	if series, ok := result["series"].([]any); ok {
-		response, _ := host.Objects.GetMap(value.Ref)
-		list := response["series"]
+		list, _ := host.Objects.MapGet(value.Ref, "series")
 		if series == nil {
 			typedNil(host, list)
 			s := shapes(host, true)
@@ -226,8 +225,8 @@ func toDQLVMValue(host *vm.VM, result map[string]any) vm.Value {
 					break
 				}
 				if tags, ok := getMap(point)["tags"].(map[string]any); ok && tags == nil {
-					row, _ := host.Objects.GetMap(points[j].Ref)
-					typedNil(host, row["tags"])
+					tagsVal, _ := host.Objects.MapGet(points[j].Ref, "tags")
+					typedNil(host, tagsVal)
 				}
 			}
 		}

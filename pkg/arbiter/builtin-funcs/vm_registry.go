@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GuanceCloud/grok"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
@@ -278,20 +279,36 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		case gjson.Null:
 			val = vm.NilValue()
 		case gjson.JSON:
-			rawVal := r.Value()
-			if r.IsObject() {
-				if _, ok := rawVal.(map[string]any); !ok {
+			if parsed, ok := parseArbiterJSONToVM(&v.Objects, r.Raw, true); ok &&
+				((r.IsObject() && parsed.Kind == vm.KindMap) || (!r.IsObject() && parsed.Kind == vm.KindList)) {
+				val = parsed
+			} else {
+				rawVal := r.Value()
+				if r.IsObject() {
+					if _, ok := rawVal.(map[string]any); !ok {
+						return pair(dst, vm.NilValue(), false)
+					}
+				} else if _, ok := rawVal.([]any); !ok {
 					return pair(dst, vm.NilValue(), false)
 				}
-			} else if _, ok := rawVal.([]any); !ok {
-				return pair(dst, vm.NilValue(), false)
+				val = v.Objects.FromAny(ast.DectDataType(rawVal))
 			}
-			val = v.Objects.FromAny(ast.DectDataType(rawVal))
 		default:
 			return pair(dst, vm.NilValue(), false)
 		}
 		return pair(dst, val, true)
 	case "load_json":
+		if len(x.Str) > maxJSONInputBytes {
+			return 0, fmt.Errorf("load_json input exceeds max size %d bytes", maxJSONInputBytes)
+		}
+		if jsonExceedsDepth(x.Str, maxJSONNestingDepth) {
+			return pair(dst, vm.NilValue(), false)
+		}
+		if gjson.Valid(x.Str) {
+			if parsed, ok := parseArbiterJSONToVM(&v.Objects, x.Str, false); ok {
+				return pair(dst, parsed, true)
+			}
+		}
 		obj, dtype, ok, err := loadJSONBounded(x.Str)
 		if err != nil {
 			return 0, err
@@ -469,25 +486,25 @@ func fastGeoIP(v *vm.VM, ipStr string, dst []vm.Value) (int, error) {
 		}
 	}
 	if db == nil || isNilContextValue(db) {
-		ref, _ := v.Objects.AllocMap(0)
+		ref := v.Objects.AllocSmallMap(0)
 		return one(dst, vm.MapRefValue(ref))
 	}
 	record, err := db.Geo(ipStr)
 	if err != nil {
-		ref, _ := v.Objects.AllocMap(0)
+		ref := v.Objects.AllocSmallMap(0)
 		return one(dst, typedNil(v, vm.MapRefValue(ref)))
 	}
-	ref, m := v.Objects.AllocMap(4)
+	ref := v.Objects.AllocSmallMap(4)
 	if record != nil {
-		m["city"] = vm.StringValue(record.City)
-		m["province"] = vm.StringValue(record.Region)
-		m["country"] = vm.StringValue(record.Country)
-		m["isp"] = vm.StringValue(record.Isp)
+		v.Objects.MapSet(ref, "city", vm.StringValue(record.City))
+		v.Objects.MapSet(ref, "province", vm.StringValue(record.Region))
+		v.Objects.MapSet(ref, "country", vm.StringValue(record.Country))
+		v.Objects.MapSet(ref, "isp", vm.StringValue(record.Isp))
 	} else {
-		m["city"] = vm.StringValue("")
-		m["province"] = vm.StringValue("")
-		m["country"] = vm.StringValue("")
-		m["isp"] = vm.StringValue("unknown")
+		v.Objects.MapSet(ref, "city", vm.StringValue(""))
+		v.Objects.MapSet(ref, "province", vm.StringValue(""))
+		v.Objects.MapSet(ref, "country", vm.StringValue(""))
+		v.Objects.MapSet(ref, "isp", vm.StringValue("unknown"))
 	}
 	return one(dst, vm.MapRefValue(ref))
 }
@@ -510,16 +527,16 @@ func fastURLParse(v *vm.VM, urlStr string, dst []vm.Value) (int, error) {
 		return 0, err
 	}
 	if !ok {
-		ref, _ := v.Objects.AllocMap(0)
+		ref := v.Objects.AllocSmallMap(0)
 		return pair(dst, typedNil(v, vm.MapRefValue(ref)), false)
 	}
 	paramsVal := parseURLQueryVM(v, uu.RawQuery)
-	ref, res := v.Objects.AllocMap(5)
-	res["scheme"] = vm.StringValue(uu.Scheme)
-	res["host"] = vm.StringValue(uu.Host)
-	res["port"] = vm.StringValue(uu.Port())
-	res["path"] = vm.StringValue(uu.Path)
-	res["params"] = paramsVal
+	ref := v.Objects.AllocSmallMap(5)
+	v.Objects.MapSet(ref, "scheme", vm.StringValue(uu.Scheme))
+	v.Objects.MapSet(ref, "host", vm.StringValue(uu.Host))
+	v.Objects.MapSet(ref, "port", vm.StringValue(uu.Port()))
+	v.Objects.MapSet(ref, "path", vm.StringValue(uu.Path))
+	v.Objects.MapSet(ref, "params", paramsVal)
 	return pair(dst, vm.MapRefValue(ref), true)
 }
 
@@ -528,15 +545,15 @@ func fastUserAgent(v *vm.VM, header string, dst []vm.Value) (int, error) {
 		return 0, fmt.Errorf("user_agent input exceeds max size %d bytes", maxUserAgentInputBytes)
 	}
 	parsed := parseUserAgentCached(header)
-	ref, res := v.Objects.AllocMap(8)
-	res["isMobile"] = vm.BoolValue(parsed.isMobile)
-	res["isBot"] = vm.BoolValue(parsed.isBot)
-	res["os"] = vm.StringValue(parsed.os)
-	res["browser"] = vm.StringValue(parsed.browser)
-	res["browserVer"] = vm.StringValue(parsed.browserVer)
-	res["engine"] = vm.StringValue(parsed.engine)
-	res["engineVer"] = vm.StringValue(parsed.engineVer)
-	res["ua"] = vm.StringValue(parsed.ua)
+	ref := v.Objects.AllocSmallMap(8)
+	v.Objects.MapSet(ref, "isMobile", vm.BoolValue(parsed.isMobile))
+	v.Objects.MapSet(ref, "isBot", vm.BoolValue(parsed.isBot))
+	v.Objects.MapSet(ref, "os", vm.StringValue(parsed.os))
+	v.Objects.MapSet(ref, "browser", vm.StringValue(parsed.browser))
+	v.Objects.MapSet(ref, "browserVer", vm.StringValue(parsed.browserVer))
+	v.Objects.MapSet(ref, "engine", vm.StringValue(parsed.engine))
+	v.Objects.MapSet(ref, "engineVer", vm.StringValue(parsed.engineVer))
+	v.Objects.MapSet(ref, "ua", vm.StringValue(parsed.ua))
 	return one(dst, vm.MapRefValue(ref))
 }
 
@@ -743,9 +760,9 @@ func fastDQL(v *vm.VM, site *vm.CallSite, a []vm.Value, dst []vm.Value) (int, er
 		if view == nil {
 			return 0, errors.New("empty DQL view")
 		}
-		ref, m := v.Objects.AllocMap(2)
-		m[viewHandle] = vm.IntValue(int64(v.Objects.AllocExternal(view)))
-		m["status_code"] = vm.IntValue(int64(view.StatusCode))
+		ref := v.Objects.AllocSmallMap(2)
+		v.Objects.MapSet(ref, viewHandle, vm.IntValue(int64(v.Objects.AllocExternal(view))))
+		v.Objects.MapSet(ref, "status_code", vm.IntValue(int64(view.StatusCode)))
 		return one(dst, vm.MapRefValue(ref))
 	}
 
@@ -766,10 +783,10 @@ func fastDQL(v *vm.VM, site *vm.CallSite, a []vm.Value, dst []vm.Value) (int, er
 			r = maps.Clone(r)
 			r["series"] = rows
 		} else {
-			ref, m := v.Objects.AllocMap(2)
-			m[viewHandle] = vm.IntValue(int64(v.Objects.AllocExternal(view)))
+			ref := v.Objects.AllocSmallMap(2)
+			v.Objects.MapSet(ref, viewHandle, vm.IntValue(int64(v.Objects.AllocExternal(view))))
 			if sc, ok := r["status_code"]; ok {
-				m["status_code"] = v.Objects.FromAny(ast.DectDataType(sc))
+				v.Objects.MapSet(ref, "status_code", v.Objects.FromAny(ast.DectDataType(sc)))
 			}
 			return one(dst, vm.MapRefValue(ref))
 		}
@@ -830,5 +847,297 @@ func arbiterGrokRawToVM(raw string, kind grok.ValueKind) vm.Value {
 		return vm.BoolValue(grok.ParseBool(raw))
 	default:
 		return vm.StringValue(raw)
+	}
+}
+
+func skipArbiterJSONWS(s string, i int) int {
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func skipArbiterJSONString(s string, i int) (end int, hasEsc bool, ok bool) {
+	if i >= len(s) || s[i] != '"' {
+		return i, false, false
+	}
+	i++
+	for i < len(s) {
+		c := s[i]
+		if c == '"' {
+			return i + 1, hasEsc, true
+		}
+		if c == '\\' {
+			hasEsc = true
+			i += 2
+			continue
+		}
+		i++
+	}
+	return i, hasEsc, false
+}
+
+func parseJSONHex4(s string, i int) (rune, bool) {
+	if i+4 > len(s) {
+		return 0, false
+	}
+	var v rune
+	for j := 0; j < 4; j++ {
+		c := s[i+j]
+		var d rune
+		switch {
+		case c >= '0' && c <= '9':
+			d = rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = rune(c - 'a' + 10)
+		case c >= 'A' && c <= 'F':
+			d = rune(c - 'A' + 10)
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return v, true
+}
+
+// unescapeLoadJSONString decodes a quoted JSON string matching encoding/json and
+// goccy/go-json escape and UTF-16 surrogate semantics (lone surrogates emit
+// U+FFFD without consuming a following non-low-surrogate \uXXXX escape).
+func unescapeLoadJSONString(raw string) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return "", false
+	}
+	inner := raw[1 : len(raw)-1]
+	var stack [128]byte
+	var dst []byte
+	if len(inner) <= len(stack) {
+		dst = stack[:0]
+	} else {
+		dst = make([]byte, 0, len(inner))
+	}
+	for i := 0; i < len(inner); {
+		c := inner[i]
+		if c != '\\' {
+			dst = append(dst, c)
+			i++
+			continue
+		}
+		if i+1 >= len(inner) {
+			return "", false
+		}
+		switch inner[i+1] {
+		case '"', '\\', '/':
+			dst = append(dst, inner[i+1])
+			i += 2
+		case 'b':
+			dst = append(dst, '\b')
+			i += 2
+		case 'f':
+			dst = append(dst, '\f')
+			i += 2
+		case 'n':
+			dst = append(dst, '\n')
+			i += 2
+		case 'r':
+			dst = append(dst, '\r')
+			i += 2
+		case 't':
+			dst = append(dst, '\t')
+			i += 2
+		case 'u':
+			r, ok := parseJSONHex4(inner, i+2)
+			if !ok {
+				return "", false
+			}
+			i += 6
+			if r >= 0xD800 && r < 0xDC00 && i+6 <= len(inner) && inner[i] == '\\' && inner[i+1] == 'u' {
+				if lo, okLo := parseJSONHex4(inner, i+2); okLo && lo >= 0xDC00 && lo < 0xE000 {
+					r = ((r - 0xD800) << 10) | (lo - 0xDC00) + 0x10000
+					i += 6
+				}
+			}
+			dst = utf8.AppendRune(dst, r)
+		default:
+			return "", false
+		}
+	}
+	return string(dst), true
+}
+
+func unescapeArbiterJSONString(raw string, firstWins bool) (string, bool) {
+	if firstWins {
+		return gjson.Parse(raw).Str, true
+	}
+	return unescapeLoadJSONString(raw)
+}
+
+// parseArbiterJSONToVM parses a JSON document directly into VM ObjectStore
+// containers (AllocSmallMap + MapSet for objects) without intermediate Go
+// map[string]any / []any heap allocations.
+// When firstWins is true (gjson path), duplicate object keys preserve the
+// first occurrence and string escapes use gjson's decoder; when false
+// (load_json path), duplicate keys use last-wins and escaped strings decode
+// via goccy/go-json for exact Legacy parity.
+func parseArbiterJSONToVM(store *vm.ObjectStore, s string, firstWins bool) (vm.Value, bool) {
+	val, nextI, ok := parseArbiterJSONValToVM(store, s, 0, firstWins)
+	if !ok {
+		return vm.NilValue(), false
+	}
+	if skipArbiterJSONWS(s, nextI) != len(s) {
+		return vm.NilValue(), false
+	}
+	return val, true
+}
+
+func parseArbiterJSONValToVM(store *vm.ObjectStore, s string, i int, firstWins bool) (vm.Value, int, bool) {
+	i = skipArbiterJSONWS(s, i)
+	if i >= len(s) {
+		return vm.NilValue(), i, false
+	}
+	switch s[i] {
+	case '{':
+		i = skipArbiterJSONWS(s, i+1)
+		if i < len(s) && s[i] == '}' {
+			ref := store.AllocSmallMap(0)
+			return vm.MapRefValue(ref), i + 1, true
+		}
+		ref := store.AllocSmallMap(4)
+		for i < len(s) {
+			if s[i] != '"' {
+				return vm.NilValue(), i, false
+			}
+			kEndQuote, hasEsc, ok := skipArbiterJSONString(s, i)
+			if !ok {
+				return vm.NilValue(), i, false
+			}
+			var key string
+			if !hasEsc {
+				key = s[i+1 : kEndQuote-1]
+			} else {
+				var okU bool
+				key, okU = unescapeArbiterJSONString(s[i:kEndQuote], firstWins)
+				if !okU {
+					return vm.NilValue(), i, false
+				}
+			}
+			i = skipArbiterJSONWS(s, kEndQuote)
+			if i >= len(s) || s[i] != ':' {
+				return vm.NilValue(), i, false
+			}
+			val, nextI, ok := parseArbiterJSONValToVM(store, s, i+1, firstWins)
+			if !ok {
+				return vm.NilValue(), nextI, false
+			}
+			if firstWins {
+				if _, exists := store.MapGet(ref, key); !exists {
+					store.MapSet(ref, key, val)
+				}
+			} else {
+				store.MapSet(ref, key, val)
+			}
+			i = skipArbiterJSONWS(s, nextI)
+			if i >= len(s) {
+				return vm.NilValue(), i, false
+			}
+			if s[i] == '}' {
+				return vm.MapRefValue(ref), i + 1, true
+			}
+			if s[i] != ',' {
+				return vm.NilValue(), i, false
+			}
+			i = skipArbiterJSONWS(s, i+1)
+		}
+		return vm.NilValue(), i, false
+
+	case '[':
+		i = skipArbiterJSONWS(s, i+1)
+		if i < len(s) && s[i] == ']' {
+			ref, _ := store.AllocList(0)
+			return vm.ListRefValue(ref), i + 1, true
+		}
+		ref, list := store.AllocList(4)
+		for i < len(s) {
+			val, nextI, ok := parseArbiterJSONValToVM(store, s, i, firstWins)
+			if !ok {
+				return vm.NilValue(), nextI, false
+			}
+			list = append(list, val)
+			i = skipArbiterJSONWS(s, nextI)
+			if i >= len(s) {
+				return vm.NilValue(), i, false
+			}
+			if s[i] == ']' {
+				store.SetList(ref, list)
+				return vm.ListRefValue(ref), i + 1, true
+			}
+			if s[i] != ',' {
+				return vm.NilValue(), i, false
+			}
+			i = skipArbiterJSONWS(s, i+1)
+		}
+		return vm.NilValue(), i, false
+
+	case '"':
+		endQuote, hasEsc, ok := skipArbiterJSONString(s, i)
+		if !ok {
+			return vm.NilValue(), i, false
+		}
+		if !hasEsc {
+			return vm.StringValue(s[i+1 : endQuote-1]), endQuote, true
+		}
+		unesc, okU := unescapeArbiterJSONString(s[i:endQuote], firstWins)
+		if !okU {
+			return vm.NilValue(), i, false
+		}
+		return vm.StringValue(unesc), endQuote, true
+
+	case 't':
+		if i+4 <= len(s) && s[i:i+4] == "true" {
+			return vm.BoolValue(true), i + 4, true
+		}
+		return vm.NilValue(), i, false
+
+	case 'f':
+		if i+5 <= len(s) && s[i:i+5] == "false" {
+			return vm.BoolValue(false), i + 5, true
+		}
+		return vm.NilValue(), i, false
+
+	case 'n':
+		if i+4 <= len(s) && s[i:i+4] == "null" {
+			return vm.NilValue(), i + 4, true
+		}
+		return vm.NilValue(), i, false
+
+	default:
+		if (s[i] < '0' || s[i] > '9') && s[i] != '-' {
+			return vm.NilValue(), i, false
+		}
+		start := i
+		i++
+		for i < len(s) {
+			c := s[i]
+			if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
+				i++
+				continue
+			}
+			switch c {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				goto doneNum
+			default:
+				return vm.NilValue(), i, false
+			}
+		}
+	doneNum:
+		f, err := strconv.ParseFloat(s[start:i], 64)
+		if err != nil {
+			return vm.NilValue(), i, false
+		}
+		return vm.FloatValue(f), i, true
 	}
 }
