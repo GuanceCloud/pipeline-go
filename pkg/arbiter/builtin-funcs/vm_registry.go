@@ -68,6 +68,7 @@ func buildRegistry(fns map[string]*runtimev2.Fn) *vm.FunctionRegistry {
 				// inside raw calls. Direct calls use contiguous argument registers.
 				spec.RawInvoke = nil
 				spec.Invoke = fastInvoke
+				spec.NoLocalMutation = true
 				check := spec.Check
 				spec.Check = func(ctx *vm.CompileContext, e *ast.CallExpr) (any, error) {
 					data, err := check(ctx, e)

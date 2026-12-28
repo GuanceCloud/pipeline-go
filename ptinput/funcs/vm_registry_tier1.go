@@ -482,10 +482,11 @@ func walkRawJSONAllVM(v *vm.VM, raw string, includeKeys map[string]struct{}, key
 
 func specJSONAll() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "json_all",
-		MinArgs: 1,
-		MaxArgs: 3,
-		Effects: vm.EffectReadPoint | vm.EffectWritePoint,
+		Name:            "json_all",
+		MinArgs:         1,
+		MaxArgs:         3,
+		Effects:         vm.EffectReadPoint | vm.EffectWritePoint,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			normParams, srcIdx, err := normalizeDeprecatedArgsCopy(expr.Param, []string{
 				"input", "include_keys", "key_patterns",
@@ -614,10 +615,11 @@ func specJSONAll() vm.FunctionSpec {
 
 func specKVSplit() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "kv_split",
-		MinArgs: 1,
-		MaxArgs: 7,
-		Effects: vm.EffectReadPoint | vm.EffectWritePoint,
+		Name:            "kv_split",
+		MinArgs:         1,
+		MaxArgs:         7,
+		Effects:         vm.EffectReadPoint | vm.EffectWritePoint,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			normParams, srcIdx, err := normalizeDeprecatedArgsCopy(expr.Param, []string{
 				"key", "field_split_pattern", "value_split_pattern",
@@ -956,10 +958,11 @@ func specStrfmt() vm.FunctionSpec {
 
 func specURLParse() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "url_parse",
-		MinArgs: 1,
-		MaxArgs: 2,
-		Effects: vm.EffectReadPoint,
+		Name:            "url_parse",
+		MinArgs:         1,
+		MaxArgs:         2,
+		Effects:         vm.EffectReadPoint,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			normParams, srcIdx, err := normalizeDeprecatedArgsCopy(expr.Param, []string{
 				"key", "prefix",
@@ -1460,10 +1463,11 @@ func specDelete() vm.FunctionSpec {
 
 func specParseDate() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "parse_date",
-		MinArgs: 1,
-		MaxArgs: 11,
-		Effects: vm.EffectWritePoint,
+		Name:            "parse_date",
+		MinArgs:         1,
+		MaxArgs:         11,
+		Effects:         vm.EffectWritePoint,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			normParams, srcIdx, err := normalizeDeprecatedArgsCopy(expr.Param, []string{
 				"key", "yy", "MM", "dd", "hh", "mm", "ss", "ms", "us", "ns", "zone",
@@ -1573,10 +1577,11 @@ func specParseDate() vm.FunctionSpec {
 
 func specParseInt() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "parse_int",
-		MinArgs: 2,
-		MaxArgs: 2,
-		Effects: vm.EffectPure,
+		Name:            "parse_int",
+		MinArgs:         2,
+		MaxArgs:         2,
+		Effects:         vm.EffectPure,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			_, srcIdx, err := normalizeDeprecatedArgsCopy(expr.Param, []string{"val", "base"}, 2)
 			if err != nil {
@@ -1607,10 +1612,11 @@ func specParseInt() vm.FunctionSpec {
 
 func specFormatInt() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "format_int",
-		MinArgs: 2,
-		MaxArgs: 2,
-		Effects: vm.EffectPure,
+		Name:            "format_int",
+		MinArgs:         2,
+		MaxArgs:         2,
+		Effects:         vm.EffectPure,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			_, srcIdx, err := normalizeDeprecatedArgsCopy(expr.Param, []string{"val", "base"}, 2)
 			if err != nil {
@@ -1745,10 +1751,11 @@ func specDateTime() vm.FunctionSpec {
 
 func specTimestamp() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "timestamp",
-		MinArgs: 0,
-		MaxArgs: 1,
-		Effects: vm.EffectNonDet,
+		Name:            "timestamp",
+		MinArgs:         0,
+		MaxArgs:         1,
+		Effects:         vm.EffectNonDet,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			if _, _, err := normalizeDeprecatedArgsCopy(expr.Param, []string{"precision"}, 0); err != nil {
 				return nil, errchain.NewErr(ctx.ScriptName(), expr.NamePos, err.Error())
@@ -2329,10 +2336,11 @@ func specSliceString() vm.FunctionSpec {
 
 func specSample() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "sample",
-		MinArgs: 1,
-		MaxArgs: 1,
-		Effects: vm.EffectNonDet,
+		Name:            "sample",
+		MinArgs:         1,
+		MaxArgs:         1,
+		Effects:         vm.EffectNonDet,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			if len(expr.Param) != 1 {
 				return nil, errchain.NewErr(ctx.ScriptName(), expr.NamePos,
@@ -2367,10 +2375,11 @@ func specSample() vm.FunctionSpec {
 
 func specValueType() vm.FunctionSpec {
 	return vm.FunctionSpec{
-		Name:    "value_type",
-		MinArgs: 1,
-		MaxArgs: 1,
-		Effects: vm.EffectPure,
+		Name:            "value_type",
+		MinArgs:         1,
+		MaxArgs:         1,
+		Effects:         vm.EffectPure,
+		NoLocalMutation: true,
 		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
 			if _, _, err := normalizeDeprecatedArgsCopy(expr.Param, []string{"val"}, 1); err != nil {
 				return nil, errchain.NewErr(ctx.ScriptName(), expr.NamePos, err.Error())

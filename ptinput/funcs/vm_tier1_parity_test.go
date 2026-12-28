@@ -831,3 +831,62 @@ add_key(ks_count, len(ks))
 	sort.Strings(sPV)
 	assert.Equal(t, sLeg, sPV)
 }
+
+func TestPipelineVMNoLocalMutationRegistryAuditAndParity(t *testing.T) {
+	// Exact allowlist of Pipeline v1 Tier-1 Invoke builtins verified to NEVER call v.SetLocal.
+	// Builtins that support named-arg SetLocal (add_key, len, strlen, valid_json, vaild_json,
+	// pt_kvs_get/set/del/set_map/keys, load_json, strfmt, hash, append, pt_name, slice_string)
+	// and all RawInvoke / Tier-2 legacy builtins MUST keep NoLocalMutation == false.
+	wantTrue := map[string]bool{
+		"set_tag":    true,
+		"match":      true,
+		"cidr":       true,
+		"gjson":      true,
+		"geoip":      true,
+		"user_agent": true,
+		"json_all":   true,
+		"kv_split":   true,
+		"url_parse":  true,
+		"parse_date": true,
+		"parse_int":  true,
+		"format_int": true,
+		"timestamp":  true,
+		"sample":     true,
+		"value_type": true,
+	}
+
+	reg := DefaultPipelineVMRegistry()
+	for name := range FuncsMap {
+		spec, ok := reg.Lookup(name)
+		require.True(t, ok, name)
+		if wantTrue[name] {
+			assert.True(t, spec.NoLocalMutation, "Pipeline v1 builtin %q should have NoLocalMutation=true", name)
+			assert.NotNil(t, spec.Invoke, name)
+			assert.Nil(t, spec.RawInvoke, name)
+		} else {
+			assert.False(t, spec.NoLocalMutation, "Pipeline v1 builtin %q must keep NoLocalMutation=false", name)
+		}
+	}
+
+	// Verify loop with NoLocalMutation:true builtins (cidr, match, parse_int, format_int)
+	// AND SetLocal-capable builtins (len, add_key with named arg) both match Legacy 100%.
+	script := `
+a = 7
+b = 11
+sum = 0
+for i = 0; i < 6; i += 1 {
+    if cidr("10.1.2.3", "10.0.0.0/8") && match("^err", "error_42") {
+        n = parse_int("10", 16)
+        inv = a * b + 1
+        sum = sum + inv + n + i
+    }
+}
+s = "hello"
+ln = len(x = s)
+add_key(sum, sum)
+add_key(ln, ln)
+add_key(x_val, x)
+add_key(hex_sum, format_int(sum, 16))
+`
+	runParityCaseWithSchemaBind(t, script, nil, map[string]any{"message": "init"})
+}

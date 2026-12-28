@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -338,4 +339,117 @@ func TestVMRegistryOverride(t *testing.T) {
 		require.Equal(t, fmt.Sprint(val), out.String())
 	}
 	require.Equal(t, 2, cache.Len())
+}
+
+const cidrScoringWaveRule = `
+fn score_cidr(ip str, a int, b int, c int, d int, n int) -> int {
+    sum = 0
+    i = 0
+    while i < n {
+        ok = cidr(ip, "10.0.0.0/8")
+        inv = (a * b + c * d) * (a + b) - (c - d) * (a * 3 + b * 2)
+        if ok {
+            sum = sum + inv + i * 3 - 1
+        }
+        i = i + 1
+    }
+    return sum
+}
+res = score_cidr("10.1.2.3", 7, 11, 13, 17, 128)
+printf("%d", res)
+`
+
+const cidrScoringLegacyEquivRule = `
+ip = "10.1.2.3"
+a = 7
+b = 11
+c = 13
+d = 17
+n = 128
+sum = 0
+for i = 0; i < n; i += 1 {
+    ok = cidr(ip, "10.0.0.0/8")
+    inv = (a * b + c * d) * (a + b) - (c - d) * (a * 3 + b * 2)
+    if ok {
+        sum = sum + inv + i * 3 - 1
+    }
+}
+printf("%d", sum)
+`
+
+func TestVMNoLocalMutationScoringLoopSSA(t *testing.T) {
+	// 1. Audit Arbiter registry NoLocalMutation flags: all 40 Tier-1 Invoke builtins
+	//    must be true; all 4 Tier-2 RawInvoke builtins and custom overrides must be false.
+	reg := funcs.BuildArbiterVMRegistry(funcs.Funcs)
+	tier1Count := 0
+	tier2Count := 0
+	for name := range funcs.Funcs {
+		spec, ok := reg.Lookup(name)
+		require.True(t, ok, name)
+		if spec.Invoke != nil && spec.RawInvoke == nil {
+			require.True(t, spec.NoLocalMutation, "Arbiter Tier-1 builtin %q should have NoLocalMutation=true", name)
+			tier1Count++
+		} else {
+			require.False(t, spec.NoLocalMutation, "Arbiter Tier-2 builtin %q must keep NoLocalMutation=false", name)
+			tier2Count++
+		}
+	}
+	require.Equal(t, 40, tier1Count)
+	require.Equal(t, 4, tier2Count)
+
+	custom := maps.Clone(funcs.Funcs)
+	custom["cidr"] = &runtimev2.Fn{
+		CallCheck: funcs.FnCIDRCheck,
+		Call:      funcs.FnCIDR,
+	}
+	customReg := funcs.BuildArbiterVMRegistry(custom)
+	customSpec, ok := customReg.Lookup("cidr")
+	require.True(t, ok)
+	require.False(t, customSpec.NoLocalMutation, "caller-overridden builtin must keep NoLocalMutation=false")
+
+	// 2. Verify cidr() inside a while i < n scoring loop unlocks LICM, CMP_LT_INT_JF,
+	//    ADD_INT, MUL_INT, and eliminates return CHECK_TYPE with zero clobber barriers.
+	compiled, err := Compile("cidr_score.p", cidrScoringWaveRule, WithEngineVM(), WithWave1())
+	require.NoError(t, err)
+	prog := compiled.script.Program
+	require.NotNil(t, prog)
+
+	ssaText := prog.DisassembleSSA()
+	disasm := prog.Disassemble()
+	fn1Idx := strings.Index(ssaText, `ssa fn #1 "score_cidr"`)
+	require.GreaterOrEqual(t, fn1Idx, 0, "missing score_cidr in SSA dump:\n%s", ssaText)
+	fn1SSA := ssaText[fn1Idx:]
+	require.NotContains(t, fn1SSA, "; clob=[", "cidr() must not emit local ClobDefs:\n%s", fn1SSA)
+	require.Contains(t, fn1SSA, "LICM(", "expected LICM pass on score_cidr:\n%s", fn1SSA)
+	require.Contains(t, disasm, "CMP_LT_INT_JF", "expected CMP_LT_INT_JF:\n%s", disasm)
+	require.Contains(t, disasm, "ADD_INT", "expected ADD_INT:\n%s", disasm)
+	require.Contains(t, disasm, "MUL_INT", "expected MUL_INT:\n%s", disasm)
+
+	// 3. Exact 0-diff parity between Wave 1 VM scoring loop, Legacy-syntax VM, and Legacy AST engine.
+	legOut := observe(cidrScoringLegacyEquivRule, WithEngineLegacy())
+	require.Empty(t, legOut.CompileErr+legOut.RunErr)
+	vmLegacySyntaxOut := compareEngines(t, cidrScoringLegacyEquivRule)
+	require.Equal(t, legOut, vmLegacySyntaxOut)
+
+	var waveBuf bytes.Buffer
+	require.NoError(t, compiled.Run(WithStdout(&waveBuf)))
+	require.Equal(t, legOut.Stdout, waveBuf.String())
+
+	// 4. Container-mutating NoLocalMutation builtin (delete) inside loop preserves Legacy/VM parity.
+	deleteLoopRule := `
+m = {"a": 10, "b": 20, "c": 30}
+keys = ["a", "b", "c"]
+sum = 0
+for i = 0; i < 3; i += 1 {
+    k = keys[i]
+    if cidr("10.1.2.3", "10.0.0.0/8") {
+        sum = sum + len(m) * 100 + m[k]
+        delete(m, k)
+    }
+}
+printf("%d:%d", sum, len(m))
+`
+	delOut := compareEngines(t, deleteLoopRule)
+	require.Empty(t, delOut.CompileErr+delOut.RunErr)
+	require.Equal(t, "660:0", delOut.Stdout)
 }
