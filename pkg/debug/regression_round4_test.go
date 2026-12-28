@@ -284,10 +284,10 @@ func TestRound4_Bug5_JSONNumberMemoAndNoDeepTruncationMemoPollution(t *testing.T
 	})
 }
 
-// Round-4 Bug #6: MCP Arbiter setopt must check injected POptions context BEFORE
+// Round-4 Bug #6: Engine Arbiter setopt must check injected POptions context BEFORE
 // argument type validation, matching arbfuncs.FnSetopt and Legacy.
-func TestRound4_Bug6_MCPSetoptChecksContextBeforeArgTypes(t *testing.T) {
-	opts := FullMCPServerOptions(FullMCPOptions{})
+func TestRound4_Bug6_EngineSetoptChecksContextBeforeArgTypes(t *testing.T) {
+	opts := FullInspectOptions(FullEngineOptions{})
 	reg := opts.RegistryForProfile(vm.ProfileArbiterV2)
 
 	script := `x = "bad"

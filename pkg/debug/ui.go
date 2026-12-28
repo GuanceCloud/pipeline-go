@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/GuanceCloud/platypus/pkg/mcp"
+	"github.com/GuanceCloud/platypus/pkg/inspect"
 	"github.com/GuanceCloud/platypus/pkg/parser"
 	"github.com/GuanceCloud/platypus/pkg/playground"
 	"github.com/GuanceCloud/platypus/pkg/vm"
@@ -38,7 +38,7 @@ type PlaygroundOptions struct {
 }
 
 // FullPlaygroundServer wraps platypus/pkg/playground.Server with pipeline-go's
-// full 120-builtin MCP engine, real Grok NFA audit (manager.CopyDefalutPatterns()),
+// full 120-builtin inspect.Engine, real Grok NFA audit (manager.CopyDefalutPatterns()),
 // and additional /api/builtins and /api/debug/* inspection & debugging endpoints
 // without duplicating embedded frontend assets.
 type FullPlaygroundServer struct {
@@ -50,7 +50,7 @@ type FullPlaygroundServer struct {
 	defaultSteps  int
 	maxSteps      int
 	base          *playground.Server
-	engine        *mcp.Engine
+	engine        *inspect.Engine
 	handler       http.Handler
 }
 
@@ -85,7 +85,7 @@ func NewFullPlaygroundServer(opts PlaygroundOptions) (*FullPlaygroundServer, err
 		maxSteps = defSteps
 	}
 
-	mcpOpts := FullMCPServerOptions(FullMCPOptions{
+	engineOpts := FullInspectOptions(FullEngineOptions{
 		DefaultFuel:          defFuel,
 		MaxStringBytes:       defMaxStr,
 		DefaultMaxSteps:      defSteps,
@@ -101,7 +101,7 @@ func NewFullPlaygroundServer(opts PlaygroundOptions) (*FullPlaygroundServer, err
 		Addr:             opts.Addr,
 		AllowNonLoopback: opts.AllowNonLoopback,
 		MaxBodyBytes:     opts.MaxBodyBytes,
-		ServerOptions:    mcpOpts,
+		EngineOptions:    engineOpts,
 		Presets:          presets,
 	})
 	if err != nil {
@@ -117,7 +117,7 @@ func NewFullPlaygroundServer(opts PlaygroundOptions) (*FullPlaygroundServer, err
 		defaultSteps:  defSteps,
 		maxSteps:      maxSteps,
 		base:          base,
-		engine:        mcp.NewEngine(mcpOpts),
+		engine:        inspect.NewEngine(engineOpts),
 	}
 	s.handler = s.buildHandler()
 	return s, nil
@@ -229,7 +229,7 @@ func (s *FullPlaygroundServer) handleCheck(w http.ResponseWriter, r *http.Reques
 		writePlaygroundJSONError(w, status, err.Error())
 		return
 	}
-	var req mcp.CheckRequest
+	var req inspect.CheckRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		writePlaygroundJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request: %v", err))
 		return
@@ -241,21 +241,21 @@ func (s *FullPlaygroundServer) handleCheck(w http.ResponseWriter, r *http.Reques
 		grokEntries, grokSafety = auditScriptGrokWithSafety(scriptNameOrDefault(req.Name), stmts, nil)
 	}
 	if len(grokSafety) > 0 {
-		diags := make([]mcp.Diagnostic, 0, len(grokSafety))
+		diags := make([]inspect.Diagnostic, 0, len(grokSafety))
 		for _, d := range grokSafety {
-			diags = append(diags, mcp.Diagnostic{Line: d.Line, Col: d.Col, Message: d.Message, Source: d.Source})
+			diags = append(diags, inspect.Diagnostic{Line: d.Line, Col: d.Col, Message: d.Message, Source: d.Source})
 		}
-		writePlaygroundJSON(w, http.StatusOK, mcp.CheckResult{
+		writePlaygroundJSON(w, http.StatusOK, inspect.CheckResult{
 			OK:           false,
 			Profile:      req.Profile,
 			Diagnostics:  diags,
-			GrokAnalyses: toMCPGrokAnalyses(grokEntries),
+			GrokAnalyses: toInspectGrokAnalyses(grokEntries),
 		})
 		return
 	}
 	res := s.engine.Check(req)
 	if len(grokEntries) > 0 {
-		res.GrokAnalyses = toMCPGrokAnalyses(grokEntries)
+		res.GrokAnalyses = toInspectGrokAnalyses(grokEntries)
 	}
 	writePlaygroundJSON(w, http.StatusOK, res)
 }
@@ -270,7 +270,7 @@ func (s *FullPlaygroundServer) handleRun(w http.ResponseWriter, r *http.Request)
 		writePlaygroundJSONError(w, status, err.Error())
 		return
 	}
-	var req mcp.RunTraceRequest
+	var req inspect.RunTraceRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		writePlaygroundJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request: %v", err))
 		return
@@ -282,11 +282,11 @@ func (s *FullPlaygroundServer) handleRun(w http.ResponseWriter, r *http.Request)
 		grokEntries, grokSafety = auditScriptGrokWithSafety(scriptNameOrDefault(req.Name), stmts, nil)
 	}
 	if len(grokSafety) > 0 {
-		writePlaygroundJSON(w, http.StatusOK, mcp.RunTraceResult{
+		writePlaygroundJSON(w, http.StatusOK, inspect.RunTraceResult{
 			OK:           false,
 			Profile:      req.Profile,
 			Error:        grokSafety[0].Message,
-			GrokAnalyses: toMCPGrokAnalyses(grokEntries),
+			GrokAnalyses: toInspectGrokAnalyses(grokEntries),
 		})
 		return
 	}
@@ -296,7 +296,7 @@ func (s *FullPlaygroundServer) handleRun(w http.ResponseWriter, r *http.Request)
 	req.IncludeSSA = true
 	res := s.engine.RunTrace(req)
 	if len(grokEntries) > 0 {
-		res.GrokAnalyses = toMCPGrokAnalyses(grokEntries)
+		res.GrokAnalyses = toInspectGrokAnalyses(grokEntries)
 	}
 	writePlaygroundJSON(w, http.StatusOK, res)
 }
@@ -307,7 +307,7 @@ func (s *FullPlaygroundServer) handleBuiltins(w http.ResponseWriter, r *http.Req
 		return
 	}
 	q := r.URL.Query()
-	res := s.engine.ListBuiltins(mcp.ListBuiltinsRequest{
+	res := s.engine.ListBuiltins(inspect.ListBuiltinsRequest{
 		Profile: q.Get("profile"),
 		Filter:  q.Get("filter"),
 	})

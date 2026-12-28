@@ -6,9 +6,7 @@
 package debug
 
 import (
-	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -17,103 +15,30 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/GuanceCloud/platypus/pkg/mcp"
+	"github.com/GuanceCloud/platypus/pkg/inspect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func callMCPRPC(t *testing.T, srv *mcp.Server, req map[string]any) mcp.RPCResponse {
+func mustMarshalRaw(t *testing.T, v any) json.RawMessage {
 	t.Helper()
-	raw, err := json.Marshal(req)
+	raw, err := json.Marshal(v)
 	require.NoError(t, err)
-	raw = append(raw, '\n')
-
-	var out bytes.Buffer
-	err = srv.Serve(context.Background(), bytes.NewReader(raw), &out)
-	require.NoError(t, err)
-
-	var resp mcp.RPCResponse
-	require.NoError(t, json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp), "raw=%s", out.String())
-	return resp
+	return json.RawMessage(raw)
 }
 
-func decodeToolPayload[T any](t *testing.T, resp mcp.RPCResponse) (T, bool) {
-	t.Helper()
-	require.Nil(t, resp.Error, "unexpected RPC error: %+v", resp.Error)
-	rawRes, err := json.Marshal(resp.Result)
-	require.NoError(t, err)
+func TestFullEngine_ListBuiltins120(t *testing.T) {
+	eng := NewFullEngine(FullEngineOptions{})
 
-	var toolRes mcp.ToolCallResult
-	require.NoError(t, json.Unmarshal(rawRes, &toolRes))
-	require.NotEmpty(t, toolRes.Content)
-
-	var payload T
-	require.NoError(t, json.Unmarshal([]byte(toolRes.Content[0].Text), &payload), "text=%s", toolRes.Content[0].Text)
-	return payload, toolRes.IsError
-}
-
-func TestFullMCPServer_ListBuiltins120AndToolsList(t *testing.T) {
-	srv := NewFullMCPServer(FullMCPOptions{})
-
-	// 1. initialize
-	initResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "initialize",
-		"params":  map[string]any{"protocolVersion": mcp.ProtocolVersion},
-	})
-	require.Nil(t, initResp.Error)
-
-	// 2. tools/list
-	listResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      2,
-		"method":  "tools/list",
-	})
-	require.Nil(t, listResp.Error)
-	rawList, err := json.Marshal(listResp.Result)
-	require.NoError(t, err)
-	var toolsList mcp.ToolsListResult
-	require.NoError(t, json.Unmarshal(rawList, &toolsList))
-	toolNames := make([]string, 0, len(toolsList.Tools))
-	for _, tl := range toolsList.Tools {
-		toolNames = append(toolNames, tl.Name)
-	}
-	assert.Contains(t, toolNames, "platypus_check")
-	assert.Contains(t, toolNames, "platypus_run_trace")
-	assert.Contains(t, toolNames, "platypus_disasm")
-	assert.Contains(t, toolNames, "platypus_list_builtins")
-	assert.Contains(t, toolNames, "platypus_oracle_diff")
-	assert.Contains(t, toolNames, "grok_check")
-
-	// 3. platypus_list_builtins (all profiles -> >= 120)
-	allResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      3,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name":      "platypus_list_builtins",
-			"arguments": map[string]any{},
-		},
-	})
-	allBuiltins, isErr := decodeToolPayload[mcp.ListBuiltinsResult](t, allResp)
-	assert.False(t, isErr)
+	// 1. All profiles -> >= 120
+	allBuiltins := eng.ListBuiltins(inspect.ListBuiltinsRequest{})
 	assert.GreaterOrEqual(t, allBuiltins.Count, 120, "expected >= 120 total builtins across Pipeline & Arbiter")
 	assert.Equal(t, allBuiltins.Count, len(allBuiltins.Builtins))
 
-	// Pipeline profile -> 76 builtins
-	pipeResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      4,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name":      "platypus_list_builtins",
-			"arguments": map[string]any{"profile": "pipeline"},
-		},
-	})
-	pipeBuiltins, _ := decodeToolPayload[mcp.ListBuiltinsResult](t, pipeResp)
+	// 2. Pipeline profile -> 76 builtins
+	pipeBuiltins := eng.ListBuiltins(inspect.ListBuiltinsRequest{Profile: "pipeline"})
 	assert.Equal(t, 76, pipeBuiltins.Count)
-	pipeSet := map[string]mcp.BuiltinDoc{}
+	pipeSet := map[string]inspect.BuiltinDoc{}
 	for _, b := range pipeBuiltins.Builtins {
 		assert.Equal(t, "pipeline", b.Profile)
 		assert.NotEmpty(t, b.Signature, "empty signature for pipeline builtin %s", b.Name)
@@ -126,19 +51,10 @@ func TestFullMCPServer_ListBuiltins120AndToolsList(t *testing.T) {
 	assert.Contains(t, pipeSet, "pt_kvs_set")
 	assert.Contains(t, pipeSet, "query_refer_table")
 
-	// Arbiter profile -> 44 builtins
-	arbResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      5,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name":      "platypus_list_builtins",
-			"arguments": map[string]any{"profile": "arbiter"},
-		},
-	})
-	arbBuiltins, _ := decodeToolPayload[mcp.ListBuiltinsResult](t, arbResp)
+	// 3. Arbiter profile -> 44 builtins
+	arbBuiltins := eng.ListBuiltins(inspect.ListBuiltinsRequest{Profile: "arbiter"})
 	assert.Equal(t, 44, arbBuiltins.Count)
-	arbSet := map[string]mcp.BuiltinDoc{}
+	arbSet := map[string]inspect.BuiltinDoc{}
 	for _, b := range arbBuiltins.Builtins {
 		assert.Equal(t, "arbiter", b.Profile)
 		assert.NotEmpty(t, b.Signature, "empty signature for arbiter builtin %s", b.Name)
@@ -152,8 +68,8 @@ func TestFullMCPServer_ListBuiltins120AndToolsList(t *testing.T) {
 	assert.Contains(t, arbSet, "push_log")
 }
 
-func TestFullMCPServer_CheckRunTraceOracle_RealPipelineAndArbiter(t *testing.T) {
-	srv := NewFullMCPServer(FullMCPOptions{})
+func TestFullEngine_CheckRunTraceOracle_RealPipelineAndArbiter(t *testing.T) {
+	eng := NewFullEngine(FullEngineOptions{})
 
 	// --- Pipeline: grok + user_agent + kv_split + set_tag + drop_key ---
 	pipeScript := `if grok(_, "^%{IPV4:client_ip} %{WORD:method} %{INT:status:int}$") {
@@ -163,48 +79,28 @@ user_agent(ua, prefix="ua_")
 kv_split(attrs, include_keys=["env", "region"])
 drop_key(tmp)
 `
-	pipeCheckResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      10,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "platypus_check",
-			"arguments": map[string]any{
-				"profile": "pipeline",
-				"script":  pipeScript,
-			},
-		},
+	pipeCheck := eng.Check(inspect.CheckRequest{
+		Profile: "pipeline",
+		Script:  pipeScript,
 	})
-	pipeCheck, isErr := decodeToolPayload[mcp.CheckResult](t, pipeCheckResp)
-	assert.False(t, isErr)
 	require.True(t, pipeCheck.OK, "diagnostics: %+v", pipeCheck.Diagnostics)
 
-	pipeRunResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      11,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "platypus_run_trace",
-			"arguments": map[string]any{
-				"profile": "pipeline",
-				"script":  pipeScript,
-				"input": map[string]any{
-					"message": "198.51.100.7 GET 200",
-					"ua":      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-					"attrs":   "env=prod region=eu-west-1 secret=ignored",
-					"tmp":     "remove-me",
-				},
-				"include_disasm": true,
-				"include_ssa":    true,
-			},
-		},
+	pipeRun := eng.RunTrace(inspect.RunTraceRequest{
+		Profile: "pipeline",
+		Script:  pipeScript,
+		Input: mustMarshalRaw(t, map[string]any{
+			"message": "198.51.100.7 GET 200",
+			"ua":      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+			"attrs":   "env=prod region=eu-west-1 secret=ignored",
+			"tmp":     "remove-me",
+		}),
+		IncludeDisasm: true,
+		IncludeSSA:    true,
 	})
-	pipeRun, isErr := decodeToolPayload[mcp.RunTraceResult](t, pipeRunResp)
-	assert.False(t, isErr)
 	require.True(t, pipeRun.OK, "err=%s", pipeRun.Error)
 	assert.Equal(t, "198.51.100.7", pipeRun.Output["client_ip"])
 	assert.Equal(t, "GET", pipeRun.Output["method"])
-	assert.Equal(t, float64(200), pipeRun.Output["status"])
+	assert.Equal(t, int64(200), pipeRun.Output["status"])
 	assert.Equal(t, "Chrome", pipeRun.Output["ua_browser"])
 	assert.Equal(t, "prod", pipeRun.Output["env"])
 	assert.Equal(t, "eu-west-1", pipeRun.Output["region"])
@@ -216,28 +112,18 @@ drop_key(tmp)
 	assert.NotEmpty(t, pipeRun.SSAIR)
 
 	// Oracle diff (Legacy vs VM) on real Pipeline builtins -> 0 mismatches!
-	pipeOracleResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      12,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "platypus_oracle_diff",
-			"arguments": map[string]any{
-				"profile": "pipeline",
-				"script":  pipeScript,
-				"inputs": []map[string]any{
-					{
-						"message": "198.51.100.7 GET 200",
-						"ua":      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-						"attrs":   "env=prod region=eu-west-1",
-						"tmp":     "bye",
-					},
-				},
-			},
+	pipeOracle := eng.OracleDiff(inspect.OracleDiffRequest{
+		Profile: "pipeline",
+		Script:  pipeScript,
+		Inputs: []json.RawMessage{
+			mustMarshalRaw(t, map[string]any{
+				"message": "198.51.100.7 GET 200",
+				"ua":      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+				"attrs":   "env=prod region=eu-west-1",
+				"tmp":     "bye",
+			}),
 		},
 	})
-	pipeOracle, isErr := decodeToolPayload[mcp.OracleDiffResult](t, pipeOracleResp)
-	assert.False(t, isErr)
 	require.True(t, pipeOracle.OK, "err=%s", pipeOracle.Error)
 	assert.Equal(t, 1, pipeOracle.Matches)
 	assert.Equal(t, 0, pipeOracle.Mismatches, "cases: %+v", pipeOracle.Cases)
@@ -256,20 +142,10 @@ if len(ips) > 0 && len(ips[0]) > 0 {
     }
 }
 `
-	arbCheckResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      20,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "platypus_check",
-			"arguments": map[string]any{
-				"profile": "arbiter",
-				"script":  arbScript,
-			},
-		},
+	arbCheck := eng.Check(inspect.CheckRequest{
+		Profile: "arbiter",
+		Script:  arbScript,
 	})
-	arbCheck, isErr := decodeToolPayload[mcp.CheckResult](t, arbCheckResp)
-	assert.False(t, isErr)
 	require.True(t, arbCheck.OK, "diagnostics: %+v", arbCheck.Diagnostics)
 
 	arbInput := map[string]any{
@@ -290,58 +166,32 @@ if len(ips) > 0 && len(ips[0]) > 0 {
 		},
 	}
 
-	arbRunResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      21,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "platypus_run_trace",
-			"arguments": map[string]any{
-				"profile": "arbiter",
-				"script":  arbScript,
-				"input":   arbInput,
-			},
-		},
+	arbRun := eng.RunTrace(inspect.RunTraceRequest{
+		Profile: "arbiter",
+		Script:  arbScript,
+		Input:   mustMarshalRaw(t, arbInput),
 	})
-	arbRun, isErr := decodeToolPayload[mcp.RunTraceResult](t, arbRunResp)
-	assert.False(t, isErr)
 	require.True(t, arbRun.OK, "err=%s", arbRun.Error)
 	require.Len(t, arbRun.Triggers, 1)
 	assert.Equal(t, "high", arbRun.Triggers[0]["status"])
-	assert.Equal(t, float64(12), arbRun.Triggers[0]["result"])
+	assert.Equal(t, int64(12), arbRun.Triggers[0]["result"])
 	assert.Equal(t, []string{"detected ip=203.0.113.99 cnt=12"}, arbRun.Stdout)
 	assert.NotEmpty(t, arbRun.Output["push_logs"])
 
 	// Arbiter Oracle diff (Legacy vs VM) -> 0 mismatches!
-	arbOracleResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      22,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "platypus_oracle_diff",
-			"arguments": map[string]any{
-				"profile": "arbiter",
-				"script":  arbScript,
-				"inputs":  []map[string]any{arbInput},
-			},
-		},
+	arbOracle := eng.OracleDiff(inspect.OracleDiffRequest{
+		Profile: "arbiter",
+		Script:  arbScript,
+		Inputs:  []json.RawMessage{mustMarshalRaw(t, arbInput)},
 	})
-	arbOracle, isErr := decodeToolPayload[mcp.OracleDiffResult](t, arbOracleResp)
-	assert.False(t, isErr)
 	require.True(t, arbOracle.OK, "err=%s", arbOracle.Error)
 	assert.Equal(t, 1, arbOracle.Matches)
 	assert.Equal(t, 0, arbOracle.Mismatches, "cases: %+v", arbOracle.Cases)
 
-	// --- MCP Wave 1 user fn nested inside builtins + cycle safety + disasm + grok_check ---
-	wavePipeResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      30,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "platypus_run_trace",
-			"arguments": map[string]any{
-				"profile": "pipeline",
-				"script": `fn tag_val(x str) -> str {
+	// --- Wave 1 user fn nested inside builtins + cycle safety + disasm + grok_check ---
+	wavePipe := eng.RunTrace(inspect.RunTraceRequest{
+		Profile: "pipeline",
+		Script: `fn tag_val(x str) -> str {
     return "svc-" + x
 }
 cyc = {}
@@ -349,49 +199,25 @@ cyc["self"] = cyc
 svc = name ?? "default"
 add_key(tagged, tag_val(svc))
 `,
-				"input": map[string]any{"name": "billing"},
-			},
-		},
+		Input: mustMarshalRaw(t, map[string]any{"name": "billing"}),
 	})
-	wavePipe, isErr := decodeToolPayload[mcp.RunTraceResult](t, wavePipeResp)
-	assert.False(t, isErr)
 	require.True(t, wavePipe.OK, "err=%s", wavePipe.Error)
 	assert.Equal(t, "svc-billing", wavePipe.Output["tagged"])
 
-	disasmResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      31,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "platypus_disasm",
-			"arguments": map[string]any{
-				"profile":     "arbiter",
-				"script":      `x = 1 + 2; if cidr("10.0.0.1", "10.0.0.0/8") { trigger(result=x, status="info") }`,
-				"include_ssa": true,
-			},
-		},
+	disasmRes := eng.Disasm(inspect.DisasmRequest{
+		Profile:    "arbiter",
+		Script:     `x = 1 + 2; if cidr("10.0.0.1", "10.0.0.0/8") { trigger(result=x, status="info") }`,
+		IncludeSSA: true,
 	})
-	disasmRes, isErr := decodeToolPayload[mcp.DisasmResult](t, disasmResp)
-	assert.False(t, isErr)
 	require.True(t, disasmRes.OK)
 	assert.NotEmpty(t, disasmRes.NoOpt)
 	assert.NotEmpty(t, disasmRes.Opt)
 	assert.NotEmpty(t, disasmRes.SSAIR)
 
-	grokResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      32,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "grok_check",
-			"arguments": map[string]any{
-				"pattern": "^%{IPV4:ip} %{INT:code:int}$",
-				"samples": []string{"192.0.2.10 200", "invalid"},
-			},
-		},
+	grokRes := eng.GrokCheck(inspect.GrokCheckRequest{
+		Pattern: "^%{IPV4:ip} %{INT:code:int}$",
+		Samples: []string{"192.0.2.10 200", "invalid"},
 	})
-	grokRes, isErr := decodeToolPayload[mcp.GrokAnalysis](t, grokResp)
-	assert.False(t, isErr)
 	require.True(t, grokRes.Valid)
 	assert.Equal(t, "low", grokRes.Risk)
 	require.Len(t, grokRes.SampleResults, 2)
@@ -427,7 +253,7 @@ func TestFullPlaygroundServer_EndpointsAndPresets(t *testing.T) {
 	// 2. /api/builtins returns all 120 builtins.
 	resp, err := http.Get(ts.URL + "/api/builtins")
 	require.NoError(t, err)
-	var bList mcp.ListBuiltinsResult
+	var bList inspect.ListBuiltinsResult
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&bList))
 	_ = resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
@@ -459,7 +285,7 @@ func TestFullPlaygroundServer_EndpointsAndPresets(t *testing.T) {
 			})
 			cResp, err := http.Post(ts.URL+"/api/check", "application/json", bytes.NewReader(checkBody))
 			require.NoError(t, err)
-			var checkRes mcp.CheckResult
+			var checkRes inspect.CheckResult
 			require.NoError(t, json.NewDecoder(cResp.Body).Decode(&checkRes))
 			_ = cResp.Body.Close()
 
@@ -478,7 +304,7 @@ func TestFullPlaygroundServer_EndpointsAndPresets(t *testing.T) {
 			})
 			rResp, err := http.Post(ts.URL+"/api/run", "application/json", bytes.NewReader(runBody))
 			require.NoError(t, err)
-			var runRes mcp.RunTraceResult
+			var runRes inspect.RunTraceResult
 			require.NoError(t, json.NewDecoder(rResp.Body).Decode(&runRes))
 			_ = rResp.Body.Close()
 			require.True(t, runRes.OK, "preset %s failed run: %s", p.ID, runRes.Error)
@@ -533,7 +359,7 @@ func TestFullPlaygroundServer_EndpointsAndPresets(t *testing.T) {
 }
 
 func TestDebugAPIs_ConcurrentRaceSafety(t *testing.T) {
-	srv := NewFullMCPServer(FullMCPOptions{})
+	eng := NewFullEngine(FullEngineOptions{})
 	pgSrv, err := NewFullPlaygroundServer(PlaygroundOptions{})
 	require.NoError(t, err)
 	ts := httptest.NewServer(pgSrv.Handler())
@@ -585,25 +411,9 @@ if ok && cidr(m["ip"], "10.0.0.0/8") { trigger(result=1, status="low") }`,
 					assert.True(t, ar.LegacyCompare.ParityOK)
 				}
 
-				// 4. MCP Server concurrent RPC over stdio pipe
-				prIn, pwIn := io.Pipe()
-				prOut, pwOut := io.Pipe()
-				go func() {
-					_, _ = pwIn.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"platypus_list_builtins","arguments":{}}}` + "\n"))
-					_ = pwIn.Close()
-				}()
-				go func() {
-					_ = srv.Serve(context.Background(), prIn, pwOut)
-					_ = pwOut.Close()
-				}()
-				line, readErr := bufio.NewReader(prOut).ReadBytes('\n')
-				assert.NoError(t, readErr)
-				var rpcResp mcp.RPCResponse
-				if assert.NoError(t, json.Unmarshal(bytes.TrimSpace(line), &rpcResp)) {
-					assert.Nil(t, rpcResp.Error)
-					assert.Contains(t, string(line), `\"count\": 120`)
-				}
-				_, _ = io.Copy(io.Discard, prOut)
+				// 4. FullEngine concurrent calls
+				bi := eng.ListBuiltins(inspect.ListBuiltinsRequest{})
+				assert.Equal(t, 120, bi.Count)
 
 				// 5. Playground HTTP concurrent check
 				hResp, hErr := http.Post(ts.URL+"/api/check", "application/json", strings.NewReader(`{"profile":"pipeline","script":"add_key(a, 1)"}`))

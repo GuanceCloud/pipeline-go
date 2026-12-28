@@ -5,7 +5,7 @@
 
 // Package debug provides opt-in, on-demand static inspection, Grok NFA auditing,
 // sandboxed execution debugging/profiling/tracing, Legacy-vs-VM and A/B script
-// comparison, and full 120-builtin MCP & Web Playground wiring for Guance Cloud
+// comparison, and full 120-builtin Engine & Web Playground wiring for Guance Cloud
 // Pipeline and Arbiter scripts.
 //
 // Everything in this package is strictly opt-in and imposes zero overhead on
@@ -29,7 +29,7 @@ import (
 	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
 	"github.com/GuanceCloud/pipeline-go/ptinput/refertable"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
-	"github.com/GuanceCloud/platypus/pkg/mcp"
+	"github.com/GuanceCloud/platypus/pkg/inspect"
 	"github.com/GuanceCloud/platypus/pkg/parser"
 	"github.com/GuanceCloud/platypus/pkg/vm"
 )
@@ -67,12 +67,12 @@ const (
 	maxBatchCompareCases = 128
 )
 
-// FieldDiff, FieldEntry, and FieldChange alias platypus/pkg/mcp's JSON diff
-// types so debug API responses and MCP/Playground responses share one schema.
+// FieldDiff, FieldEntry, and FieldChange alias platypus/pkg/inspect's JSON diff
+// types so debug API responses and Engine/Playground responses share one schema.
 type (
-	FieldDiff   = mcp.FieldDiff
-	FieldEntry  = mcp.FieldEntry
-	FieldChange = mcp.FieldChange
+	FieldDiff   = inspect.FieldDiff
+	FieldEntry  = inspect.FieldEntry
+	FieldChange = inspect.FieldChange
 )
 
 // Diagnostic describes a syntax or compile-time error with 1-based source coordinates.

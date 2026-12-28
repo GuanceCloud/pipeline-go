@@ -316,9 +316,9 @@ var (
 )
 
 // Round-3 Bug #7: Typed-nil injected Arbiter clients in PrivateV2 must return clean
-// errors without panicking in MCP Arbiter VM wrappers.
-func TestRound3_Bug7_MCPArbiterTypedNilInjectedClientsNoPanic(t *testing.T) {
-	opts := FullMCPServerOptions(FullMCPOptions{})
+// errors without panicking in Engine Arbiter VM wrappers.
+func TestRound3_Bug7_EngineArbiterTypedNilInjectedClientsNoPanic(t *testing.T) {
+	opts := FullInspectOptions(FullEngineOptions{})
 	reg := opts.RegistryForProfile(vm.ProfileArbiterV2)
 
 	cases := []struct {

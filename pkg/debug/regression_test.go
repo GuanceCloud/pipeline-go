@@ -15,14 +15,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/GuanceCloud/platypus/pkg/mcp"
+	"github.com/GuanceCloud/platypus/pkg/inspect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// Defect #1: Wave 1 expressions (??, f()[0], fn default args) inside MCP & Playground builtin arguments.
-func TestRegression_Defect1_Wave1ExprsInMCPAndPlaygroundBuiltins(t *testing.T) {
-	srv := NewFullMCPServer(FullMCPOptions{})
+// Defect #1: Wave 1 expressions (??, f()[0], fn default args) inside FullEngine & Playground builtin arguments.
+func TestRegression_Defect1_Wave1ExprsInEngineAndPlaygroundBuiltins(t *testing.T) {
+	eng := NewFullEngine(FullEngineOptions{})
 	pgSrv, err := NewFullPlaygroundServer(PlaygroundOptions{})
 	require.NoError(t, err)
 	ts := httptest.NewServer(pgSrv.Handler())
@@ -42,29 +42,19 @@ set_tag(env, env_v)
 strfmt(summary, "%s:%d", label("svc"), get_arr()[0])
 pt_kvs_set("fallback_key", missing ?? "fb_val")
 `
-	// Via MCP server
-	mcpPipeResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      101,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "platypus_run_trace",
-			"arguments": map[string]any{
-				"profile": "pipeline",
-				"script":  pipeScript,
-				"input":   map[string]any{"message": "hello"},
-			},
-		},
+	// Via FullEngine
+	engPipe := eng.RunTrace(inspect.RunTraceRequest{
+		Profile: "pipeline",
+		Script:  pipeScript,
+		Input:   mustMarshalRaw(t, map[string]any{"message": "hello"}),
 	})
-	mcpPipe, isErr := decodeToolPayload[mcp.RunTraceResult](t, mcpPipeResp)
-	assert.False(t, isErr)
-	require.True(t, mcpPipe.OK, "err=%s", mcpPipe.Error)
-	assert.Equal(t, "unknown", mcpPipe.Output["region"])
-	assert.Equal(t, float64(42), mcpPipe.Output["v"])
-	assert.Equal(t, "api-ok", mcpPipe.Output["result"])
-	assert.Equal(t, "prod", mcpPipe.Output["env"])
-	assert.Equal(t, "svc-ok:42", mcpPipe.Output["summary"])
-	assert.Equal(t, "fb_val", mcpPipe.Output["fallback_key"])
+	require.True(t, engPipe.OK, "err=%s", engPipe.Error)
+	assert.Equal(t, "unknown", engPipe.Output["region"])
+	assert.Equal(t, int64(42), engPipe.Output["v"])
+	assert.Equal(t, "api-ok", engPipe.Output["result"])
+	assert.Equal(t, "prod", engPipe.Output["env"])
+	assert.Equal(t, "svc-ok:42", engPipe.Output["summary"])
+	assert.Equal(t, "fb_val", engPipe.Output["fallback_key"])
 
 	// Via Playground /api/run
 	body, _ := json.Marshal(map[string]any{
@@ -75,7 +65,7 @@ pt_kvs_set("fallback_key", missing ?? "fb_val")
 	})
 	resp, err := http.Post(ts.URL+"/api/run", "application/json", bytes.NewReader(body))
 	require.NoError(t, err)
-	var pgPipe mcp.RunTraceResult
+	var pgPipe inspect.RunTraceResult
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&pgPipe))
 	_ = resp.Body.Close()
 	require.True(t, pgPipe.OK, "err=%s", pgPipe.Error)
@@ -97,27 +87,17 @@ printf("v=%v", x ?? "fb")
 trigger(result=1, status=sev ?? "high")
 trigger(result=get_arr()[0], status=pick_sev())
 `
-	mcpArbResp := callMCPRPC(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      102,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "platypus_run_trace",
-			"arguments": map[string]any{
-				"profile": "arbiter",
-				"script":  arbScript,
-				"input":   map[string]any{},
-			},
-		},
+	engArb := eng.RunTrace(inspect.RunTraceRequest{
+		Profile: "arbiter",
+		Script:  arbScript,
+		Input:   json.RawMessage(`{}`),
 	})
-	mcpArb, isErr := decodeToolPayload[mcp.RunTraceResult](t, mcpArbResp)
-	assert.False(t, isErr)
-	require.True(t, mcpArb.OK, "err=%s", mcpArb.Error)
-	assert.Equal(t, []string{"v=fb"}, mcpArb.Stdout)
-	require.Len(t, mcpArb.Triggers, 2)
-	assert.Equal(t, "high", mcpArb.Triggers[0]["status"])
-	assert.Equal(t, float64(77), mcpArb.Triggers[1]["result"])
-	assert.Equal(t, "critical", mcpArb.Triggers[1]["status"])
+	require.True(t, engArb.OK, "err=%s", engArb.Error)
+	assert.Equal(t, []string{"v=fb"}, engArb.Stdout)
+	require.Len(t, engArb.Triggers, 2)
+	assert.Equal(t, "high", engArb.Triggers[0]["status"])
+	assert.Equal(t, int64(77), engArb.Triggers[1]["result"])
+	assert.Equal(t, "critical", engArb.Triggers[1]["status"])
 
 	// Arbiter via Playground /api/run
 	arbBody, _ := json.Marshal(map[string]any{
@@ -128,7 +108,7 @@ trigger(result=get_arr()[0], status=pick_sev())
 	})
 	resp, err = http.Post(ts.URL+"/api/run", "application/json", bytes.NewReader(arbBody))
 	require.NoError(t, err)
-	var pgArb mcp.RunTraceResult
+	var pgArb inspect.RunTraceResult
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&pgArb))
 	_ = resp.Body.Close()
 	require.True(t, pgArb.OK, "err=%s", pgArb.Error)
@@ -211,27 +191,17 @@ push_log({"x": a})
 		require.NoError(t, err)
 		assert.Less(t, len(raw), 4<<20, "serialized DAG output must stay bounded (< 4 MiB), got %d bytes", len(raw))
 
-		// Also verify through MCP server
-		srv := NewFullMCPServer(FullMCPOptions{})
-		mcpResp := callMCPRPC(t, srv, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      301,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "platypus_run_trace",
-				"arguments": map[string]any{
-					"profile": "arbiter",
-					"script":  dagScript,
-					"input":   map[string]any{},
-				},
-			},
+		// Also verify through FullEngine
+		eng := NewFullEngine(FullEngineOptions{})
+		engRes := eng.RunTrace(inspect.RunTraceRequest{
+			Profile: "arbiter",
+			Script:  dagScript,
+			Input:   json.RawMessage(`{}`),
 		})
-		mcpRes, isErr := decodeToolPayload[mcp.RunTraceResult](t, mcpResp)
-		assert.False(t, isErr)
-		require.True(t, mcpRes.OK, "err=%s", mcpRes.Error)
-		mcpRaw, err := json.Marshal(mcpRes)
+		require.True(t, engRes.OK, "err=%s", engRes.Error)
+		engRaw, err := json.Marshal(engRes)
 		require.NoError(t, err)
-		assert.Less(t, len(mcpRaw), 4<<20)
+		assert.Less(t, len(engRaw), 4<<20)
 	})
 
 	t.Run("3b_grok_exponential_macro_expansion_bomb", func(t *testing.T) {
@@ -271,29 +241,19 @@ grok(_, "%{P5:x}")
 		assert.Contains(t, dbg.Error, "exceeds audit cap")
 	})
 
-	t.Run("3c_mcp_cumulative_push_log_cap", func(t *testing.T) {
-		srv := NewFullMCPServer(FullMCPOptions{})
+	t.Run("3c_engine_cumulative_push_log_cap", func(t *testing.T) {
+		eng := NewFullEngine(FullEngineOptions{})
 		script := `i = 0
 while i < 300 {
     push_log({"fields": {"n": i}})
     i += 1
 }
 `
-		resp := callMCPRPC(t, srv, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      302,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "platypus_run_trace",
-				"arguments": map[string]any{
-					"profile": "arbiter",
-					"script":  script,
-					"input":   map[string]any{},
-				},
-			},
+		res := eng.RunTrace(inspect.RunTraceRequest{
+			Profile: "arbiter",
+			Script:  script,
+			Input:   json.RawMessage(`{}`),
 		})
-		res, isErr := decodeToolPayload[mcp.RunTraceResult](t, resp)
-		assert.False(t, isErr)
 		require.True(t, res.OK, "err=%s", res.Error)
 		logs, ok := res.Output["push_logs"].([]any)
 		require.True(t, ok)
@@ -464,31 +424,21 @@ func TestRegression_Defect6_PlaygroundLimitsEnforcedOnDebugEndpoints(t *testing.
 }
 
 // Defect #7: Deterministic pt_kvs_keys, raw composite pt_kvs_set/get, persistent create_point,
-// AllowOutboundNetwork for Arbiter HTTP, and deterministic dql_timerange_get in MCP oracle diff.
-func TestRegression_Defect7_MCPPointAndArbiterFidelity(t *testing.T) {
-	srv := NewFullMCPServer(FullMCPOptions{})
+// AllowOutboundNetwork for Arbiter HTTP, and deterministic dql_timerange_get in FullEngine oracle diff.
+func TestRegression_Defect7_EnginePointAndArbiterFidelity(t *testing.T) {
+	eng := NewFullEngine(FullEngineOptions{})
 
 	t.Run("7a_deterministic_pt_kvs_keys_oracle_parity", func(t *testing.T) {
 		script := `keys = pt_kvs_keys()
 add_key(all_keys, keys)
 `
-		in := map[string]any{"z": "1", "a": "2", "m": "3", "b": "4", "k": "5"}
+		in := mustMarshalRaw(t, map[string]any{"z": "1", "a": "2", "m": "3", "b": "4", "k": "5"})
 		for run := 0; run < 5; run++ {
-			resp := callMCPRPC(t, srv, map[string]any{
-				"jsonrpc": "2.0",
-				"id":      701 + run,
-				"method":  "tools/call",
-				"params": map[string]any{
-					"name": "platypus_oracle_diff",
-					"arguments": map[string]any{
-						"profile": "pipeline",
-						"script":  script,
-						"inputs":  []map[string]any{in},
-					},
-				},
+			res := eng.OracleDiff(inspect.OracleDiffRequest{
+				Profile: "pipeline",
+				Script:  script,
+				Inputs:  []json.RawMessage{in},
 			})
-			res, isErr := decodeToolPayload[mcp.OracleDiffResult](t, resp)
-			assert.False(t, isErr)
 			require.True(t, res.OK, "err=%s", res.Error)
 			assert.Equal(t, 0, res.Mismatches, "run %d cases: %+v", run, res.Cases)
 		}
@@ -500,24 +450,14 @@ got = pt_kvs_get("meta_map", raw=true)
 add_key(got_type, value_type(got))
 add_key(got_a, got["a"])
 `
-		resp := callMCPRPC(t, srv, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      710,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "platypus_run_trace",
-				"arguments": map[string]any{
-					"profile": "pipeline",
-					"script":  script,
-					"input":   map[string]any{"message": "raw test"},
-				},
-			},
+		res := eng.RunTrace(inspect.RunTraceRequest{
+			Profile: "pipeline",
+			Script:  script,
+			Input:   mustMarshalRaw(t, map[string]any{"message": "raw test"}),
 		})
-		res, isErr := decodeToolPayload[mcp.RunTraceResult](t, resp)
-		assert.False(t, isErr)
 		require.True(t, res.OK, "err=%s", res.Error)
 		assert.Equal(t, "map", res.Output["got_type"])
-		assert.Equal(t, float64(1), res.Output["got_a"])
+		assert.Equal(t, int64(1), res.Output["got_a"])
 	})
 
 	t.Run("7c_persistent_create_point_cap", func(t *testing.T) {
@@ -527,22 +467,12 @@ while i < 4100 {
     i += 1
 }
 `
-		resp := callMCPRPC(t, srv, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      715,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "platypus_run_trace",
-				"arguments": map[string]any{
-					"profile": "pipeline",
-					"script":  script,
-					"input":   map[string]any{"message": "subpoint cap"},
-					"fuel":    200000,
-				},
-			},
+		res := eng.RunTrace(inspect.RunTraceRequest{
+			Profile: "pipeline",
+			Script:  script,
+			Input:   mustMarshalRaw(t, map[string]any{"message": "subpoint cap"}),
+			Fuel:    200000,
 		})
-		res, isErr := decodeToolPayload[mcp.RunTraceResult](t, resp)
-		assert.True(t, isErr, "MCP tool envelope marks runtime error with isError=true")
 		assert.False(t, res.OK, "4100 create_point calls must trip persistent 4096 sub-point limit")
 		assert.Contains(t, res.Error, "4096")
 	})
@@ -554,22 +484,12 @@ while i < 4100 {
 		}))
 		defer ts.Close()
 
-		netSrv := NewFullMCPServer(FullMCPOptions{AllowOutboundNetwork: true})
-		resp := callMCPRPC(t, netSrv, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      720,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "platypus_run_trace",
-				"arguments": map[string]any{
-					"profile": "arbiter",
-					"script":  `r = http_request("GET", "` + ts.URL + `"); printf("%v:%v", r["status_code"], r["body"])`,
-					"input":   map[string]any{},
-				},
-			},
+		netEng := NewFullEngine(FullEngineOptions{AllowOutboundNetwork: true})
+		res := netEng.RunTrace(inspect.RunTraceRequest{
+			Profile: "arbiter",
+			Script:  `r = http_request("GET", "` + ts.URL + `"); printf("%v:%v", r["status_code"], r["body"])`,
+			Input:   json.RawMessage(`{}`),
 		})
-		res, isErr := decodeToolPayload[mcp.RunTraceResult](t, resp)
-		assert.False(t, isErr)
 		require.True(t, res.OK, "err=%s", res.Error)
 		assert.Equal(t, []string{"200:pong"}, res.Stdout)
 	})
@@ -578,21 +498,11 @@ while i < 4100 {
 		script := `tr = dql_timerange_get()
 trigger(result=tr[1] - tr[0], status="info", related_data={"start": tr[0], "end": tr[1]})
 `
-		resp := callMCPRPC(t, srv, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      730,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "platypus_oracle_diff",
-				"arguments": map[string]any{
-					"profile": "arbiter",
-					"script":  script,
-					"inputs":  []map[string]any{{}},
-				},
-			},
+		res := eng.OracleDiff(inspect.OracleDiffRequest{
+			Profile: "arbiter",
+			Script:  script,
+			Inputs:  []json.RawMessage{json.RawMessage(`{}`)},
 		})
-		res, isErr := decodeToolPayload[mcp.OracleDiffResult](t, resp)
-		assert.False(t, isErr)
 		require.True(t, res.OK, "err=%s", res.Error)
 		assert.Equal(t, 1, res.Matches)
 		assert.Equal(t, 0, res.Mismatches, "cases: %+v", res.Cases)
@@ -730,7 +640,7 @@ func TestRegression_Defect11_EmptyLiteralGrokReported(t *testing.T) {
 // Defect #12: default_time_with_fmt fallback doc accuracy.
 func TestRegression_Defect12_DefaultTimeWithFmtDocAccurate(t *testing.T) {
 	docs := FullBuiltinDocs()
-	var found *mcp.BuiltinDoc
+	var found *inspect.BuiltinDoc
 	for i := range docs {
 		if docs[i].Name == "default_time_with_fmt" && docs[i].Profile == "pipeline" {
 			found = &docs[i]

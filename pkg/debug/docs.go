@@ -12,31 +12,31 @@ import (
 
 	arbfuncs "github.com/GuanceCloud/pipeline-go/pkg/arbiter/builtin-funcs"
 	ptfuncs "github.com/GuanceCloud/pipeline-go/ptinput/funcs"
-	"github.com/GuanceCloud/platypus/pkg/mcp"
+	"github.com/GuanceCloud/platypus/pkg/inspect"
 )
 
 var (
 	fullBuiltinDocsOnce sync.Once
-	fullBuiltinDocs     []mcp.BuiltinDoc
+	fullBuiltinDocs     []inspect.BuiltinDoc
 )
 
 // FullBuiltinDocs returns documentation entries for all 120 real Guance Cloud
 // builtins (76 Pipeline v1 + 44 Arbiter v2), extracted from ptinput/funcs and
 // pkg/arbiter/builtin-funcs with their exact VM effect flags and signatures.
-func FullBuiltinDocs() []mcp.BuiltinDoc {
+func FullBuiltinDocs() []inspect.BuiltinDoc {
 	fullBuiltinDocsOnce.Do(func() {
 		fullBuiltinDocs = buildFullBuiltinDocs()
 	})
-	cp := make([]mcp.BuiltinDoc, len(fullBuiltinDocs))
+	cp := make([]inspect.BuiltinDoc, len(fullBuiltinDocs))
 	copy(cp, fullBuiltinDocs)
 	return cp
 }
 
-func buildFullBuiltinDocs() []mcp.BuiltinDoc {
+func buildFullBuiltinDocs() []inspect.BuiltinDoc {
 	pipeReg := ptfuncs.DefaultPipelineVMRegistry()
 	arbReg := arbfuncs.BuildArbiterVMRegistry(nil)
 
-	docs := make([]mcp.BuiltinDoc, 0, len(ptfuncs.FuncsMap)+len(arbfuncs.Funcs))
+	docs := make([]inspect.BuiltinDoc, 0, len(ptfuncs.FuncsMap)+len(arbfuncs.Funcs))
 
 	// 1. All 76 Pipeline v1 builtins from ptinput/funcs.
 	pipeNames := make([]string, 0, len(ptfuncs.FuncsMap))
@@ -51,7 +51,7 @@ func buildFullBuiltinDocs() []mcp.BuiltinDoc {
 		if spec, ok := pipeReg.Lookup(name); ok && spec != nil {
 			effects = spec.Effects.String()
 		}
-		docs = append(docs, mcp.BuiltinDoc{
+		docs = append(docs, inspect.BuiltinDoc{
 			Name:        name,
 			Profile:     "pipeline",
 			Signature:   sig,
@@ -85,7 +85,7 @@ func buildFullBuiltinDocs() []mcp.BuiltinDoc {
 		if spec, ok := arbReg.Lookup(name); ok && spec != nil {
 			effects = spec.Effects.String()
 		}
-		docs = append(docs, mcp.BuiltinDoc{
+		docs = append(docs, inspect.BuiltinDoc{
 			Name:        name,
 			Profile:     "arbiter",
 			Signature:   sig,

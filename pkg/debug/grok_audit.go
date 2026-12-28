@@ -15,7 +15,7 @@ import (
 	"github.com/GuanceCloud/grok"
 	"github.com/GuanceCloud/pipeline-go/manager"
 	"github.com/GuanceCloud/platypus/pkg/ast"
-	"github.com/GuanceCloud/platypus/pkg/mcp"
+	"github.com/GuanceCloud/platypus/pkg/inspect"
 )
 
 const (
@@ -926,23 +926,26 @@ func extractStaticStringMap(ml *ast.MapLiteral) (map[string]string, bool) {
 	return out, dynamic
 }
 
-func toMCPGrokAnalyses(entries []GrokAuditEntry) []mcp.ScriptGrokAnalysis {
+func toInspectGrokAnalyses(entries []GrokAuditEntry) []inspect.ScriptGrokAnalysis {
 	if len(entries) == 0 {
 		return nil
 	}
-	out := make([]mcp.ScriptGrokAnalysis, 0, len(entries))
+	out := make([]inspect.ScriptGrokAnalysis, 0, len(entries))
 	for _, e := range entries {
-		out = append(out, mcp.ScriptGrokAnalysis{
+		out = append(out, inspect.ScriptGrokAnalysis{
 			Line:   e.Line,
 			Col:    e.Col,
 			Target: e.Target,
-			Analysis: mcp.GrokAnalysis{
+			Analysis: inspect.GrokAnalysis{
 				Valid:                 e.Valid,
 				Pattern:               e.Pattern,
 				Expanded:              e.Expanded,
 				ExpandedBytes:         e.ExpandedBytes,
 				NumInst:               e.NumInst,
+				NumCaptureGroups:      e.NumCaptureGroups,
+				NamedCaptures:         e.NamedCaptures,
 				AnchoredStart:         e.AnchoredStart,
+				AnchoredEnd:           e.AnchoredEnd,
 				WildcardCount:         e.WildcardCount,
 				MaxBitStateInputBytes: e.MaxBitStateInputBytes,
 				MatchCount:            len(e.MatchNames),
