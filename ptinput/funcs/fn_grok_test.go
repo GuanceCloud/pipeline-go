@@ -258,8 +258,8 @@ grok(_, "%{NOTSPACE:client_ip} %{NOTSPACE:http_ident} %{NOTSPACE:http_auth} \\[%
 		if info.PatternHash == 0 {
 			t.Fatal("expected pattern hash")
 		}
-		if info.Path != "regexp" {
-			t.Fatalf("expected regexp path, got %q", info.Path)
+		if info.Path != "lazy_dfa" {
+			t.Fatalf("expected lazy_dfa path, got %q", info.Path)
 		}
 		if info.FallbackReason != "none" {
 			t.Fatalf("expected none fallback reason, got %q", info.FallbackReason)
