@@ -560,12 +560,30 @@ func TestGrokRunEachTypedDuplicateAndTrimLegacyVMParity(t *testing.T) {
 			},
 		},
 		{
+			name:   "duplicate_capture_names_untyped_branch1",
+			script: `ok = grok(_, "^(?:a=(?P<val>[a-z]+)|b=(?P<val>[0-9]+))$"); add_key(matched, ok)`,
+			msg:    "a=hello",
+			checks: map[string]any{
+				"matched": true,
+				"val":     "hello",
+			},
+		},
+		{
 			name:   "duplicate_capture_names_typed",
 			script: `ok = grok(_, "^(?:a=%{WORD:val}|b=%{INT:val:int})$"); add_key(matched, ok)`,
 			msg:    "b=987",
 			checks: map[string]any{
 				"matched": true,
 				"val":     int64(987),
+			},
+		},
+		{
+			name:   "duplicate_capture_names_typed_branch1",
+			script: `ok = grok(_, "^(?:a=%{INT:val:int}|b=%{INT:val:int})$"); add_key(matched, ok)`,
+			msg:    "a=123",
+			checks: map[string]any{
+				"matched": true,
+				"val":     int64(123),
 			},
 		},
 		{
