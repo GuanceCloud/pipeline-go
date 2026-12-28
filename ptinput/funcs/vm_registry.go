@@ -497,19 +497,30 @@ func vmSetPointVal(v *vm.VM, key string, val vm.Value, asTag bool, raw bool) boo
 		return false
 	}
 	if val.Kind == vm.KindList || val.Kind == vm.KindMap {
-		goVal, dt := v.Objects.ToAny(val)
-		if asTag {
-			return pt.SetTag(key, goVal, dt)
-		}
-		if !raw {
-			if s, err := ptinput.Conv2String(goVal, dt); err == nil {
-				if fpt != nil {
-					return fpt.SetVMValue(key, vm.StringValue(s), false)
-				}
-				return pt.Set(key, s, ast.String)
+		if raw {
+			goVal, dt := v.Objects.ToAny(val)
+			if asTag {
+				return pt.SetTag(key, goVal, dt)
 			}
+			return pt.Set(key, goVal, dt)
 		}
-		return pt.Set(key, goVal, dt)
+		s, err := vmMarshalJSON(&v.Objects, val)
+		if asTag {
+			if err != nil {
+				s = ""
+			}
+			if fpt != nil {
+				return fpt.SetVMValue(key, vm.StringValue(s), true)
+			}
+			return pt.SetTag(key, s, ast.String)
+		}
+		if err != nil {
+			return pt.Set(key, nil, ast.Nil)
+		}
+		if fpt != nil {
+			return fpt.SetVMValue(key, vm.StringValue(s), false)
+		}
+		return pt.Set(key, s, ast.String)
 	}
 	if fpt != nil {
 		return fpt.SetVMValue(key, val, asTag)
@@ -564,8 +575,7 @@ func vmValueConv2Str(v *vm.VM, val vm.Value) (string, error) {
 	case vm.KindNil, vm.KindUnbound:
 		return "", nil
 	case vm.KindList, vm.KindMap:
-		goVal, dt := v.Objects.ToAny(val)
-		return runtime.Conv2String(goVal, dt)
+		return vmMarshalJSON(&v.Objects, val)
 	default:
 		return "", fmt.Errorf("unsupported data type %s", val.Kind)
 	}
