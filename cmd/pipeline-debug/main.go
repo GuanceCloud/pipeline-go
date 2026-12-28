@@ -45,7 +45,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "inspect":
 		return runInspect(args[1:], stdin, stdout, stderr)
 	case "run":
-		return runExec(args[1:], stdin, stdout, stderr)
+		return runExec(ctx, args[1:], stdin, stdout, stderr)
 	case "builtins":
 		return runBuiltins(args[1:], stdout, stderr)
 	case "oracle-diff":
@@ -148,7 +148,7 @@ func runInspect(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func runExec(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -192,7 +192,7 @@ func runExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		DefaultMaxSteps:      *maxSteps,
 		AllowOutboundNetwork: *allowNet,
 	})
-	res := eng.RunTrace(inspect.RunTraceRequest{
+	res := eng.RunTraceContext(ctx, inspect.RunTraceRequest{
 		Script:         src,
 		Input:          inputRaw,
 		Profile:        *profile,

@@ -294,7 +294,7 @@ func (s *FullPlaygroundServer) handleRun(w http.ResponseWriter, r *http.Request)
 	req.MaxSteps = s.boundMaxSteps(req.MaxSteps)
 	req.IncludeDisasm = true
 	req.IncludeSSA = true
-	res := s.engine.RunTrace(req)
+	res := s.engine.RunTraceContext(r.Context(), req)
 	if len(grokEntries) > 0 {
 		res.GrokAnalyses = toInspectGrokAnalyses(grokEntries)
 	}

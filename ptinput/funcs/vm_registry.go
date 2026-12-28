@@ -143,7 +143,9 @@ func makePipelineTier1RawVoidToV1Adapter(spec *vm.FunctionSpec) runtime.FuncCall
 			if errors.As(err, &plErr) {
 				return plErr
 			}
-			return runtime.NewRunError(ctx, err.Error(), expr.NamePos)
+			plErr = runtime.NewRunError(ctx, err.Error(), expr.NamePos)
+			plErr.Cause = err
+			return plErr
 		}
 		return nil
 	}
@@ -195,7 +197,9 @@ func makePipelineTier1ToV1Adapter(spec *vm.FunctionSpec) runtime.FuncCall {
 			if errors.As(err, &plErr) {
 				return plErr
 			}
-			return runtime.NewRunError(ctx, err.Error(), expr.NamePos)
+			plErr = runtime.NewRunError(ctx, err.Error(), expr.NamePos)
+			plErr.Cause = err
+			return plErr
 		}
 		for i := 0; i < nRet && i < len(dst); i++ {
 			gv, gdt := v.Objects.ToAny(dst[i])

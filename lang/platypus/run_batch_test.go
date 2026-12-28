@@ -762,9 +762,6 @@ add_key(total, total)
 	})
 
 	t.Run("signal_triggered_on_point_0_reset_before_point_1", func(t *testing.T) {
-		// Custom signal that fires true for the first check (canceling point 0), then false thereafter.
-		flappingSig := &oneShotSignal{}
-		flappingSig.remainingTrue.Store(1)
 		scripts, errs := platypus.NewScripts(
 			map[string]string{
 				"sig.p": `
@@ -782,27 +779,55 @@ add_key(after_loop, true)
 		sc := scripts["sig.p"]
 		defer sc.Cleanup()
 
+		// 1. Pre-triggered one-shot signal fires at VM entry on point 0 (before
+		// any statement executes), then resets cleanly so point 1 runs fully.
+		flappingSig := &oneShotSignal{}
+		flappingSig.remainingTrue.Store(1)
 		pt0 := point.NewPoint("m", point.NewKVs(map[string]any{"message": "0"}), point.WithTime(ts))
 		pt1 := point.NewPoint("m", point.NewKVs(map[string]any{"message": "1"}), point.WithTime(ts))
 		res := sc.RunBatch([]*point.Point{pt0, pt1}, flappingSig, nil)
 
 		assert.Equal(t, 2, res.Processed)
 		assert.Equal(t, 0, res.Errors)
-		assert.Equal(t, true, pt0.Get("before_loop"))
+		assert.Nil(t, pt0.Get("before_loop"), "point 0 should exit immediately at entry on pre-triggered signal")
 		assert.Nil(t, pt0.Get("after_loop"), "point 0 should exit early on triggered signal")
 		assert.Equal(t, true, pt1.Get("before_loop"))
 		assert.Equal(t, true, pt1.Get("after_loop"), "point 1 must not see stale exited state from point 0")
 
-		// Permanently triggered signal cancels all points cleanly.
+		// 2. Mid-execution signal (false at entry, true on 2nd check after before_loop,
+		// false thereafter) preserves prefix mutation on point 0 and resets before point 1.
+		midSig := &nthCallSignal{triggerOnCall: 2}
+		ptMid0 := point.NewPoint("m", point.NewKVs(map[string]any{"message": "m0"}), point.WithTime(ts))
+		ptMid1 := point.NewPoint("m", point.NewKVs(map[string]any{"message": "m1"}), point.WithTime(ts))
+		resMid := sc.RunBatch([]*point.Point{ptMid0, ptMid1}, midSig, nil)
+		assert.Equal(t, 2, resMid.Processed)
+		assert.Equal(t, 0, resMid.Errors)
+		assert.Equal(t, true, ptMid0.Get("before_loop"))
+		assert.Nil(t, ptMid0.Get("after_loop"), "point 0 should exit mid-script on triggered signal")
+		assert.Equal(t, true, ptMid1.Get("before_loop"))
+		assert.Equal(t, true, ptMid1.Get("after_loop"), "point 1 must not see stale exited state from point 0")
+
+		// 3. Permanently triggered signal cancels all points cleanly.
 		alwaysOn := &fixedSignal{triggered: true}
 		pt2 := point.NewPoint("m", point.NewKVs(map[string]any{"message": "2"}), point.WithTime(ts))
 		pt3 := point.NewPoint("m", point.NewKVs(map[string]any{"message": "3"}), point.WithTime(ts))
 		res2 := sc.RunBatch([]*point.Point{pt2, pt3}, alwaysOn, nil)
 		assert.Equal(t, 2, res2.Processed)
 		assert.Equal(t, 0, res2.Errors)
+		assert.Nil(t, pt2.Get("before_loop"))
 		assert.Nil(t, pt2.Get("after_loop"))
+		assert.Nil(t, pt3.Get("before_loop"))
 		assert.Nil(t, pt3.Get("after_loop"))
 	})
+}
+
+type nthCallSignal struct {
+	calls         atomic.Int32
+	triggerOnCall int32
+}
+
+func (s *nthCallSignal) ExitSignal() bool {
+	return s.calls.Add(1) == s.triggerOnCall
 }
 
 type oneShotSignal struct {

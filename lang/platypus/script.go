@@ -738,9 +738,7 @@ func (script *PlScript) runBatchShadowOracle(
 		out := outcomes[i]
 		// Legacy runtime has no deterministic Fuel budget; skip shadow
 		// comparison on points intentionally halted by vm.ErrFuelExhausted.
-		// Note: VM wraps fuel exhaustion via errchain.NewErr(..., ErrFuelExhausted.Error()).
-		if env.Fuel > 0 && out.vmErr != nil &&
-			(errors.Is(out.vmErr, vm.ErrFuelExhausted) || strings.Contains(out.vmErr.Error(), vm.ErrFuelExhausted.Error())) {
+		if env.Fuel > 0 && errors.Is(out.vmErr, vm.ErrFuelExhausted) {
 			continue
 		}
 		legErr := script.proc.Run(shadow, signal)
