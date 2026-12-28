@@ -130,7 +130,7 @@ func extractPipelineBuiltinDoc(name string) (sig, desc, category string) {
 			sig = "fn default_time_with_fmt(key, go_time_fmt: str, timezone?: str)"
 		}
 		if desc == "" {
-			desc = "Parse a timestamp field using a Go time layout string and assign it as the point timestamp."
+			desc = "Parse a formatted time string field using a Go time layout into Unix nanoseconds (int64) and write it back to key (updating the point timestamp when key is \"time\")."
 		}
 		if category == "" {
 			category = "time"

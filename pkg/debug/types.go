@@ -60,6 +60,7 @@ const (
 	// DefaultProfileTopN limits BuiltinProfile entries returned by default.
 	DefaultProfileTopN = 20
 
+	maxCapturedTriggers  = 256
 	defaultScriptName    = "main.p"
 	defaultTraceValueCap = 4096
 	defaultLegacyTimeout = 500 * time.Millisecond
@@ -84,6 +85,7 @@ type Diagnostic struct {
 
 // GrokAuditEntry records static Grok NFA audit metrics for a single grok() call.
 type GrokAuditEntry struct {
+	Script                string            `json:"script,omitempty"`
 	Line                  int               `json:"line"`
 	Col                   int               `json:"col"`
 	Target                string            `json:"target,omitempty"`
@@ -91,6 +93,7 @@ type GrokAuditEntry struct {
 	Expanded              string            `json:"expanded,omitempty"`
 	ExpandedBytes         int               `json:"expanded_bytes,omitempty"`
 	Valid                 bool              `json:"valid"`
+	DynamicExtraPatterns  bool              `json:"dynamic_extra_patterns,omitempty"`
 	CompileError          string            `json:"compile_error,omitempty"`
 	NumInst               int               `json:"num_inst"`
 	NumCaptureGroups      int               `json:"num_capture_groups,omitempty"`
@@ -151,6 +154,7 @@ type BuiltinProfile struct {
 
 // SubPointSnapshot is a JSON-serializable view of a sub-point emitted by create_point().
 type SubPointSnapshot struct {
+	Category    string            `json:"category,omitempty"`
 	Measurement string            `json:"measurement,omitempty"`
 	TimeNs      int64             `json:"time_ns,omitempty"`
 	Tags        map[string]string `json:"tags,omitempty"`
@@ -254,6 +258,7 @@ type PipelineDebugResult struct {
 	DurationNs     int64                `json:"duration_ns"`
 	FuelLimit      int64                `json:"fuel_limit"`
 	FuelUsed       int64                `json:"fuel_used"`
+	TraceTruncated bool                 `json:"trace_truncated,omitempty"`
 	BuiltinProfile []BuiltinProfile     `json:"builtin_profile,omitempty"`
 	Trace          *vm.ExecutionTrace   `json:"trace,omitempty"`
 	LegacyCompare  *LegacyCompareResult `json:"legacy_compare,omitempty"`
@@ -300,20 +305,23 @@ type ArbiterDebugRequest struct {
 
 // ArbiterDebugResult is the unified JSON-serializable debug report for an Arbiter run.
 type ArbiterDebugResult struct {
-	OK             bool                 `json:"ok"`
-	Inspect        InspectReport        `json:"inspect"`
-	Triggers       []trigger.Data       `json:"triggers,omitempty"`
-	PushLogs       []PushLogEntry       `json:"push_logs,omitempty"`
-	Stdout         string               `json:"stdout,omitempty"`
-	Options        *opt.Option          `json:"options,omitempty"`
-	DurationNs     int64                `json:"duration_ns"`
-	FuelLimit      int64                `json:"fuel_limit"`
-	FuelUsed       int64                `json:"fuel_used"`
-	BuiltinProfile []BuiltinProfile     `json:"builtin_profile,omitempty"`
-	Trace          *vm.ExecutionTrace   `json:"trace,omitempty"`
-	LegacyCompare  *LegacyCompareResult `json:"legacy_compare,omitempty"`
-	ScriptCompare  *ScriptCompareResult `json:"script_compare,omitempty"`
-	Error          string               `json:"error,omitempty"`
+	OK                bool                 `json:"ok"`
+	Inspect           InspectReport        `json:"inspect"`
+	Triggers          []trigger.Data       `json:"triggers,omitempty"`
+	TriggersTruncated bool                 `json:"triggers_truncated,omitempty"`
+	PushLogs          []PushLogEntry       `json:"push_logs,omitempty"`
+	PushLogsTruncated bool                 `json:"push_logs_truncated,omitempty"`
+	Stdout            string               `json:"stdout,omitempty"`
+	Options           *opt.Option          `json:"options,omitempty"`
+	DurationNs        int64                `json:"duration_ns"`
+	FuelLimit         int64                `json:"fuel_limit"`
+	FuelUsed          int64                `json:"fuel_used"`
+	TraceTruncated    bool                 `json:"trace_truncated,omitempty"`
+	BuiltinProfile    []BuiltinProfile     `json:"builtin_profile,omitempty"`
+	Trace             *vm.ExecutionTrace   `json:"trace,omitempty"`
+	LegacyCompare     *LegacyCompareResult `json:"legacy_compare,omitempty"`
+	ScriptCompare     *ScriptCompareResult `json:"script_compare,omitempty"`
+	Error             string               `json:"error,omitempty"`
 }
 
 // ArbiterBatchCase defines one input case for Arbiter batch A/B script comparison.

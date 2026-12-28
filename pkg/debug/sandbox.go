@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	arbfuncs "github.com/GuanceCloud/pipeline-go/pkg/arbiter/builtin-funcs"
 	dffunc "github.com/GuanceCloud/pipeline-go/pkg/arbiter/df-func"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/logging"
@@ -22,8 +23,8 @@ import (
 	ptfuncs "github.com/GuanceCloud/pipeline-go/ptinput/funcs"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	plruntime "github.com/GuanceCloud/platypus/pkg/engine/runtime"
+	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
-	"github.com/GuanceCloud/platypus/pkg/mcp"
 	"github.com/GuanceCloud/platypus/pkg/token"
 	"github.com/GuanceCloud/platypus/pkg/vm"
 )
@@ -68,6 +69,60 @@ func blockedPipelineHTTPRequest(ctx *plruntime.Task, expr *ast.CallExpr) *errcha
 	return plruntime.NewRunError(ctx, errOutboundNetworkBlocked, pos)
 }
 
+// arbiterFuncsWithExtraPatterns returns a per-request Arbiter function map where
+// grok() merges extraPatterns underneath any call-site extra_patterns argument.
+// When extraPatterns is empty, it returns arbfuncs.Funcs directly.
+func arbiterFuncsWithExtraPatterns(extraPatterns map[string]string) map[string]*runtimev2.Fn {
+	if len(extraPatterns) == 0 {
+		return arbfuncs.Funcs
+	}
+	extraCopy := maps.Clone(extraPatterns)
+	fns := make(map[string]*runtimev2.Fn, len(arbfuncs.Funcs))
+	for k, fn := range arbfuncs.Funcs {
+		fns[k] = fn
+	}
+	orig := arbfuncs.Funcs["grok"]
+	if orig == nil {
+		return fns
+	}
+	wrapped := *orig
+	wrapped.CallCheck = func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
+		// Validate params without precompiling against defaultPatterns alone,
+		// so runtime Call merges extraCopy underneath call-site extra_patterns.
+		return runtimev2.CheckPassParam(ctx, expr, arbfuncs.FnGrokDesc.Params)
+	}
+	wrapped.Call = func(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
+		callExtra, err := runtimev2.GetParamMap(ctx, expr, arbfuncs.FnGrokDesc.Params, 2)
+		if err != nil {
+			return err
+		}
+		merged := make(map[string]any, len(extraCopy)+len(callExtra))
+		for k, v := range extraCopy {
+			merged[k] = v
+		}
+		for k, v := range callExtra {
+			merged[k] = v
+		}
+
+		// Delegate directly to arbfuncs.FnGrok with a shallow CallExpr whose
+		// slot 2 points at a synthetic local holding the merged extra_patterns map.
+		synth := *expr
+		synth.PrivateData = nil
+		norm := make([]*ast.Node, len(expr.ParamNormalized))
+		copy(norm, expr.ParamNormalized)
+		const synthVar = "\x00debug_extra_patterns"
+		if len(norm) > 2 {
+			norm[2] = ast.WrapIdentifier(&ast.Identifier{Name: synthVar, Start: expr.NamePos})
+		}
+		synth.ParamNormalized = norm
+
+		ctx.SetVarb(synthVar, runtimev2.V{V: merged, T: ast.Map})
+		return arbfuncs.FnGrok(ctx, &synth)
+	}
+	fns["grok"] = &wrapped
+	return fns
+}
+
 // MockDQLClient implements dql.DQL in-memory with zero outbound network calls.
 // Queries are matched against Mocks by exact query string, then longest matching
 // substring, then "*" wildcard fallback, defaulting to an empty 200 response.
@@ -81,7 +136,7 @@ type MockDQLClient struct {
 func NewMockDQLClient(mocks map[string]map[string]any, timeRange []int64) *MockDQLClient {
 	cpMocks := make(map[string]map[string]any, len(mocks))
 	for k, v := range mocks {
-		cpMocks[k] = mcp.DeepCopyMap(v)
+		cpMocks[k] = deepCloneInputMap(v)
 	}
 	var tr []int64
 	if len(timeRange) == 2 {
@@ -116,7 +171,10 @@ func (m *MockDQLClient) Query(
 	defer m.mu.RUnlock()
 
 	if matched, ok := m.lookupMockLocked(q); ok {
-		out := mcp.DeepCopyMap(matched)
+		out := deepCloneInputMap(matched)
+		if out == nil {
+			out = map[string]any{}
+		}
 		if _, hasSC := out["status_code"]; !hasSC {
 			out["status_code"] = int64(200)
 		}
@@ -166,11 +224,12 @@ func (m *MockDQLClient) lookupMockLocked(q string) (map[string]any, bool) {
 var _ dql.DQL = (*MockDQLClient)(nil)
 
 // recordingLogWriter implements logging.Writer in-memory, optionally forwarding
-// to a caller-supplied logging.Writer while capturing all entries.
+// to a caller-supplied logging.Writer while capturing bounded, DAG-safe entries.
 type recordingLogWriter struct {
-	mu       sync.Mutex
-	delegate logging.Writer
-	entries  []PushLogEntry
+	mu        sync.Mutex
+	delegate  logging.Writer
+	entries   []PushLogEntry
+	truncated bool
 }
 
 func newRecordingLogWriter(delegate logging.Writer) *recordingLogWriter {
@@ -178,13 +237,17 @@ func newRecordingLogWriter(delegate logging.Writer) *recordingLogWriter {
 }
 
 func (w *recordingLogWriter) Push(index string, data any) (map[string]any, error) {
-	sanitized := mcp.SanitizeJSONValue(data)
 	w.mu.Lock()
 	if len(w.entries) < maxCapturedPushLogs {
+		// Sanitize under total-node & total-byte caps so exponential DAG bombs
+		// cannot amplify memory during debug capture.
+		sanitized := sanitizeDebugValue(data)
 		w.entries = append(w.entries, PushLogEntry{
 			Index: index,
 			Data:  sanitized,
 		})
+	} else {
+		w.truncated = true
 	}
 	delegate := w.delegate
 	w.mu.Unlock()
@@ -213,6 +276,12 @@ func (w *recordingLogWriter) Entries() []PushLogEntry {
 	out := make([]PushLogEntry, len(w.entries))
 	copy(out, w.entries)
 	return out
+}
+
+func (w *recordingLogWriter) Truncated() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.truncated
 }
 
 var _ logging.Writer = (*recordingLogWriter)(nil)

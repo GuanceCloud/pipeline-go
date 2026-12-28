@@ -67,6 +67,31 @@ user_agent(ua)
 		assert.False(t, rep.OK)
 		assert.NotEmpty(t, rep.Diagnostics)
 	})
+
+	t.Run("oversized_stdin_and_file_rejected", func(t *testing.T) {
+		oversized := strings.Repeat("#", (4<<20)+16)
+
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"inspect", "--profile", "pipeline"}, strings.NewReader(oversized), &stdout, &stderr)
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr.String(), "exceeds")
+
+		tmp := filepath.Join(t.TempDir(), "huge.p")
+		require.NoError(t, os.WriteFile(tmp, []byte(oversized), 0o600))
+		stdout.Reset()
+		stderr.Reset()
+		code = run(context.Background(), []string{"inspect", "--profile", "pipeline", tmp}, strings.NewReader(""), &stdout, &stderr)
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr.String(), "exceeds")
+	})
+
+	t.Run("arbiter_dynamic_extra_patterns_passes_fail_on_risk_high", func(t *testing.T) {
+		src := `pats = {"DYN": "abc-[0-9]+"}
+m, ok = grok("abc-1", "^%{DYN:v}$", extra_patterns=pats)`
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"inspect", "--profile", "arbiter", "--fail-on-risk", "high"}, strings.NewReader(src), &stdout, &stderr)
+		assert.Equal(t, 0, code, "stderr=%s stdout=%s", stderr.String(), stdout.String())
+	})
 }
 
 func TestCLI_MCPSubcommand(t *testing.T) {

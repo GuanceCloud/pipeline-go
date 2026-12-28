@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -28,11 +29,28 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/vm"
 )
 
+var errPosPrefixRE = regexp.MustCompile(`^[^:\s]+:\d+:\d+:\s*`)
+
+// normalizeCompareError strips leading "script.p:line:col: " position prefixes
+// so VM-vs-VM comparisons match identical runtime errors across old.p/new.p
+// while still flagging genuinely different runtime errors.
+func normalizeCompareError(msg string) string {
+	s := strings.TrimSpace(msg)
+	for {
+		trimmed := errPosPrefixRE.ReplaceAllString(s, "")
+		if trimmed == s {
+			return s
+		}
+		s = strings.TrimSpace(trimmed)
+	}
+}
+
 // DebugRunPipeline executes a Pipeline script on demand inside a Fuel/memory/step-bounded
 // sandbox (no outbound network by default), returning:
 //   - Embedded InspectReport (syntax/compile diagnostics, Grok NFA audit, ABI/keys/effects, optional disasm/SSA)
 //   - Final output point state (measurement, time, tags, fields, dropped, sub-points) and structured FieldDiff
 //   - Builtin Profiling TopN (calls, total_ns, max_ns, slow flag) extracted from ExecutionTrace
+//   - TraceTruncated flag indicating whether MaxSteps truncated trace/profile collection
 //   - Optional ExecutionTrace (when CaptureTrace is true)
 //   - Optional Legacy AST vs VM parity comparison (when CompareLegacy is true)
 //   - Optional old-vs-new script comparison (when CompareScript is non-empty)
@@ -42,6 +60,9 @@ func DebugRunPipeline(req PipelineDebugRequest) PipelineDebugResult {
 	fuelLimit := clampFuel(req.Fuel)
 	maxStringBytes := clampMaxStringBytes(req.MaxStringBytes)
 	maxSteps := clampMaxSteps(req.MaxSteps)
+	if !req.CaptureTrace && req.MaxSteps <= 0 {
+		maxSteps = MaxAllowedSteps
+	}
 	maxCallDepth := clampMaxCallDepth(req.MaxCallDepth)
 	slowThresholdNs := clampSlowThreshold(req.SlowThresholdNs)
 	topN := clampProfileTopN(req.ProfileTopN)
@@ -72,7 +93,7 @@ func DebugRunPipeline(req PipelineDebugRequest) PipelineDebugResult {
 	}
 
 	reg, legacyCallMap, legacyDispatch := selectPipelineRegistry(req.AllowOutboundNetwork)
-	prog, compErr := compilePipelineProgram(name, req.Script, req.Scripts, reg, abi, true)
+	prog, compErr := compilePipelineProgram(name, req.Script, req.Scripts, req.ExtraPatterns, reg, abi, true)
 	if compErr != nil {
 		diag := diagnosticFromError(compErr, "compiler")
 		res.Inspect.OK = false
@@ -110,6 +131,7 @@ func DebugRunPipeline(req PipelineDebugRequest) PipelineDebugResult {
 	res.SubPoints = vmSnap.subPoints
 	res.DurationNs = vmSnap.durationNs
 	res.FuelUsed = computeFuelUsed(fuelLimit, trace, vmErr)
+	res.TraceTruncated = trace != nil && trace.Truncated
 	res.BuiltinProfile = ExtractBuiltinProfile(trace, slowThresholdNs, topN)
 	res.Diff = mcp.ComputeFieldDiff(beforeCombined, combinePointMap(vmSnap.fields, vmSnap.tags))
 	if req.CaptureTrace {
@@ -124,7 +146,7 @@ func DebugRunPipeline(req PipelineDebugRequest) PipelineDebugResult {
 
 	if req.CompareLegacy {
 		res.LegacyCompare = runPipelineLegacyCompare(
-			name, req.Script, req.Scripts, legacyCallMap,
+			name, req.Script, req.Scripts, req.ExtraPatterns, legacyCallMap,
 			inspect.MinLanguageABI, vmSnap, vmErr,
 			req.Input, cat, baseTime, req.LogOption, req.DisableStatusMapping, req.IPDB, req.RefTable,
 		)
@@ -132,7 +154,7 @@ func DebugRunPipeline(req PipelineDebugRequest) PipelineDebugResult {
 
 	if strings.TrimSpace(req.CompareScript) != "" {
 		res.ScriptCompare = runPipelineScriptCompare(
-			name, req.CompareScript, req.Scripts, reg, legacyDispatch, abi,
+			name, req.CompareScript, req.Scripts, req.ExtraPatterns, reg, legacyDispatch, abi,
 			vmSnap, vmErr,
 			req.Input, cat, baseTime, req.LogOption, req.DisableStatusMapping, req.IPDB, req.RefTable,
 			fuelLimit, maxCallDepth, maxStringBytes,
@@ -163,6 +185,7 @@ func selectPipelineRegistry(allowNetwork bool) (*vm.FunctionRegistry, map[string
 func compilePipelineProgram(
 	name, src string,
 	companions map[string]string,
+	extraPatterns map[string]string,
 	reg *vm.FunctionRegistry,
 	abi parser.LanguageABI,
 	debugMode bool,
@@ -174,11 +197,15 @@ func compilePipelineProgram(
 		Debug:       debugMode,
 	}
 	if len(companions) > 0 {
+		prefix, err := buildExtraPatternSourcePrefix(extraPatterns)
+		if err != nil {
+			return nil, err
+		}
 		bundle := make(map[string]string, len(companions)+1)
 		for k, v := range companions {
-			bundle[k] = v
+			bundle[k] = prefix + v
 		}
-		bundle[name] = src
+		bundle[name] = prefix + src
 		progs, errs := vm.CompileBundle(bundle, opts)
 		if err := errs[name]; err != nil {
 			return nil, err
@@ -191,6 +218,27 @@ func compilePipelineProgram(
 				}
 			}
 			return nil, fmt.Errorf("failed to compile pipeline bundle %q", name)
+		}
+		return prog, nil
+	}
+	if len(extraPatterns) > 0 {
+		prefixStmts, err := buildExtraPatternStmts(extraPatterns)
+		if err != nil {
+			return nil, err
+		}
+		stmts, minABI, parseErrs := parseWithDiagnostics(name, src, abi)
+		if len(parseErrs) > 0 {
+			return nil, parseErrs[0]
+		}
+		combined := make(ast.Stmts, 0, len(prefixStmts)+len(stmts))
+		combined = append(combined, prefixStmts...)
+		combined = append(combined, stmts...)
+		prog, err := vm.CompileAST(name, combined, opts)
+		if err != nil {
+			return nil, err
+		}
+		if int(minABI) > prog.MinLanguageABI {
+			prog.MinLanguageABI = int(minABI)
 		}
 		return prog, nil
 	}
@@ -266,7 +314,7 @@ func buildPipelinePt(
 		}
 		sort.Strings(fieldKeys)
 		for _, k := range fieldKeys {
-			v := in.Fields[k]
+			v := normalizeJSONNumbersValue(in.Fields[k])
 			switch x := v.(type) {
 			case string:
 				kvs = append(kvs, point.NewKV(k, x))
@@ -300,12 +348,24 @@ func buildPipelinePt(
 				if deferredComplex == nil {
 					deferredComplex = make(map[string]any, 4)
 				}
-				deferredComplex[k] = mcp.SanitizeJSONValue(v)
+				deferredComplex[k] = sanitizeDebugValue(v)
 			}
 		}
 	}
 
-	pt := point.NewPoint(in.Measurement, kvs, point.WithTime(baseTime))
+	ptOpts := []point.Option{
+		point.WithTime(baseTime),
+		point.WithMaxFields(max(1024, len(kvs)+1)),
+		point.WithMaxTags(max(256, len(in.Tags)+1)),
+	}
+	if len(in.Tags) > 256 {
+		var tagBytes int
+		for k, v := range in.Tags {
+			tagBytes += len(k) + len(v) + 2
+		}
+		ptOpts = append(ptOpts, point.WithMaxKVComposeLen(max(64*1024, tagBytes+64)))
+	}
+	pt := point.NewPoint(in.Measurement, kvs, ptOpts...)
 	plpt := ptinput.PtWrap(cat, pt)
 	if len(deferredComplex) > 0 {
 		keys := make([]string, 0, len(deferredComplex))
@@ -421,7 +481,7 @@ func snapshotPipelinePt(plpt ptinput.PlInputPt, durationNs int64, runErr error) 
 		measurement: plpt.GetPtName(),
 		timeNs:      plpt.PtTime().UnixNano(),
 		tags:        cloneStringMap(plpt.Tags()),
-		fields:      mcp.SanitizeJSONMap(plpt.Fields()),
+		fields:      sanitizeDebugMap(plpt.Fields()),
 		dropped:     plpt.Dropped(),
 		durationNs:  durationNs,
 	}
@@ -433,10 +493,11 @@ func snapshotPipelinePt(plpt ptinput.PlInputPt, durationNs int64, runErr error) 
 		snap.subPoints = make([]SubPointSnapshot, 0, len(subs))
 		for _, sub := range subs {
 			snap.subPoints = append(snap.subPoints, SubPointSnapshot{
+				Category:    sub.Category().String(),
 				Measurement: sub.GetPtName(),
 				TimeNs:      sub.PtTime().UnixNano(),
 				Tags:        cloneStringMap(sub.Tags()),
-				Fields:      mcp.SanitizeJSONMap(sub.Fields()),
+				Fields:      sanitizeDebugMap(sub.Fields()),
 			})
 		}
 	}
@@ -451,12 +512,13 @@ func combinePointMap(fields map[string]any, tags map[string]string) map[string]a
 	for k, v := range tags {
 		out[k] = v
 	}
-	return mcp.SanitizeJSONMap(out)
+	return sanitizeDebugMap(out)
 }
 
 func runPipelineLegacyCompare(
 	name, src string,
 	companions map[string]string,
+	extraPatterns map[string]string,
 	legacyCallMap map[string]plruntime.FuncCall,
 	minLanguageABI int,
 	vmSnap pipelineSnapshot,
@@ -482,11 +544,17 @@ func runPipelineLegacyCompare(
 		return cmp
 	}
 
+	prefix, err := buildExtraPatternSourcePrefix(extraPatterns)
+	if err != nil {
+		cmp.LegacyError = err.Error()
+		return cmp
+	}
+
 	bundle := make(map[string]string, len(companions)+1)
 	for k, v := range companions {
-		bundle[k] = v
+		bundle[k] = prefix + v
 	}
-	bundle[name] = src
+	bundle[name] = prefix + src
 
 	scripts, errs := plengine.ParseScript(bundle, legacyCallMap, ptfuncs.FuncsCheckMap)
 	if lErr := errs[name]; lErr != nil {
@@ -511,7 +579,7 @@ func runPipelineLegacyCompare(
 		cmp.LegacyError = legErr.Error()
 	}
 
-	diffs, fDiff := diffPipelineSnapshots(legSnap, vmSnap)
+	diffs, fDiff := diffPipelineSnapshots(legSnap, vmSnap, false)
 	cmp.Diffs = diffs
 	if fDiff != nil && !fDiff.IsEmpty() {
 		cmp.FieldDiff = fDiff
@@ -566,6 +634,7 @@ func executePipelineLegacy(
 func runPipelineScriptCompare(
 	name, candidateSrc string,
 	companions map[string]string,
+	extraPatterns map[string]string,
 	reg *vm.FunctionRegistry,
 	legacyDispatch map[string]plruntime.FuncCall,
 	abi parser.LanguageABI,
@@ -586,7 +655,7 @@ func runPipelineScriptCompare(
 		OldDurationNs: oldSnap.durationNs,
 		OldError:      oldSnap.errStr,
 	}
-	newProg, compErr := compilePipelineProgram(name, candidateSrc, companions, reg, abi, false)
+	newProg, compErr := compilePipelineProgram(name, candidateSrc, companions, extraPatterns, reg, abi, false)
 	if compErr != nil {
 		cmp.NewError = compErr.Error()
 		cmp.Diffs = []CompareDiff{{
@@ -608,7 +677,7 @@ func runPipelineScriptCompare(
 	cmp.NewDurationNs = newSnap.durationNs
 	cmp.NewError = newSnap.errStr
 
-	diffs, fDiff := diffPipelineSnapshots(oldSnap, newSnap)
+	diffs, fDiff := diffPipelineSnapshots(oldSnap, newSnap, true)
 	cmp.Diffs = diffs
 	if fDiff != nil && !fDiff.IsEmpty() {
 		cmp.FieldDiff = fDiff
@@ -617,7 +686,7 @@ func runPipelineScriptCompare(
 	return cmp
 }
 
-func diffPipelineSnapshots(left, right pipelineSnapshot) ([]CompareDiff, *FieldDiff) {
+func diffPipelineSnapshots(left, right pipelineSnapshot, strictErrors bool) ([]CompareDiff, *FieldDiff) {
 	var diffs []CompareDiff
 
 	leftHasErr := left.errStr != ""
@@ -628,6 +697,13 @@ func diffPipelineSnapshots(left, right pipelineSnapshot) ([]CompareDiff, *FieldD
 			Left:   left.errStr,
 			Right:  right.errStr,
 			Detail: "execution error mismatch",
+		})
+	} else if strictErrors && leftHasErr && normalizeCompareError(left.errStr) != normalizeCompareError(right.errStr) {
+		diffs = append(diffs, CompareDiff{
+			Scope:  "error",
+			Left:   left.errStr,
+			Right:  right.errStr,
+			Detail: "different runtime errors",
 		})
 	}
 
@@ -706,7 +782,7 @@ func diffPipelineSnapshots(left, right pipelineSnapshot) ([]CompareDiff, *FieldD
 		}
 	}
 
-	// Sub-point diff
+	// Sub-point diff (includes Category, Measurement, TimeNs, Tags, Fields)
 	if !reflect.DeepEqual(left.subPoints, right.subPoints) {
 		diffs = append(diffs, CompareDiff{
 			Scope:  "sub_point",
@@ -762,13 +838,14 @@ func sortedFieldChangeKeys(m map[string]FieldChange) []string {
 	return keys
 }
 
-// clonePipelineInput creates an isolated copy of a PipelineInput.
+// clonePipelineInput creates an independent lossless deep copy of a PipelineInput
+// without dropping keys or injecting synthetic truncation markers.
 func clonePipelineInput(in PipelineInput) PipelineInput {
 	return PipelineInput{
 		Measurement: in.Measurement,
 		Category:    in.Category,
 		Tags:        maps.Clone(in.Tags),
-		Fields:      mcp.DeepCopyMap(in.Fields),
+		Fields:      deepCloneInputMap(in.Fields),
 		TimeNs:      in.TimeNs,
 	}
 }

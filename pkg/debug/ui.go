@@ -42,10 +42,16 @@ type PlaygroundOptions struct {
 // and additional /api/builtins and /api/debug/* inspection & debugging endpoints
 // without duplicating embedded frontend assets.
 type FullPlaygroundServer struct {
-	opts    PlaygroundOptions
-	base    *playground.Server
-	engine  *mcp.Engine
-	handler http.Handler
+	opts          PlaygroundOptions
+	defaultFuel   int64
+	maxFuel       int64
+	defaultMaxStr int
+	maxStr        int
+	defaultSteps  int
+	maxSteps      int
+	base          *playground.Server
+	engine        *mcp.Engine
+	handler       http.Handler
 }
 
 // NewFullPlaygroundServer constructs a local loopback Web Playground powered by
@@ -63,10 +69,26 @@ func NewFullPlaygroundServer(opts PlaygroundOptions) (*FullPlaygroundServer, err
 		opts.MaxBodyBytes = playground.DefaultMaxBodyBytes
 	}
 
+	defFuel, maxFuel := DefaultFuel, MaxAllowedFuel
+	if opts.DefaultFuel > 0 {
+		defFuel = clampFuel(opts.DefaultFuel)
+		maxFuel = defFuel
+	}
+	defMaxStr, maxStr := DefaultMaxStringBytes, MaxAllowedStringBytes
+	if opts.MaxStringBytes > 0 {
+		defMaxStr = clampMaxStringBytes(opts.MaxStringBytes)
+		maxStr = defMaxStr
+	}
+	defSteps, maxSteps := DefaultMaxSteps, MaxAllowedSteps
+	if opts.DefaultMaxSteps > 0 {
+		defSteps = clampMaxSteps(opts.DefaultMaxSteps)
+		maxSteps = defSteps
+	}
+
 	mcpOpts := FullMCPServerOptions(FullMCPOptions{
-		DefaultFuel:          opts.DefaultFuel,
-		MaxStringBytes:       opts.MaxStringBytes,
-		DefaultMaxSteps:      opts.DefaultMaxSteps,
+		DefaultFuel:          defFuel,
+		MaxStringBytes:       defMaxStr,
+		DefaultMaxSteps:      defSteps,
 		AllowOutboundNetwork: opts.AllowOutboundNetwork,
 	})
 
@@ -87,9 +109,15 @@ func NewFullPlaygroundServer(opts PlaygroundOptions) (*FullPlaygroundServer, err
 	}
 
 	s := &FullPlaygroundServer{
-		opts:   opts,
-		base:   base,
-		engine: mcp.NewEngine(mcpOpts),
+		opts:          opts,
+		defaultFuel:   defFuel,
+		maxFuel:       maxFuel,
+		defaultMaxStr: defMaxStr,
+		maxStr:        maxStr,
+		defaultSteps:  defSteps,
+		maxSteps:      maxSteps,
+		base:          base,
+		engine:        mcp.NewEngine(mcpOpts),
 	}
 	s.handler = s.buildHandler()
 	return s, nil
@@ -206,10 +234,28 @@ func (s *FullPlaygroundServer) handleCheck(w http.ResponseWriter, r *http.Reques
 		writePlaygroundJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request: %v", err))
 		return
 	}
-	res := s.engine.Check(req)
 	abi := resolveABI(0, req.Wave1)
+	var grokEntries []GrokAuditEntry
+	var grokSafety []Diagnostic
 	if stmts, _, _ := parseWithDiagnostics(scriptNameOrDefault(req.Name), req.Script, abi); len(stmts) > 0 {
-		res.GrokAnalyses = toMCPGrokAnalyses(AuditScriptGrok(stmts, nil))
+		grokEntries, grokSafety = auditScriptGrokWithSafety(scriptNameOrDefault(req.Name), stmts, nil)
+	}
+	if len(grokSafety) > 0 {
+		diags := make([]mcp.Diagnostic, 0, len(grokSafety))
+		for _, d := range grokSafety {
+			diags = append(diags, mcp.Diagnostic{Line: d.Line, Col: d.Col, Message: d.Message, Source: d.Source})
+		}
+		writePlaygroundJSON(w, http.StatusOK, mcp.CheckResult{
+			OK:           false,
+			Profile:      req.Profile,
+			Diagnostics:  diags,
+			GrokAnalyses: toMCPGrokAnalyses(grokEntries),
+		})
+		return
+	}
+	res := s.engine.Check(req)
+	if len(grokEntries) > 0 {
+		res.GrokAnalyses = toMCPGrokAnalyses(grokEntries)
 	}
 	writePlaygroundJSON(w, http.StatusOK, res)
 }
@@ -229,12 +275,26 @@ func (s *FullPlaygroundServer) handleRun(w http.ResponseWriter, r *http.Request)
 		writePlaygroundJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request: %v", err))
 		return
 	}
+	abi := resolveABI(0, req.Wave1)
+	var grokEntries []GrokAuditEntry
+	var grokSafety []Diagnostic
+	if stmts, _, _ := parseWithDiagnostics(scriptNameOrDefault(req.Name), req.Script, abi); len(stmts) > 0 {
+		grokEntries, grokSafety = auditScriptGrokWithSafety(scriptNameOrDefault(req.Name), stmts, nil)
+	}
+	if len(grokSafety) > 0 {
+		writePlaygroundJSON(w, http.StatusOK, mcp.RunTraceResult{
+			OK:           false,
+			Profile:      req.Profile,
+			Error:        grokSafety[0].Message,
+			GrokAnalyses: toMCPGrokAnalyses(grokEntries),
+		})
+		return
+	}
 	req.IncludeDisasm = true
 	req.IncludeSSA = true
 	res := s.engine.RunTrace(req)
-	abi := resolveABI(0, req.Wave1)
-	if stmts, _, _ := parseWithDiagnostics(scriptNameOrDefault(req.Name), req.Script, abi); len(stmts) > 0 {
-		res.GrokAnalyses = toMCPGrokAnalyses(AuditScriptGrok(stmts, nil))
+	if len(grokEntries) > 0 {
+		res.GrokAnalyses = toMCPGrokAnalyses(grokEntries)
 	}
 	writePlaygroundJSON(w, http.StatusOK, res)
 }
@@ -284,6 +344,36 @@ func (s *FullPlaygroundServer) handleDebugInspect(w http.ResponseWriter, r *http
 	writePlaygroundJSON(w, http.StatusOK, InspectPipeline(req.InspectRequest))
 }
 
+func (s *FullPlaygroundServer) boundFuel(requested int64) int64 {
+	if requested <= 0 {
+		return s.defaultFuel
+	}
+	if requested > s.maxFuel {
+		return s.maxFuel
+	}
+	return requested
+}
+
+func (s *FullPlaygroundServer) boundMaxStringBytes(requested int) int {
+	if requested <= 0 {
+		return s.defaultMaxStr
+	}
+	if requested > s.maxStr {
+		return s.maxStr
+	}
+	return requested
+}
+
+func (s *FullPlaygroundServer) boundMaxSteps(requested int) int {
+	if requested <= 0 {
+		return s.defaultSteps
+	}
+	if requested > s.maxSteps {
+		return s.maxSteps
+	}
+	return requested
+}
+
 func (s *FullPlaygroundServer) handleDebugPipeline(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writePlaygroundJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -295,10 +385,14 @@ func (s *FullPlaygroundServer) handleDebugPipeline(w http.ResponseWriter, r *htt
 		return
 	}
 	var req PipelineDebugRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeJSONPreserveInts(body, &req); err != nil {
 		writePlaygroundJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request: %v", err))
 		return
 	}
+	normalizeJSONNumbersMap(req.Input.Fields)
+	req.Fuel = s.boundFuel(req.Fuel)
+	req.MaxStringBytes = s.boundMaxStringBytes(req.MaxStringBytes)
+	req.MaxSteps = s.boundMaxSteps(req.MaxSteps)
 	if !s.opts.AllowOutboundNetwork {
 		req.AllowOutboundNetwork = false
 	}
@@ -316,10 +410,16 @@ func (s *FullPlaygroundServer) handleDebugArbiter(w http.ResponseWriter, r *http
 		return
 	}
 	var req ArbiterDebugRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeJSONPreserveInts(body, &req); err != nil {
 		writePlaygroundJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request: %v", err))
 		return
 	}
+	for k, m := range req.DQLMocks {
+		req.DQLMocks[k] = normalizeJSONNumbersMap(m)
+	}
+	req.Fuel = s.boundFuel(req.Fuel)
+	req.MaxStringBytes = s.boundMaxStringBytes(req.MaxStringBytes)
+	req.MaxSteps = s.boundMaxSteps(req.MaxSteps)
 	if !s.opts.AllowOutboundNetwork {
 		req.AllowOutboundNetwork = false
 	}
@@ -337,10 +437,21 @@ func (s *FullPlaygroundServer) handleDebugCompare(w http.ResponseWriter, r *http
 		return
 	}
 	var req BatchCompareRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeJSONPreserveInts(body, &req); err != nil {
 		writePlaygroundJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON request: %v", err))
 		return
 	}
+	for i := range req.Inputs {
+		normalizeJSONNumbersMap(req.Inputs[i].Fields)
+	}
+	for i := range req.ArbiterRuns {
+		for k, m := range req.ArbiterRuns[i].DQLMocks {
+			req.ArbiterRuns[i].DQLMocks[k] = normalizeJSONNumbersMap(m)
+		}
+	}
+	req.Fuel = s.boundFuel(req.Fuel)
+	req.MaxStringBytes = s.boundMaxStringBytes(req.MaxStringBytes)
+	req.MaxSteps = s.boundMaxSteps(req.MaxSteps)
 	writePlaygroundJSON(w, http.StatusOK, DebugBatchCompare(req))
 }
 

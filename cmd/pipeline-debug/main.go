@@ -90,8 +90,9 @@ func runInspect(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err      error
 		name     = strings.TrimSpace(*nameFlag)
 	)
+	const maxInspectScriptBytes = 4 << 20 // 4 MiB hard cap
 	if path == "" || path == "-" {
-		srcBytes, err = io.ReadAll(io.LimitReader(stdin, 4<<20))
+		srcBytes, err = readBoundedScript(stdin, maxInspectScriptBytes)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "read stdin: %v\n", err)
 			return 2
@@ -100,7 +101,18 @@ func runInspect(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			name = "stdin.p"
 		}
 	} else {
-		srcBytes, err = os.ReadFile(path)
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			_, _ = fmt.Fprintf(stderr, "read script %q: %v\n", path, openErr)
+			return 2
+		}
+		if fi, statErr := f.Stat(); statErr == nil && fi.Size() > maxInspectScriptBytes {
+			_ = f.Close()
+			_, _ = fmt.Fprintf(stderr, "read script %q: script size %d bytes exceeds limit %d bytes\n", path, fi.Size(), maxInspectScriptBytes)
+			return 2
+		}
+		srcBytes, err = readBoundedScript(f, maxInspectScriptBytes)
+		_ = f.Close()
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "read script %q: %v\n", path, err)
 			return 2
@@ -217,6 +229,17 @@ func runUI(ctx context.Context, args []string, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func readBoundedScript(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("script exceeds maximum allowed size of %d bytes", maxBytes)
+	}
+	return data, nil
 }
 
 func parseRiskRank(risk string) (int, bool) {

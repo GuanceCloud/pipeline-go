@@ -24,20 +24,22 @@ import (
 	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
 	plengine "github.com/GuanceCloud/platypus/pkg/engine"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
-	"github.com/GuanceCloud/platypus/pkg/mcp"
 	"github.com/GuanceCloud/platypus/pkg/parser"
 	"github.com/GuanceCloud/platypus/pkg/vm"
 )
 
 // DebugRunArbiter executes an Arbiter script on demand inside a Fuel/memory/step-bounded
-// sandbox with mockable DQL, trigger capture, push_log capture, stdout capture, and
-// outbound network disabled by default.
+// sandbox with mockable DQL, bounded trigger/push_log/stdout capture, and outbound
+// network disabled by default.
 func DebugRunArbiter(req ArbiterDebugRequest) ArbiterDebugResult {
 	abi := resolveABI(req.LanguageABI, req.Wave1)
 	name := scriptNameOrDefault(req.Name)
 	fuelLimit := clampFuel(req.Fuel)
 	maxStringBytes := clampMaxStringBytes(req.MaxStringBytes)
 	maxSteps := clampMaxSteps(req.MaxSteps)
+	if !req.CaptureTrace && req.MaxSteps <= 0 {
+		maxSteps = MaxAllowedSteps
+	}
 	maxCallDepth := clampMaxCallDepth(req.MaxCallDepth)
 	slowThresholdNs := clampSlowThreshold(req.SlowThresholdNs)
 	topN := clampProfileTopN(req.ProfileTopN)
@@ -66,8 +68,9 @@ func DebugRunArbiter(req ArbiterDebugRequest) ArbiterDebugResult {
 		return res
 	}
 
-	reg := arbfuncs.BuildArbiterVMRegistry(nil)
-	prog, compErr := compileArbiterProgram(name, req.Script, reg, abi, false, true)
+	arbFns := arbiterFuncsWithExtraPatterns(req.ExtraPatterns)
+	reg := arbfuncs.BuildArbiterVMRegistry(arbFns)
+	prog, compErr := compileArbiterProgramWithFuncs(name, req.Script, arbFns, reg, abi, false, true)
 	if compErr != nil {
 		diag := diagnosticFromError(compErr, "compiler")
 		res.Inspect.OK = false
@@ -103,11 +106,14 @@ func DebugRunArbiter(req ArbiterDebugRequest) ArbiterDebugResult {
 	)
 
 	res.Triggers = vmSnap.triggers
+	res.TriggersTruncated = vmSnap.triggersTruncated
 	res.PushLogs = vmSnap.pushLogs
+	res.PushLogsTruncated = vmSnap.pushLogsTruncated
 	res.Stdout = vmSnap.stdout
 	res.Options = vmSnap.options
 	res.DurationNs = vmSnap.durationNs
 	res.FuelUsed = computeFuelUsed(fuelLimit, trace, vmErr)
+	res.TraceTruncated = trace != nil && trace.Truncated
 	res.BuiltinProfile = ExtractBuiltinProfile(trace, slowThresholdNs, topN)
 	if req.CaptureTrace {
 		res.Trace = trace
@@ -121,14 +127,14 @@ func DebugRunArbiter(req ArbiterDebugRequest) ArbiterDebugResult {
 
 	if req.CompareLegacy {
 		res.LegacyCompare = runArbiterLegacyCompare(
-			name, req.Script, inspect.MinLanguageABI,
+			name, req.Script, arbFns, inspect.MinLanguageABI,
 			vmSnap, vmErr, envCfg,
 		)
 	}
 
 	if strings.TrimSpace(req.CompareScript) != "" {
 		res.ScriptCompare = runArbiterScriptCompare(
-			name, req.CompareScript, reg, abi,
+			name, req.CompareScript, arbFns, reg, abi,
 			vmSnap, envCfg,
 			fuelLimit, maxCallDepth, maxStringBytes,
 		)
@@ -204,25 +210,34 @@ func newArbiterRunHandles(cfg arbiterRunEnvConfig) *arbiterRunHandles {
 }
 
 type arbiterSnapshot struct {
-	triggers   []trigger.Data
-	pushLogs   []PushLogEntry
-	stdout     string
-	options    *opt.Option
-	durationNs int64
-	errStr     string
+	triggers          []trigger.Data
+	triggersTruncated bool
+	pushLogs          []PushLogEntry
+	pushLogsTruncated bool
+	stdout            string
+	options           *opt.Option
+	durationNs        int64
+	errStr            string
 }
 
 func snapshotArbiter(h *arbiterRunHandles, durationNs int64, runErr error) arbiterSnapshot {
 	rawTrigs := h.tr.Result()
 	var trigs []trigger.Data
+	trigsTruncated := false
 	if len(rawTrigs) > 0 {
-		trigs = make([]trigger.Data, len(rawTrigs))
-		for i, t := range rawTrigs {
+		limit := len(rawTrigs)
+		if limit > maxCapturedTriggers {
+			limit = maxCapturedTriggers
+			trigsTruncated = true
+		}
+		trigs = make([]trigger.Data, limit)
+		for i := 0; i < limit; i++ {
+			t := rawTrigs[i]
 			trigs[i] = trigger.Data{
-				Result:             mcp.SanitizeJSONValue(t.Result),
+				Result:             sanitizeDebugValue(t.Result),
 				Status:             t.Status,
 				DimensionTags:      cloneStringMap(t.DimensionTags),
-				RelatedData:        mcp.SanitizeJSONMap(t.RelatedData),
+				RelatedData:        sanitizeDebugMap(t.RelatedData),
 				CheckWorkspaceUUID: t.CheckWorkspaceUUID,
 			}
 		}
@@ -235,11 +250,13 @@ func snapshotArbiter(h *arbiterRunHandles, durationNs int64, runErr error) arbit
 	}
 
 	snap := arbiterSnapshot{
-		triggers:   trigs,
-		pushLogs:   h.logRec.Entries(),
-		stdout:     h.stdout.String(),
-		options:    optSnap,
-		durationNs: durationNs,
+		triggers:          trigs,
+		triggersTruncated: trigsTruncated,
+		pushLogs:          h.logRec.Entries(),
+		pushLogsTruncated: h.logRec.Truncated(),
+		stdout:            h.stdout.String(),
+		options:           optSnap,
+		durationNs:        durationNs,
 	}
 	if runErr != nil {
 		snap.errStr = runErr.Error()
@@ -300,6 +317,7 @@ func executeArbiterVM(
 
 func runArbiterLegacyCompare(
 	name, src string,
+	fns map[string]*runtimev2.Fn,
 	minLanguageABI int,
 	vmSnap arbiterSnapshot,
 	vmErr error,
@@ -318,7 +336,7 @@ func runArbiterLegacyCompare(
 		return cmp
 	}
 
-	legacyScript, lErr := plengine.ParseV2(name, src, maps.Clone(arbfuncs.Funcs))
+	legacyScript, lErr := plengine.ParseV2(name, src, maps.Clone(fns))
 	if lErr != nil {
 		cmp.LegacyError = lErr.Error()
 		cmp.Diffs = []CompareDiff{{
@@ -330,7 +348,7 @@ func runArbiterLegacyCompare(
 		return cmp
 	}
 	if strings.Contains(src, "dql") {
-		arbfuncs.PlanCalls(legacyScript.Stmts, arbfuncs.Funcs, nil)
+		arbfuncs.PlanCalls(legacyScript.Stmts, fns, nil)
 	}
 
 	legSnap, runErr := executeArbiterLegacy(legacyScript, envCfg)
@@ -339,7 +357,7 @@ func runArbiterLegacyCompare(
 		cmp.LegacyError = runErr.Error()
 	}
 
-	diffs := diffArbiterSnapshots(legSnap, vmSnap)
+	diffs := diffArbiterSnapshots(legSnap, vmSnap, false)
 	cmp.Diffs = diffs
 	cmp.ParityOK = len(diffs) == 0
 	return cmp
@@ -365,6 +383,7 @@ func executeArbiterLegacy(script *runtimev2.Script, envCfg arbiterRunEnvConfig) 
 
 func runArbiterScriptCompare(
 	name, candidateSrc string,
+	fns map[string]*runtimev2.Fn,
 	reg *vm.FunctionRegistry,
 	abi parser.LanguageABI,
 	oldSnap arbiterSnapshot,
@@ -377,7 +396,7 @@ func runArbiterScriptCompare(
 		OldDurationNs: oldSnap.durationNs,
 		OldError:      oldSnap.errStr,
 	}
-	newProg, compErr := compileArbiterProgram(name, candidateSrc, reg, abi, false, false)
+	newProg, compErr := compileArbiterProgramWithFuncs(name, candidateSrc, fns, reg, abi, false, false)
 	if compErr != nil {
 		cmp.NewError = compErr.Error()
 		cmp.Diffs = []CompareDiff{{
@@ -393,24 +412,33 @@ func runArbiterScriptCompare(
 	cmp.NewDurationNs = newSnap.durationNs
 	cmp.NewError = newSnap.errStr
 
-	diffs := diffArbiterSnapshots(oldSnap, newSnap)
+	diffs := diffArbiterSnapshots(oldSnap, newSnap, true)
 	cmp.Diffs = diffs
 	cmp.Matched = len(diffs) == 0
 	return cmp
 }
 
-func diffArbiterSnapshots(left, right arbiterSnapshot) []CompareDiff {
+func diffArbiterSnapshots(left, right arbiterSnapshot, strictErrors bool) []CompareDiff {
 	var diffs []CompareDiff
 
-	if (left.errStr != "") != (right.errStr != "") {
+	leftHasErr := left.errStr != ""
+	rightHasErr := right.errStr != ""
+	if leftHasErr != rightHasErr {
 		diffs = append(diffs, CompareDiff{
 			Scope:  "error",
 			Left:   left.errStr,
 			Right:  right.errStr,
 			Detail: "execution error mismatch",
 		})
+	} else if strictErrors && leftHasErr && normalizeCompareError(left.errStr) != normalizeCompareError(right.errStr) {
+		diffs = append(diffs, CompareDiff{
+			Scope:  "error",
+			Left:   left.errStr,
+			Right:  right.errStr,
+			Detail: "different runtime errors",
+		})
 	}
-	if !reflect.DeepEqual(left.triggers, right.triggers) {
+	if !reflect.DeepEqual(left.triggers, right.triggers) || left.triggersTruncated != right.triggersTruncated {
 		diffs = append(diffs, CompareDiff{
 			Scope:  "trigger",
 			Left:   left.triggers,
@@ -418,7 +446,7 @@ func diffArbiterSnapshots(left, right arbiterSnapshot) []CompareDiff {
 			Detail: fmt.Sprintf("triggers differ (left=%d, right=%d)", len(left.triggers), len(right.triggers)),
 		})
 	}
-	if !reflect.DeepEqual(left.pushLogs, right.pushLogs) {
+	if !reflect.DeepEqual(left.pushLogs, right.pushLogs) || left.pushLogsTruncated != right.pushLogsTruncated {
 		diffs = append(diffs, CompareDiff{
 			Scope:  "push_log",
 			Left:   left.pushLogs,
@@ -490,12 +518,12 @@ func runPipelineBatchCompare(
 	}
 
 	reg, _, legacyDispatch := sandboxedPipelineFuncs()
-	oldProg, err := compilePipelineProgram("old.p", req.OldScript, nil, reg, abi, false)
+	oldProg, err := compilePipelineProgram("old.p", req.OldScript, nil, nil, reg, abi, false)
 	if err != nil {
 		res.Error = fmt.Sprintf("compile old_script: %v", err)
 		return res
 	}
-	newProg, err := compilePipelineProgram("new.p", req.NewScript, nil, reg, abi, false)
+	newProg, err := compilePipelineProgram("new.p", req.NewScript, nil, nil, reg, abi, false)
 	if err != nil {
 		res.Error = fmt.Sprintf("compile new_script: %v", err)
 		return res
@@ -530,7 +558,7 @@ func runPipelineBatchCompare(
 			fuelLimit, DefaultMaxCallDepth, maxStringBytes, 0, false, false, false,
 		)
 
-		diffs, fDiff := diffPipelineSnapshots(oldSnap, newSnap)
+		diffs, fDiff := diffPipelineSnapshots(oldSnap, newSnap, true)
 		cmp := ScriptCompareResult{
 			Matched:       len(diffs) == 0,
 			Diffs:         diffs,
@@ -571,12 +599,12 @@ func runArbiterBatchCompare(
 	}
 
 	reg := arbfuncs.BuildArbiterVMRegistry(nil)
-	oldProg, err := compileArbiterProgram("old.p", req.OldScript, reg, abi, false, false)
+	oldProg, err := compileArbiterProgramWithFuncs("old.p", req.OldScript, arbfuncs.Funcs, reg, abi, false, false)
 	if err != nil {
 		res.Error = fmt.Sprintf("compile old_script: %v", err)
 		return res
 	}
-	newProg, err := compileArbiterProgram("new.p", req.NewScript, reg, abi, false, false)
+	newProg, err := compileArbiterProgramWithFuncs("new.p", req.NewScript, arbfuncs.Funcs, reg, abi, false, false)
 	if err != nil {
 		res.Error = fmt.Sprintf("compile new_script: %v", err)
 		return res
@@ -599,7 +627,7 @@ func runArbiterBatchCompare(
 		oldSnap, _, _ := executeArbiterVM(oldProg, envCfg, fuelLimit, DefaultMaxCallDepth, maxStringBytes, 0, false, false, false)
 		newSnap, _, _ := executeArbiterVM(newProg, envCfg, fuelLimit, DefaultMaxCallDepth, maxStringBytes, 0, false, false, false)
 
-		diffs := diffArbiterSnapshots(oldSnap, newSnap)
+		diffs := diffArbiterSnapshots(oldSnap, newSnap, true)
 		cmp := ScriptCompareResult{
 			Matched:       len(diffs) == 0,
 			Diffs:         diffs,
