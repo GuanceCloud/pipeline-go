@@ -6,12 +6,12 @@ github.com/DataDog/datadog-go/v5 v5.1.1 h1:JLZ6s2K1pG2h9GkvEvMdEGqMDyVLEAccdX5Tl
 github.com/DataDog/datadog-go/v5 v5.1.1/go.mod h1:KhiYb2Badlv9/rofz+OznKoEF5XKTonWyhx5K83AP8E=
 github.com/GuanceCloud/cliutils v1.1.22-0.20260326081525-39733a0223bf h1:jv3sbJVjOB/YYeqMUg7tsBBL2zTlovGLLtIMnzar+lo=
 github.com/GuanceCloud/cliutils v1.1.22-0.20260326081525-39733a0223bf/go.mod h1:srJuHkdED/YhjaIayQUJhmPBkmmVPzUX0hsbdIhYd5g=
-github.com/GuanceCloud/grok v1.2.1 h1:pe6soUjUOCJIiVqIiIl2xPWkilMeplx3s8Jvm639FJ8=
-github.com/GuanceCloud/grok v1.2.1/go.mod h1:AeiXV1KQ6E62Xy5aC63TF+QhMcye8HvxCl/G/WFP6EM=
+github.com/GuanceCloud/grok v1.2.2 h1:Npzm1Y6TzoiOJCw+M9b4M74xG+ROigcX3TwHA9tvQHo=
+github.com/GuanceCloud/grok v1.2.2/go.mod h1:AeiXV1KQ6E62Xy5aC63TF+QhMcye8HvxCl/G/WFP6EM=
 github.com/GuanceCloud/influxdb1-client v0.1.8 h1:7XNICWcW+NxAHFkzQ8mkOCKA/8U2WNH5m+Hm9g0vz4k=
 github.com/GuanceCloud/influxdb1-client v0.1.8/go.mod h1:4HC4b/O653/ezBiHMPBnHYnHCCfsNT2LvCr7wNLngw4=
-github.com/GuanceCloud/platypus v0.3.5-0.20261228111859-fe101850bd5a h1:WFaEIrrgmKgcOX7SQ4IAJYWgiF0XHXSCId7Wbss/b34=
-github.com/GuanceCloud/platypus v0.3.5-0.20261228111859-fe101850bd5a/go.mod h1:OyvTEmGVhEdfFiDLdI+ZwdPVNrcdpB+DFflteMZaJSk=
+github.com/GuanceCloud/platypus v0.3.5-0.20261228140443-f98beaf8615a h1:mo85G1k8ezmb07QqCYHbMPVxZ5YRcecR9n5onsccNNs=
+github.com/GuanceCloud/platypus v0.3.5-0.20261228140443-f98beaf8615a/go.mod h1:6XnoYD6fjjo2HdOx5p/27WLYbZPyEytBKzG+sqFqIs8=
 github.com/Microsoft/go-winio v0.5.0/go.mod h1:JPGBdM1cNvN/6ISo+n8V5iA4v8pBzdOpzfwIujj1a84=
 github.com/Microsoft/go-winio v0.5.1/go.mod h1:JPGBdM1cNvN/6ISo+n8V5iA4v8pBzdOpzfwIujj1a84=
 github.com/Microsoft/go-winio v0.6.1 h1:9/kr64B9VUZrLm5YYwbGtUJnMgqWVOdUAXu6Migciow=
