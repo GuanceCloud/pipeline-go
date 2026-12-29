@@ -185,6 +185,14 @@ func requestURLBlocked(target string) bool {
 	return requestURLBlockedCtx(context.Background(), target)
 }
 
+func requestURLSyntaxBlocked(target string) bool {
+	urlP, err := url.Parse(target)
+	if err != nil || urlP == nil {
+		return true
+	}
+	return (urlP.Scheme != "http" && urlP.Scheme != "https") || urlP.Hostname() == ""
+}
+
 func requestURLBlockedCtx(ctx context.Context, target string) bool {
 	policy := gNetFilterPolicy.Load()
 	lookup := func(host string) ([]net.IP, error) {
@@ -332,6 +340,11 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 				funcExpr.Param[4].StartPos())
 		}
 		prefix, _ = prefixVal.(string)
+	}
+
+	if requestURLSyntaxBlocked(urlStr) {
+		ctx.Regs.ReturnAppend(nil, ast.Nil)
+		return nil
 	}
 
 	var headers any
