@@ -2171,7 +2171,18 @@ func specJSON() vm.FunctionSpec {
 				err    error
 			)
 			if c.gjsonPath != nil && c.gjsonPath.ok {
-				valRaw, err = jsonRawGetByPathParts(cont, c.gjsonPath.parts)
+				if pv != nil {
+					if raw, _, found, supported := pv.JSONIndexLookupParts(cont, c.gjsonPath.parts); supported {
+						if !found {
+							return 0, nil
+						}
+						valRaw = raw
+					} else {
+						valRaw, err = jsonRawGetByPathParts(cont, c.gjsonPath.parts)
+					}
+				} else {
+					valRaw, err = jsonRawGetByPathParts(cont, c.gjsonPath.parts)
+				}
 			} else {
 				valRaw, err = jsonRawGet(cont, cd.jpath)
 			}
@@ -2284,11 +2295,37 @@ func specGJSON() vm.FunctionSpec {
 			if !depthOK || !validateGJSONPath(cont, depth, pathVal.Str) {
 				return 0, nil
 			}
+			var mv vm.Value
+			if pv != nil {
+				if raw, kind, found, supported := pv.JSONIndexLookup(cont, pathVal.Str); supported {
+					if !found || len(raw) > maxJSONInputBytes {
+						return 0, nil
+					}
+					switch kind {
+					case ptinput.JSONKindNumber:
+						f, _ := strconv.ParseFloat(raw, 64)
+						mv = vm.FloatValue(f)
+					case ptinput.JSONKindTrue:
+						mv = vm.BoolValue(true)
+					case ptinput.JSONKindFalse:
+						mv = vm.BoolValue(false)
+					case ptinput.JSONKindString:
+						mv = vm.StringValue(raw[1 : len(raw)-1])
+					case ptinput.JSONKindStringEscaped:
+						mv = vm.StringValue(ptinput.UnescapeGJSONString(raw[1 : len(raw)-1]))
+					case ptinput.JSONKindObject, ptinput.JSONKindArray:
+						mv = vm.StringValue(raw)
+					default: // JSONKindNull
+						return 0, nil
+					}
+					vmSetPointVal(v, vmNormKey(targetKey), mv, false, false)
+					return 0, nil
+				}
+			}
 			res := gjson.Get(cont, pathVal.Str)
 			if len(res.Raw) > maxJSONInputBytes {
 				return 0, nil
 			}
-			var mv vm.Value
 			switch res.Type {
 			case gjson.Number:
 				mv = vm.FloatValue(res.Float())
@@ -3168,7 +3205,7 @@ func specGroupIn() vm.FunctionSpec {
 				setSlice = cd.staticSet
 			} else if cd.setIsVar {
 				if sv, exists := v.ResolveKey(cd.setVarName); exists && sv.Kind == vm.KindList {
-					if list, ok := v.Objects.ListSlice(sv); ok {
+					if list, ok := v.Objects.ListReadOnly(sv); ok {
 						setSlice = list
 					}
 				}

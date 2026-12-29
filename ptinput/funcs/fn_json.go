@@ -6,12 +6,12 @@
 package funcs
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
 
-	"github.com/goccy/go-json"
 	"github.com/tidwall/gjson"
 
 	"github.com/GuanceCloud/pipeline-go/ptinput"

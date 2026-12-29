@@ -176,6 +176,7 @@ type PointView struct {
 	lastJSONDepth   int
 	lastJSONDepthOK bool
 	hasJSONDepth    bool
+	jsonIdx         *JSONDocIndex // lazily allocated incremental JSON structural index for gjson/json
 
 	disableStatusMapping bool
 	aggBuckets           *plmap.AggBuckets
@@ -241,6 +242,9 @@ func (pv *PointView) Reset() {
 	pv.lastJSONDepth = 0
 	pv.lastJSONDepthOK = false
 	pv.hasJSONDepth = false
+	if pv.jsonIdx != nil {
+		pv.jsonIdx.Reset()
+	}
 	pv.disableStatusMapping = false
 	pv.aggBuckets = nil
 	pv.ipdb = nil
@@ -413,6 +417,24 @@ func (pv *PointView) CacheJSONDepth(s string, depth int, withinLimit bool) {
 	pv.hasJSONDepth = true
 }
 
+// JSONIndexLookup resolves a simple gjson path against doc using the PointView's
+// pooled incremental JSON structural index.
+func (pv *PointView) JSONIndexLookup(doc, path string) (raw string, kind JSONValueKind, found bool, supported bool) {
+	if pv.jsonIdx == nil {
+		pv.jsonIdx = &JSONDocIndex{}
+	}
+	return pv.jsonIdx.GetSimple(doc, path)
+}
+
+// JSONIndexLookupParts resolves pre-split literal JSON path parts against doc
+// using the PointView's pooled incremental JSON structural index.
+func (pv *PointView) JSONIndexLookupParts(doc string, parts []string) (raw string, kind JSONValueKind, found bool, supported bool) {
+	if pv.jsonIdx == nil {
+		pv.jsonIdx = &JSONDocIndex{}
+	}
+	return pv.jsonIdx.GetParts(doc, parts)
+}
+
 // StatusSlot returns the cached FieldSlot for "status" in the bound schema, if present.
 func (pv *PointView) StatusSlot() (FieldSlot, bool) {
 	if pv.schema != nil && pv.schema.statusSlot >= 0 {
@@ -433,6 +455,9 @@ func (pv *PointView) bindPoint(pt *point.Point, cat point.Category, schema *Fiel
 	pv.lastJSONDepth = 0
 	pv.lastJSONDepthOK = false
 	pv.hasJSONDepth = false
+	if pv.jsonIdx != nil {
+		pv.jsonIdx.Reset()
+	}
 	pv.dirtyList = pv.dirtyList[:0]
 	pv.slotAdapter.pv = pv
 

@@ -6,6 +6,7 @@
 package funcs
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"sort"
@@ -15,18 +16,33 @@ import (
 	"unicode/utf8"
 
 	"github.com/GuanceCloud/platypus/pkg/vm"
-	"github.com/goccy/go-json"
 )
 
 const (
 	maxVMMarshalJSONDepth      = 1000
 	maxPooledVMMarshalBufBytes = 64 << 10
+	maxPooledParseVals         = 2048
+	maxPooledParseKVs          = 1024
 )
 
 var vmMarshalJSONBufPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, 0, 512)
 		return &b
+	},
+}
+
+type vmJSONParseScratch struct {
+	vals []vm.Value
+	kvs  []vmJSONKV
+}
+
+var vmJSONParseScratchPool = sync.Pool{
+	New: func() any {
+		return &vmJSONParseScratch{
+			vals: make([]vm.Value, 0, 32),
+			kvs:  make([]vmJSONKV, 0, 32),
+		}
 	},
 }
 
@@ -40,7 +56,22 @@ var (
 // into VM ObjectStore values in a single pass while enforcing maxDepth.
 // Returns (val, depthExceeded, ok).
 func parseStrictJSONToVM(store *vm.ObjectStore, s string, maxDepth int) (vm.Value, bool, bool) {
-	val, nextI, depthExceeded, ok := parseStrictJSONVal(store, s, 0, 0, maxDepth)
+	sc := vmJSONParseScratchPool.Get().(*vmJSONParseScratch)
+	sc.vals = sc.vals[:0]
+	sc.kvs = sc.kvs[:0]
+	val, nextI, depthExceeded, ok := parseStrictJSONVal(store, sc, s, 0, 0, maxDepth)
+	// Always clear residual scratch entries on error paths so input substrings are never retained.
+	if len(sc.vals) > 0 {
+		clear(sc.vals)
+		sc.vals = sc.vals[:0]
+	}
+	if len(sc.kvs) > 0 {
+		clear(sc.kvs)
+		sc.kvs = sc.kvs[:0]
+	}
+	if cap(sc.vals) <= maxPooledParseVals && cap(sc.kvs) <= maxPooledParseKVs {
+		vmJSONParseScratchPool.Put(sc)
+	}
 	if depthExceeded {
 		return vm.NilValue(), true, false
 	}
@@ -54,7 +85,7 @@ func parseStrictJSONToVM(store *vm.ObjectStore, s string, maxDepth int) (vm.Valu
 	return val, false, true
 }
 
-func parseStrictJSONVal(store *vm.ObjectStore, s string, i, depth, maxDepth int) (vm.Value, int, bool, bool) {
+func parseStrictJSONVal(store *vm.ObjectStore, sc *vmJSONParseScratch, s string, i, depth, maxDepth int) (vm.Value, int, bool, bool) {
 	i = skipJSONWS(s, i)
 	if i >= len(s) {
 		return vm.NilValue(), i, false, false
@@ -73,32 +104,51 @@ func parseStrictJSONVal(store *vm.ObjectStore, s string, i, depth, maxDepth int)
 			ref := store.AllocSmallMap(0)
 			return vm.MapRefValue(ref), i + 1, false, true
 		}
-		ref := store.AllocSmallMap(4)
+		base := len(sc.kvs)
 		for {
 			if i >= len(s) || s[i] != '"' {
+				clear(sc.kvs[base:])
+				sc.kvs = sc.kvs[:base]
 				return vm.NilValue(), i, false, false
 			}
 			key, kEnd, ok := parseStrictJSONString(s, i)
 			if !ok {
+				clear(sc.kvs[base:])
+				sc.kvs = sc.kvs[:base]
 				return vm.NilValue(), kEnd, false, false
 			}
 			i = skipJSONWS(s, kEnd)
 			if i >= len(s) || s[i] != ':' {
+				clear(sc.kvs[base:])
+				sc.kvs = sc.kvs[:base]
 				return vm.NilValue(), i, false, false
 			}
-			val, nextI, depthExceeded, ok := parseStrictJSONVal(store, s, i+1, nextDepth, maxDepth)
+			val, nextI, depthExceeded, ok := parseStrictJSONVal(store, sc, s, i+1, nextDepth, maxDepth)
 			if !ok {
+				clear(sc.kvs[base:])
+				sc.kvs = sc.kvs[:base]
 				return vm.NilValue(), nextI, depthExceeded, false
 			}
-			store.MapSet(ref, key, val)
+			sc.kvs = append(sc.kvs, vmJSONKV{k: key, v: val})
 			i = skipJSONWS(s, nextI)
 			if i >= len(s) {
+				clear(sc.kvs[base:])
+				sc.kvs = sc.kvs[:base]
 				return vm.NilValue(), i, false, false
 			}
 			if s[i] == '}' {
+				kvs := sc.kvs[base:]
+				ref := store.AllocSmallMap(len(kvs))
+				for idx := range kvs {
+					store.MapSet(ref, kvs[idx].k, kvs[idx].v)
+				}
+				clear(kvs)
+				sc.kvs = sc.kvs[:base]
 				return vm.MapRefValue(ref), i + 1, false, true
 			}
 			if s[i] != ',' {
+				clear(sc.kvs[base:])
+				sc.kvs = sc.kvs[:base]
 				return vm.NilValue(), i, false, false
 			}
 			i = skipJSONWS(s, i+1)
@@ -114,25 +164,34 @@ func parseStrictJSONVal(store *vm.ObjectStore, s string, i, depth, maxDepth int)
 			return vm.NilValue(), i, false, false
 		}
 		if s[i] == ']' {
-			ref, _ := store.AllocList(0)
+			ref := store.PutListCopy(nil)
 			return vm.ListRefValue(ref), i + 1, false, true
 		}
-		ref, list := store.AllocList(4)
+		base := len(sc.vals)
 		for {
-			val, nextI, depthExceeded, ok := parseStrictJSONVal(store, s, i, nextDepth, maxDepth)
+			val, nextI, depthExceeded, ok := parseStrictJSONVal(store, sc, s, i, nextDepth, maxDepth)
 			if !ok {
+				clear(sc.vals[base:])
+				sc.vals = sc.vals[:base]
 				return vm.NilValue(), nextI, depthExceeded, false
 			}
-			list = append(list, val)
+			sc.vals = append(sc.vals, val)
 			i = skipJSONWS(s, nextI)
 			if i >= len(s) {
+				clear(sc.vals[base:])
+				sc.vals = sc.vals[:base]
 				return vm.NilValue(), i, false, false
 			}
 			if s[i] == ']' {
-				store.SetList(ref, list)
+				elems := sc.vals[base:]
+				ref := store.PutListCopy(elems)
+				clear(elems)
+				sc.vals = sc.vals[:base]
 				return vm.ListRefValue(ref), i + 1, false, true
 			}
 			if s[i] != ',' {
+				clear(sc.vals[base:])
+				sc.vals = sc.vals[:base]
 				return vm.NilValue(), i, false, false
 			}
 			i = skipJSONWS(s, i+1)
@@ -184,6 +243,14 @@ func parseStrictJSONString(s string, i int) (string, int, bool) {
 		}
 		if c < 0x20 {
 			return "", i, false
+		}
+		if c >= utf8.RuneSelf {
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && sz == 1 {
+				return parseEscapedJSONString(s, start, i)
+			}
+			i += sz
+			continue
 		}
 		i++
 	}
@@ -257,6 +324,18 @@ func finishEscapedJSONString(s string, i int, buf []byte) (string, int, bool) {
 		}
 		if c < 0x20 {
 			return "", i, false
+		}
+		if c >= utf8.RuneSelf {
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && sz == 1 {
+				buf = append(buf, s[spanStart:i]...)
+				buf = utf8.AppendRune(buf, utf8.RuneError)
+				i++
+				spanStart = i
+				continue
+			}
+			i += sz
+			continue
 		}
 		i++
 	}
@@ -427,18 +506,17 @@ func appendVMJSON(
 		if nextMap != nil {
 			defer delete(nextMap, key)
 		}
-		n, ok := store.ListLen(val)
-		if !ok || n == 0 {
+		list, ok := store.ListReadOnly(val)
+		if !ok || len(list) == 0 {
 			return append(dst, "[]"...), nil
 		}
 		dst = append(dst, '[')
-		for i := 0; i < n; i++ {
+		for i := range list {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
-			elem, _ := store.ListGet(val, i)
 			var err error
-			dst, err = appendVMJSON(dst, store, elem, depth+1, nextStack, nextMap)
+			dst, err = appendVMJSON(dst, store, list[i], depth+1, nextStack, nextMap)
 			if err != nil {
 				return nil, err
 			}
@@ -563,7 +641,16 @@ func appendJSONFloat(dst []byte, f float64) ([]byte, error) {
 	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
 		fmtChar = 'e'
 	}
-	return strconv.AppendFloat(dst, f, fmtChar, -1, 64), nil
+	dst = strconv.AppendFloat(dst, f, fmtChar, -1, 64)
+	if fmtChar == 'e' {
+		// Match encoding/json: trim leading '0' from 2-digit negative exponents (e.g. e-07 -> e-7).
+		n := len(dst)
+		if n >= 4 && dst[n-4] == 'e' && dst[n-3] == '-' && dst[n-2] == '0' {
+			dst[n-2] = dst[n-1]
+			dst = dst[:n-1]
+		}
+	}
+	return dst, nil
 }
 
 const jsonHexDigits = "0123456789abcdef"

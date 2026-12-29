@@ -417,7 +417,7 @@ func specJSONAll() vm.FunctionSpec {
 					includeKeys = nil
 					includeProvided = false
 				case vm.KindList:
-					list, _ := v.Objects.ListSlice(arg)
+					list, _ := v.Objects.ListReadOnly(arg)
 					includeKeys = make(map[string]struct{}, len(list))
 					for _, elem := range list {
 						if elem.Kind != vm.KindString {
@@ -440,7 +440,7 @@ func specJSONAll() vm.FunctionSpec {
 					keyPatterns = nil
 					patternsProvided = false
 				case vm.KindList:
-					list, _ := v.Objects.ListSlice(arg)
+					list, _ := v.Objects.ListReadOnly(arg)
 					if len(list) > maxWildcardPatternCount {
 						return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, cd.patternsIdx),
 							fmt.Sprintf("key_patterns count %d exceeds max %d", len(list), maxWildcardPatternCount))
@@ -612,7 +612,7 @@ func specKVSplit() vm.FunctionSpec {
 			if !cd.includeStatic && cd.includeIdx >= 0 && cd.includeIdx < len(args) {
 				arg := args[cd.includeIdx]
 				if arg.Kind == vm.KindList {
-					if list, ok := v.Objects.ListSlice(arg); ok && len(list) > 0 {
+					if list, ok := v.Objects.ListReadOnly(arg); ok && len(list) > 0 {
 						includeSet = make(map[string]struct{}, len(list))
 						for _, elem := range list {
 							if elem.Kind == vm.KindString {
@@ -1174,7 +1174,7 @@ func specAppend() vm.FunctionSpec {
 				}
 				return 1, nil
 			}
-			src, ok := v.Objects.ListSlice(args[0])
+			src, ok := v.Objects.ListReadOnly(args[0])
 			if !ok {
 				if len(dst) > 0 {
 					dst[0].SetNil()
@@ -1185,8 +1185,17 @@ func specAppend() vm.FunctionSpec {
 				return 0, errchain.NewErr(v.Program().Name, site.Pos,
 					fmt.Sprintf("append list length exceeds max limit %d", maxAppendListLen))
 			}
-			// Always copy into a fresh backing slice so appending to a list with
-			// spare capacity (e.g. from load_json) never aliases/corrupts sibling lists.
+			// Always copy into an independent list (arena-backed for small lists)
+			// so appending never aliases or mutates sibling lists.
+			if len(src) < 16 {
+				var tmp [16]vm.Value
+				copy(tmp[:], src)
+				tmp[len(src)] = args[1]
+				if len(dst) > 0 {
+					dst[0] = vm.ListRefValue(v.Objects.PutListCopy(tmp[:len(src)+1]))
+				}
+				return 1, nil
+			}
 			out := make([]vm.Value, len(src)+1)
 			copy(out, src)
 			out[len(src)] = args[1]
@@ -1320,18 +1329,19 @@ func specDelete() vm.FunctionSpec {
 						default:
 							return 0, nil
 						}
-						list, ok := v.Objects.ListSlice(cur)
+						n, ok := v.Objects.ListLen(cur)
 						if !ok {
 							return 0, nil
 						}
 						idx := int(idx64)
 						if idx < 0 {
-							idx = len(list) + idx
+							idx = n + idx
 						}
-						if idx < 0 || idx >= len(list) {
+						elem, ok := v.Objects.ListGet(cur, idx)
+						if !ok {
 							return 0, nil
 						}
-						cur = list[idx]
+						cur = elem
 					default:
 						return 0, nil
 					}
@@ -1910,7 +1920,7 @@ func specPtKvsSetMap() vm.FunctionSpec {
 			filterExact := cd.filterExact
 			if !cd.exactStatic {
 				if slots[1].Kind == vm.KindList {
-					list, _ := v.Objects.ListSlice(slots[1])
+					list, _ := v.Objects.ListReadOnly(slots[1])
 					exactKeys = make(map[string]struct{}, len(list))
 					for _, elem := range list {
 						if elem.Kind != vm.KindString {
@@ -1931,7 +1941,7 @@ func specPtKvsSetMap() vm.FunctionSpec {
 			filterPatterns := cd.filterPatterns
 			if !cd.patternsStatic {
 				if slots[2].Kind == vm.KindList {
-					list, _ := v.Objects.ListSlice(slots[2])
+					list, _ := v.Objects.ListReadOnly(slots[2])
 					if len(list) > maxWildcardPatternCount {
 						return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, slotPos[2]),
 							fmt.Sprintf("key_patterns count %d exceeds max %d", len(list), maxWildcardPatternCount))
