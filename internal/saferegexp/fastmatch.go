@@ -122,6 +122,15 @@ func isPureASCIIRunes(rs []rune) bool {
 	return true
 }
 
+func hasRuneError(rs []rune) bool {
+	for _, r := range rs {
+		if r == utf8.RuneError {
+			return true
+		}
+	}
+	return false
+}
+
 func toLowerASCII(s string) (lower string, hasUnicodeFold bool) {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -522,6 +531,11 @@ func (m *Matcher) tryCompileLiteral(root *syntax.Regexp) bool {
 		if fold && !isPureASCIIRunes(p.Rune) {
 			return false
 		}
+		if hasRuneError(p.Rune) {
+			// U+FFFD in a regex literal matches invalid UTF-8 bytes via DecodeRuneInString,
+			// which byte-level string operations do not match.
+			return false
+		}
 		b.WriteString(string(p.Rune))
 	}
 	lit := b.String()
@@ -612,6 +626,9 @@ func (m *Matcher) tryCompileAnchoredAlternation(root *syntax.Regexp) bool {
 				return "", false
 			}
 			if fold && !isPureASCIIRunes(n.Rune) {
+				return "", false
+			}
+			if hasRuneError(n.Rune) {
 				return "", false
 			}
 			b.WriteString(string(n.Rune))
@@ -806,7 +823,7 @@ func analyzeLiteralReplaceFast(pattern string) replaceFastSpec {
 
 	var b strings.Builder
 	for _, p := range parts {
-		if p.Op != syntax.OpLiteral || p.Flags&syntax.FoldCase != 0 {
+		if p.Op != syntax.OpLiteral || p.Flags&syntax.FoldCase != 0 || hasRuneError(p.Rune) {
 			return replaceFastSpec{}
 		}
 		b.WriteString(string(p.Rune))
