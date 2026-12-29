@@ -167,12 +167,42 @@ func ReplaceNetFilter(disableInternal bool, cidrWList, hostWList []string) {
 	})
 }
 
+// RequestContextSignal is an optional interface that a runtime.Signal may
+// implement to provide a context.Context that completely covers all of its
+// cancellation conditions (parent context, per-record deadline, etc.) on demand
+// when executing blocking I/O builtins.
+//
+// Signals implementing RequestContextSignal bypass the 10ms fallback polling
+// goroutine in http_request. Signals that merely embed context.Context while
+// enforcing an additional wall-clock record budget must NOT rely on
+// context.Context alone; they should either implement RequestContext() with
+// that deadline or stay on the fallback path.
+type RequestContextSignal interface {
+	RequestContext() (context.Context, context.CancelFunc)
+}
+
 func requestURLBlocked(target string) bool {
+	return requestURLBlockedCtx(context.Background(), target)
+}
+
+func requestURLBlockedCtx(ctx context.Context, target string) bool {
 	policy := gNetFilterPolicy.Load()
-	if policy == nil {
-		return filterURL(target, false, nil, nil)
+	lookup := func(host string) ([]net.IP, error) {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			return []net.IP{ip}, nil
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return net.DefaultResolver.LookupIP(ctx, "ip", host)
 	}
-	return filterURL(target, policy.disableInternal, policy.cidrsWhitelist, policy.hostWhitelist)
+	if policy == nil {
+		return filterURLWithLookup(target, false, nil, nil, lookup)
+	}
+	return filterURLWithLookup(target, policy.disableInternal, policy.cidrsWhitelist, policy.hostWhitelist, lookup)
 }
 
 func filterHost(host string, disableInternal bool, cidrsWhite, hostWhite []string, lookup func(string) ([]net.IP, error)) bool {
@@ -304,11 +334,6 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		prefix, _ = prefixVal.(string)
 	}
 
-	if requestURLBlocked(urlStr) {
-		ctx.Regs.ReturnAppend(nil, ast.Nil)
-		return nil
-	}
-
 	var headers any
 	if len(funcExpr.Param) > 2 && funcExpr.Param[2] != nil {
 		var headersType ast.DType
@@ -335,9 +360,15 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		reqBody = buildBody(val)
 	}
 
-	// Send HTTP request
+	// Construct request context before DNS filter checks and HTTP I/O so both
+	// initial lookup, redirects, and network I/O honor Signal cancellation.
 	reqCtx, cancel := httpRequestContext(ctx, time.Duration(10)*time.Second)
 	defer cancel()
+
+	if requestURLBlockedCtx(reqCtx, urlStr) {
+		ctx.Regs.ReturnAppend(nil, ast.Nil)
+		return nil
+	}
 
 	client := &http.Client{
 		Transport: defaultTransport,
@@ -346,7 +377,7 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 			if len(via) >= 10 {
 				return errors.New("stopped after 10 redirects")
 			}
-			if req == nil || req.URL == nil || requestURLBlocked(req.URL.String()) {
+			if req == nil || req.URL == nil || requestURLBlockedCtx(req.Context(), req.URL.String()) {
 				return fmt.Errorf("redirect target blocked by net filter policy")
 			}
 			arbiterhttp.StripSensitiveHeadersOnCrossOriginRedirect(req, via)
@@ -394,30 +425,53 @@ func HTTPRequest(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 }
 
 func httpRequestContext(task *runtime.Task, timeout time.Duration) (context.Context, context.CancelFunc) {
-	base := context.Background()
 	sig := task.Signal()
-	if sig != nil {
-		if ctxSig, ok := sig.(context.Context); ok {
-			base = ctxSig
-		} else if ctxProvider, ok := sig.(interface{ Context() context.Context }); ok {
-			if c := ctxProvider.Context(); c != nil {
-				base = c
-			}
+	if sig == nil {
+		return context.WithTimeout(context.Background(), timeout)
+	}
+
+	// Fast path: Signal explicitly supplies a complete request context covering
+	// all of its cancellation conditions (zero polling goroutine, zero ticker).
+	if rcSig, ok := sig.(RequestContextSignal); ok {
+		base, baseCancel := rcSig.RequestContext()
+		if base == nil {
+			base = context.Background()
+		}
+		reqCtx, cancel := context.WithTimeout(base, timeout)
+		var once sync.Once
+		return reqCtx, func() {
+			once.Do(func() {
+				cancel()
+				if baseCancel != nil {
+					baseCancel()
+				}
+			})
+		}
+	}
+
+	// Fallback path for unknown/composite Signals: inherit parent context if
+	// available, and poll ExitSignal() on a 10ms ticker. Cleanup waits for the
+	// polling goroutine to exit before returning so callers can safely Reset
+	// reusable Signal instances after Run returns.
+	base := context.Background()
+	if ctxSig, ok := sig.(context.Context); ok {
+		base = ctxSig
+	} else if ctxProvider, ok := sig.(interface{ Context() context.Context }); ok {
+		if c := ctxProvider.Context(); c != nil {
+			base = c
 		}
 	}
 
 	reqCtx, cancel := context.WithTimeout(base, timeout)
-	if sig == nil {
-		return reqCtx, cancel
-	}
-
 	if sig.ExitSignal() {
 		cancel()
 		return reqCtx, cancel
 	}
 
 	done := make(chan struct{})
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		ticker := time.NewTicker(10 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -440,6 +494,7 @@ func httpRequestContext(task *runtime.Task, timeout time.Duration) (context.Cont
 		once.Do(func() {
 			close(done)
 			cancel()
+			<-stopped
 		})
 	}
 }

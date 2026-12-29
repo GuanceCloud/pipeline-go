@@ -189,6 +189,10 @@ func CreatePoint(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 		}
 	}
 
+	if sig := ctx.Signal(); sig != nil && sig.ExitSignal() {
+		return nil
+	}
+
 	if ptIn != nil {
 		ptIn.AppendSubPoint(plpt)
 	}
