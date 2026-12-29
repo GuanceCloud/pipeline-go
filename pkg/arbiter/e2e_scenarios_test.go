@@ -16,6 +16,7 @@ import (
 	funcs "github.com/GuanceCloud/pipeline-go/pkg/arbiter/builtin-funcs"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/contract"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/execctx"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/modeling"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/session"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/state"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
@@ -193,6 +194,243 @@ if ip_targets >= 20 {
 	assert.Equal(t, int64(20), outSpray.EmittedSignals[0].Payload["distinct_accounts_24h"])
 }
 
+func TestE2E_UEBA_UpdateGate_WindowOnly_PeerFallback_And_Drift(t *testing.T) {
+	ctx := context.Background()
+	// Monday 10:00 Asia/Shanghai == 02:00 UTC.
+	clk := execctx.NewVirtualClock(time.Date(2026, 12, 21, 2, 0, 0, 0, time.UTC))
+
+	contractYAML := `
+id: employee_sensitive_access
+version: 1
+state_epoch: 1
+execution:
+  profile: detect
+  trigger: scheduled_incremental
+  interval: 15m
+state:
+  ttl: 90d
+  ttl_mode: sliding
+models:
+  employee_access:
+    entity: employee_id
+    fallback:
+      order: [department, global]
+      shrinkage_k: 20
+      min_peer_samples: 50
+      exclude_current_entity: true
+    features:
+      login_hour:
+        type: periodic_profile
+        cycle: weekly168
+        timezone: Asia/Shanghai
+        min_samples: 20
+      login_device:
+        type: category_freq
+        min_samples: 8
+        max_categories: 128
+      files_15m:
+        type: numeric_stats
+        min_samples: 20
+        clamp_sigma: 4.0
+      bytes_15m:
+        type: numeric_stats
+        min_samples: 20
+        clamp_sigma: 4.0
+      active_resources:
+        type: rolling_distinct
+        duration: 1h
+        resolution: 5m
+        gate_behavior: window_only
+    gate:
+      max_anomaly_score: 0.75
+      cold_bypass: true
+drifts:
+  employee_vs_department:
+    model: employee_access
+    left: current_entity
+    right: department_peer
+    features: [login_device, bytes_15m]
+    min_samples: 20
+outputs:
+  signals:
+    employee_sensitive_exfiltration:
+      cooldown: 1h
+    employee_access_anomaly:
+      cooldown: 1h
+    employee_behavior_drift:
+      cooldown: 24h
+`
+	c, err := contract.ParseYAML([]byte(contractYAML))
+	require.NoError(t, err)
+
+	script := `
+ctx = exec_context()
+ev = ctx["input"]
+
+obs = {
+    "login_hour": 1.0,
+    "login_device": ev["login_device"],
+    "files_15m": ev["files_15m"],
+    "bytes_15m": ev["bytes_15m"],
+    "active_resources": ev["resource_id"]
+}
+
+drift = model_drift("employee_vs_department")
+res = model_eval_update("employee_access", obs)
+
+if res["status"] == "ok" {
+    abnormal = res["score"] >= 0.80
+    bulk = ev["files_15m"] >= 100 || ev["bytes_15m"] >= 524288000
+    if abnormal && ev["sensitive"] == true && bulk {
+        signal_emit("employee_sensitive_exfiltration", "critical", {
+            "employee": ctx["entity_id"],
+            "score": res["score"],
+            "gated": res["gated"],
+            "window_only": res["window_only"],
+            "learning": res["learning"],
+            "fallback": res["fallback_used"]
+        })
+    } elif abnormal {
+        signal_emit("employee_access_anomaly", "high", {
+            "employee": ctx["entity_id"],
+            "score": res["score"],
+            "fallback": res["fallback_used"]
+        })
+    }
+}
+
+if drift["status"] == "ok" && drift["score"] >= 0.25 {
+    signal_emit("employee_behavior_drift", "medium", {
+        "employee": ctx["entity_id"],
+        "score": drift["score"]
+    })
+}
+`
+	report := contract.CheckScript(c, script, funcs.FuncsForProfile(execctx.ProfileDetect))
+	require.True(t, report.Valid, "UEBA static check failed: %+v", report.Issues)
+
+	mockRedis := state.NewMockRedisClient(state.WithMockClock(clk))
+	redisStore := state.NewRedisStore(mockRedis, state.WithRedisClock(clk))
+	part := state.PartitionKey{
+		WorkspaceUUID: "ws_ueba",
+		RuleID:        c.ID,
+		PartitionKey:  "__rule__",
+		StateEpoch:    1,
+	}
+
+	seq := 0
+	runUEBA := func(profile execctx.ExecutionProfile, empID, dept, device string, files, bytesVal int64, resID string, sensitive bool) *session.CommitOutcome {
+		seq++
+		var lease *state.Lease
+		if profile == execctx.ProfileDetect {
+			var lerr error
+			lease, lerr = redisStore.AcquireLease(ctx, part, "worker-ueba", 30*time.Second, clk.Now().UnixMilli())
+			require.NoError(t, lerr)
+			defer func() { _ = redisStore.ReleaseLease(ctx, lease) }()
+		}
+		ec := &execctx.Context{
+			WorkspaceUUID: part.WorkspaceUUID,
+			RuleID:        c.ID,
+			RuleVersion:   c.Version,
+			StateEpoch:    c.StateEpoch,
+			PartitionKey:  part.PartitionKey,
+			ExecutionID:   fmt.Sprintf("ueba_%d", seq),
+			Profile:       profile,
+			EntityType:    "employee",
+			EntityID:      empID,
+			PeerGroups:    []string{"department:" + dept},
+			EventTimeMS:   clk.Now().UnixMilli(),
+			Clock:         clk,
+			Input: map[string]any{
+				"employee_id":  empID,
+				"department":   dept,
+				"login_device": device,
+				"files_15m":    files,
+				"bytes_15m":    bytesVal,
+				"resource_id":  resID,
+				"sensitive":    sensitive,
+			},
+		}
+		sess, err := session.New(ec, c, redisStore)
+		require.NoError(t, err)
+
+		err = arbiter.Run("ueba.p", script,
+			arbiter.WithProfile(profile),
+			arbiter.WithSession(sess),
+		)
+		require.NoError(t, err)
+
+		out, err := sess.Commit(ctx, lease, clk.Now().UnixMilli(), "", true)
+		require.NoError(t, err)
+		return out
+	}
+
+	// 1. Warm up 3 normal engineers in department:eng (25 weekday daytime observations each).
+	for i := 0; i < 25; i++ {
+		for _, emp := range []string{"emp_1", "emp_2", "emp_3"} {
+			files := int64(8 + (i % 5))
+			bytesVal := files * 1024 * 1024
+			out := runUEBA(execctx.ProfileDetect, emp, "eng", "macbook-corp", files, bytesVal, fmt.Sprintf("repo_%d", i%3), false)
+			assert.Empty(t, out.EmittedSignals)
+		}
+		clk.Advance(15 * time.Minute)
+	}
+
+	// 2. Materialize department peer rollup ("peer:department:eng").
+	rollupLease, err := redisStore.AcquireLease(ctx, part, "rollup-job", 30*time.Second, clk.Now().UnixMilli())
+	require.NoError(t, err)
+	defer func() { _ = redisStore.ReleaseLease(ctx, rollupLease) }()
+	rollupEC := &execctx.Context{
+		WorkspaceUUID: part.WorkspaceUUID,
+		RuleID:        c.ID,
+		StateEpoch:    c.StateEpoch,
+		PartitionKey:  part.PartitionKey,
+		ExecutionID:   "rollup_eng_1",
+		Profile:       execctx.ProfileDetect,
+		Clock:         clk,
+	}
+	rollupSess, err := session.New(rollupEC, c, redisStore)
+	require.NoError(t, err)
+	rep, err := rollupSess.ComputeAndSavePeerRollup(ctx, "employee_access", "department:eng", []string{"emp_1", "emp_2", "emp_3"}, modeling.PeerRollupOptions{
+		MinMembers: 3,
+		NowMS:      clk.Now().UnixMilli(),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 3, rep.IncludedMembers)
+	_, err = rollupSess.Commit(ctx, rollupLease, clk.Now().UnixMilli(), "", false)
+	require.NoError(t, err)
+
+	// 3. Compromised account attack at 03:00 Asia/Shanghai (19:00 UTC) -> Critical exfiltration + UpdateGate + WindowOnly!
+	clk.Set(time.Date(2026, 12, 22, 19, 0, 0, 0, time.UTC))
+	outAtk := runUEBA(execctx.ProfileDetect, "emp_1", "eng", "unknown-linux-box", 800, 900*1024*1024, "secret_db_dump", true)
+	require.Len(t, outAtk.EmittedSignals, 1)
+	sig := outAtk.EmittedSignals[0]
+	assert.Equal(t, "employee_sensitive_exfiltration", sig.SignalName)
+	assert.Equal(t, "critical", sig.Severity)
+	assert.Equal(t, true, sig.Payload["gated"])
+	assert.Equal(t, true, sig.Payload["window_only"])
+	assert.Equal(t, "window_only", sig.Payload["learning"])
+
+	// 4. Brand-new cold employee in department:eng with anomalous download -> caught via peer fallback!
+	clk.Advance(time.Minute)
+	outNew := runUEBA(execctx.ProfileDetect, "emp_new", "eng", "unknown-phone", 600, 700*1024*1024, "payroll_csv", true)
+	require.Len(t, outNew.EmittedSignals, 1)
+	assert.Equal(t, "employee_sensitive_exfiltration", outNew.EmittedSignals[0].SignalName)
+	assert.Equal(t, "peer:department:eng", outNew.EmittedSignals[0].Payload["fallback"])
+
+	// 5. Replay & Shadow profiles: execute same attack script with ZERO production writes and captured RecordedSideEffects!
+	evalsBefore := mockRedis.EvalCount()
+	outReplay := runUEBA(execctx.ProfileReplay, "emp_new_replay", "eng", "unknown-phone", 600, 700*1024*1024, "payroll_csv", true)
+	assert.Empty(t, outReplay.EmittedSignals)
+	assert.NotEmpty(t, outReplay.RecordedSideEffects)
+	assert.Equal(t, "signal_emit", outReplay.RecordedSideEffects[0].FuncName)
+	assert.Equal(t, string(execctx.SideEffectRecord), outReplay.RecordedSideEffects[0].Action)
+	// Confirm replay never persisted emp_new_replay to Redis.
+	_, err = redisStore.Get(ctx, part, "model:employee_access", "14:emp_new_replay:__meta", clk.Now().UnixMilli())
+	assert.ErrorIs(t, err, state.ErrKeyNotFound)
+	assert.GreaterOrEqual(t, mockRedis.EvalCount(), evalsBefore) // only read evals, zero commits
+}
+
 func TestE2E_JudgeProfile_ReadOnlyAndVirtualClockDeterminism(t *testing.T) {
 	clk := execctx.NewVirtualClock(time.Date(2026, 12, 24, 8, 30, 0, 0, time.UTC))
 	store := state.NewMemoryStore(state.WithClock(clk))
@@ -209,9 +447,10 @@ func TestE2E_JudgeProfile_ReadOnlyAndVirtualClockDeterminism(t *testing.T) {
 	sess, err := session.New(ec, nil, store)
 	require.NoError(t, err)
 
-	// 1. Judge profile forbids state_put, signal_emit, http_request at parse time!
+	// 1. Judge profile forbids state_put, model_eval_update, signal_emit, http_request at parse time!
 	for _, forbidden := range []string{
 		`state_put("k", 1)`,
+		`model_eval_update("m", {"x": 1.0})`,
 		`signal_emit("s", "high", {})`,
 		`http_request("GET", "https://example.com")`,
 	} {

@@ -174,8 +174,8 @@ func TestStatefulFuncsParamDefs(t *testing.T) {
 	assert.Len(t, Funcs, 44)
 	assert.Len(t, FnExps, 44)
 	sf := StatefulFuncs()
-	assert.Len(t, sf, 7)
-	assert.Len(t, StatefulFnExps, 7)
+	assert.Len(t, sf, 10)
+	assert.Len(t, StatefulFnExps, 10)
 
 	newNames := []string{
 		"exec_context",
@@ -184,6 +184,9 @@ func TestStatefulFuncsParamDefs(t *testing.T) {
 		"state_del",
 		"win_sum",
 		"win_uniq",
+		"model_eval",
+		"model_eval_update",
+		"model_drift",
 		"signal_emit",
 	}
 	for _, name := range newNames {
@@ -395,6 +398,76 @@ printf("%.1f|%.1f|%.1f|%.1f|%.1f|%d|%d|%d|%d|%d", s0, s1, s2, s3, s4, u0, u1, u2
 	})
 }
 
+func TestFnModelsAndDrift(t *testing.T) {
+	clk := execctx.NewVirtualClock(time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC))
+	store := state.NewMemoryStore(state.WithClock(clk))
+	sess, _, _ := newTestSession(t, execctx.ProfileDetect, store, clk)
+
+	// Train alice and peer:dept:eng with >=5 normal samples, then evaluate anomaly & drift.
+	script := `
+cold = model_eval("user_behavior", {"bytes_out": 100.0, "country": "US"})
+
+r1 = model_eval_update("user_behavior", {"bytes_out": 100.0, "country": "US"})
+model_eval_update("user_behavior", {"bytes_out": 105.0, "country": "US"})
+model_eval_update("user_behavior", {"bytes_out": 95.0, "country": "US"})
+model_eval_update("user_behavior", {"bytes_out": 102.0, "country": "US"})
+model_eval_update("user_behavior", {"bytes_out": 98.0, "country": "US"})
+r6 = model_eval_update("user_behavior", {"bytes_out": 101.0, "country": "US"})
+
+model_eval_update("user_behavior", {"bytes_out": 500.0, "country": "DE"}, entity_key="peer:dept:eng")
+model_eval_update("user_behavior", {"bytes_out": 510.0, "country": "DE"}, entity_key="peer:dept:eng")
+model_eval_update("user_behavior", {"bytes_out": 490.0, "country": "DE"}, entity_key="peer:dept:eng")
+model_eval_update("user_behavior", {"bytes_out": 505.0, "country": "DE"}, entity_key="peer:dept:eng")
+model_eval_update("user_behavior", {"bytes_out": 495.0, "country": "DE"}, entity_key="peer:dept:eng")
+
+anom = model_eval("user_behavior", {"bytes_out": 10000.0, "country": "RU"})
+gated = model_eval_update("user_behavior", {"bytes_out": 10000.0, "country": "RU"})
+drift = model_drift("dept_drift")
+drift_override = model_drift("dept_drift", left_entity="alice", right_entity="peer:dept:eng")
+
+out = {
+	"cold_status": cold["status"],
+	"r1_learning": r1["learning"],
+	"r6_status": r6["status"],
+	"r6_maturity": r6["maturity"],
+	"anom_score": anom["score"],
+	"gated_flag": gated["gated"],
+	"drift_status": drift["status"],
+	"drift_score": drift["score"],
+	"drift_override_status": drift_override["status"],
+}
+j, _ = dump_json(out)
+printf("%s", j)
+`
+	out, err := runScriptWithFuncs(t, FuncsForProfile(execctx.ProfileDetect), script, map[runtimev2.TaskP]any{
+		PSession: sess,
+	})
+	require.NoError(t, err)
+
+	var res map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &res))
+	assert.Equal(t, "cold", res["cold_status"])
+	assert.Equal(t, "applied", res["r1_learning"])
+	assert.Equal(t, "ok", res["r6_status"])
+	assert.Equal(t, "mature", res["r6_maturity"])
+	assert.Greater(t, res["anom_score"].(float64), 0.75)
+	assert.Equal(t, true, res["gated_flag"])
+	assert.Equal(t, "ok", res["drift_status"])
+	assert.Greater(t, res["drift_score"].(float64), 0.0)
+	assert.Equal(t, "ok", res["drift_override_status"])
+
+	t.Run("missing_session_fails_closed", func(t *testing.T) {
+		for _, s := range []string{
+			`model_eval("user_behavior", {"bytes_out": 1})`,
+			`model_eval_update("user_behavior", {"bytes_out": 1})`,
+			`model_drift("dept_drift")`,
+		} {
+			_, err := runScriptWithFuncs(t, FuncsForProfile(execctx.ProfileDetect), s, nil)
+			require.Error(t, err)
+		}
+	})
+}
+
 func TestFnSignalEmit(t *testing.T) {
 	clk := execctx.NewVirtualClock(time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC))
 	store := state.NewMemoryStore(state.WithClock(clk))
@@ -456,10 +529,10 @@ func TestFuncsForProfileIsolation(t *testing.T) {
 	unknown := FuncsForProfile(execctx.ExecutionProfile("unknown"))
 
 	assert.Len(t, legacy, 44)
-	assert.Len(t, detect, 48)
-	assert.Len(t, judge, 44)
-	assert.Len(t, replay, 49)
-	assert.Len(t, shadow, 49)
+	assert.Len(t, detect, 51)
+	assert.Len(t, judge, 46)
+	assert.Len(t, replay, 52)
+	assert.Len(t, shadow, 52)
 	assert.Empty(t, unknown)
 
 	// Detect must exclude push_log, http_request, and call_func at compile time.
@@ -469,10 +542,11 @@ func TestFuncsForProfileIsolation(t *testing.T) {
 		require.Error(t, err, "detect profile must reject %s", denied)
 	}
 
-	// Legacy must not expose any of the 7 new functions.
+	// Legacy must not expose any of the 10 new functions.
 	newFuncs := []string{
 		"exec_context", "state_get", "state_put", "state_del",
 		"win_sum", "win_uniq",
+		"model_eval", "model_eval_update", "model_drift",
 		"signal_emit",
 	}
 	for _, name := range newFuncs {
@@ -492,6 +566,7 @@ func TestFuncsForProfileIsolation(t *testing.T) {
 	judgeForbidden := []string{
 		`state_put("k", 1)`,
 		`state_del("k")`,
+		`model_eval_update("user_behavior", {"bytes_out": 1})`,
 		`signal_emit("high_risk_login")`,
 		`http_request("GET", "http://example.com")`,
 		`call_func("echo", {})`,
@@ -503,8 +578,8 @@ func TestFuncsForProfileIsolation(t *testing.T) {
 		require.Error(t, err, "judge profile must reject: %s", script)
 	}
 
-	// Judge keeps read-only stateful/window functions and blocks runtime writes.
-	judgeAllowed := []string{"exec_context", "state_get", "win_sum", "win_uniq"}
+	// Judge keeps read-only stateful/model/window functions and blocks runtime writes.
+	judgeAllowed := []string{"exec_context", "state_get", "win_sum", "win_uniq", "model_eval", "model_drift"}
 	for _, name := range judgeAllowed {
 		assert.Contains(t, judge, name)
 	}
@@ -514,10 +589,12 @@ ec = exec_context()
 st = state_get("missing")
 ws = win_sum("login_fail_5m")
 wu = win_uniq("src_ip_1h")
-printf("%s|%v|%.0f|%d", ec["profile"], st["exists"], ws, wu)
+me = model_eval("user_behavior", {"bytes_out": 100})
+md = model_drift("dept_drift")
+printf("%s|%v|%.0f|%d|%s|%s", ec["profile"], st["exists"], ws, wu, me["status"], md["drift_status"])
 `, map[runtimev2.TaskP]any{PSession: judgeSess})
 	require.NoError(t, err)
-	assert.Equal(t, "judge|false|0|0", out)
+	assert.Equal(t, "judge|false|0|0|cold|stable", out)
 
 	// Attempting window mutation in Judge fails closed with ErrReadOnly.
 	_, err = runScriptWithFuncs(t, judge, `win_sum("login_fail_5m", "10.0.0.1", 1)`, map[runtimev2.TaskP]any{PSession: judgeSess})
@@ -552,7 +629,7 @@ printf("%d|%s", v, sig["signal_name"])
 	// Immutability: mutating returned map must not affect future FuncsForProfile calls.
 	delete(detect, "state_get")
 	detectAgain := FuncsForProfile(execctx.ProfileDetect)
-	assert.Len(t, detectAgain, 48)
+	assert.Len(t, detectAgain, 51)
 	assert.Contains(t, detectAgain, "state_get")
 }
 
@@ -564,6 +641,9 @@ func TestStatefulDocExamples(t *testing.T) {
 		cStateDel,
 		cWinSum,
 		cWinUniq,
+		cModelEval,
+		cModelEvalUpdate,
+		cModelDrift,
 		cSignalEmit,
 	}
 	detectFns := FuncsForProfile(execctx.ProfileDetect)

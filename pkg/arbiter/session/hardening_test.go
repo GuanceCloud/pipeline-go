@@ -7,11 +7,14 @@ package session
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/contract"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/execctx"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/modeling"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/state"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -141,6 +144,143 @@ func TestHardening_P0_05_StrictProfileContractAndWritableGuard(t *testing.T) {
 	})
 }
 
+func TestHardening_P0_06_GateAllowUpdateFalseReadonlyAndZeroMaxScore(t *testing.T) {
+	ctx := context.Background()
+	clk := execctx.NewVirtualClock(time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
+
+	t.Run("allow_update_false_blocks_cold_baseline_mutations", func(t *testing.T) {
+		store := state.NewMemoryStore(state.WithClock(clk))
+		c := &contract.Contract{
+			ID:         "gate_disallow",
+			StateEpoch: 1,
+			Execution:  contract.ExecutionSpec{Profile: execctx.ProfileDetect},
+			Models: map[string]contract.ModelSpec{
+				"m": {
+					Entity: "user",
+					Gate: &contract.GateSpec{
+						AllowUpdate: contract.BoolPtr(false),
+						ColdBypass:  true,
+					},
+					Features: map[string]contract.FeatureSpec{
+						"x": {Type: "numeric_stats"},
+					},
+				},
+			},
+		}
+		ec := &execctx.Context{
+			WorkspaceUUID: "ws", RuleID: "gate_disallow", StateEpoch: 1, PartitionKey: "p",
+			ExecutionID: "e1", Profile: execctx.ProfileDetect, EntityID: "alice", Clock: clk,
+		}
+		sess, err := New(ec, c, store)
+		require.NoError(t, err)
+
+		res, err := sess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 10.0}, "alice")
+		require.NoError(t, err)
+		assert.Equal(t, "blocked", res.Learning)
+		assert.True(t, res.Gated)
+		muts, err := sess.Txn().BuildPlan()
+		require.NoError(t, err)
+		assert.Empty(t, muts, "allow_update: false must stage ZERO baseline mutations")
+	})
+
+	t.Run("mode_readonly_blocks_baseline_mutations", func(t *testing.T) {
+		store := state.NewMemoryStore(state.WithClock(clk))
+		c := &contract.Contract{
+			ID:         "gate_ro",
+			StateEpoch: 1,
+			Execution:  contract.ExecutionSpec{Profile: execctx.ProfileDetect},
+			Models: map[string]contract.ModelSpec{
+				"m": {
+					Entity: "user",
+					Gate: &contract.GateSpec{
+						Mode:       "readonly",
+						ColdBypass: true,
+					},
+					Features: map[string]contract.FeatureSpec{
+						"x": {Type: "numeric_stats"},
+					},
+				},
+			},
+		}
+		ec := &execctx.Context{
+			WorkspaceUUID: "ws", RuleID: "gate_ro", StateEpoch: 1, PartitionKey: "p",
+			ExecutionID: "e1", Profile: execctx.ProfileDetect, EntityID: "alice", Clock: clk,
+		}
+		sess, err := New(ec, c, store)
+		require.NoError(t, err)
+
+		res, err := sess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 10.0}, "alice")
+		require.NoError(t, err)
+		assert.Equal(t, "blocked", res.Learning)
+		assert.True(t, res.Gated)
+		muts, err := sess.Txn().BuildPlan()
+		require.NoError(t, err)
+		assert.Empty(t, muts, "mode: readonly must stage ZERO baseline mutations")
+	})
+
+	t.Run("explicit_zero_max_anomaly_score_honored", func(t *testing.T) {
+		cm := contract.ModelSpec{
+			Entity: "user",
+			Gate: &contract.GateSpec{
+				MaxAnomalyScore: contract.Float64Ptr(0.0),
+			},
+			Features: map[string]contract.FeatureSpec{
+				"x": {Type: "numeric_stats"},
+			},
+		}
+		ms, err := BuildModelSpec("m", cm)
+		require.NoError(t, err)
+		require.NotNil(t, ms.UpdateGate)
+		assert.Equal(t, 0.0, ms.UpdateGate.MaxAnomalyScore, "explicit 0.0 must NOT be overwritten with 0.75")
+
+		// Nil MaxAnomalyScore still defaults to 0.75.
+		cmNil := contract.ModelSpec{
+			Entity: "user",
+			Gate:   &contract.GateSpec{},
+			Features: map[string]contract.FeatureSpec{
+				"x": {Type: "numeric_stats"},
+			},
+		}
+		msNil, err := BuildModelSpec("m", cmNil)
+		require.NoError(t, err)
+		assert.Equal(t, 0.75, msNil.UpdateGate.MaxAnomalyScore)
+	})
+}
+
+func TestHardening_P0_07_RollingDistinctBatchAndStrictElementTypes(t *testing.T) {
+	spec := modeling.ModelSpec{
+		Name: "m",
+		UpdateGate: &modeling.UpdateGateSpec{
+			MaxAnomalyScore: 0.75,
+		},
+		Features: map[string]modeling.FeatureSpec{
+			"res": {Type: modeling.PrimitiveRollingDistinct},
+		},
+	}
+
+	// Multi-item batch rejected to prevent gate bypass.
+	_, _, err := ConvertObservations(spec, map[string]any{
+		"res": []any{"evil-1", "evil-2", "benign-last"},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "multi-item rolling_distinct batch")
+
+	// Non-string element inside []any rejected (no silent filtering).
+	_, _, err = ConvertObservations(spec, map[string]any{
+		"res": []any{"ok", 123},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "expects string")
+
+	// Single-item list succeeds with exact single-item observation & op.
+	obs, ops, err := ConvertObservations(spec, map[string]any{
+		"res": []any{"single-item"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "single-item", obs["res"].Category)
+	assert.Equal(t, modeling.OpObserveRollingDistinct, ops["res"].Kind)
+}
+
 func TestHardening_P0_14_SessionAbortBlocksCommit(t *testing.T) {
 	ctx := context.Background()
 	clk := execctx.NewVirtualClock(time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
@@ -169,6 +309,22 @@ func TestHardening_P0_14_SessionAbortBlocksCommit(t *testing.T) {
 	assert.False(t, recorded)
 }
 
+func TestHardening_P1_13_StrictSchemaRejectsUndeclaredFeature(t *testing.T) {
+	spec := modeling.ModelSpec{
+		Name:         "strict_m",
+		StrictSchema: true,
+		Features: map[string]modeling.FeatureSpec{
+			"declared": {Type: modeling.PrimitiveNumericStats},
+		},
+	}
+	_, _, err := ConvertObservations(spec, map[string]any{
+		"declared":   1.0,
+		"undeclared": 2.0,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "undeclared")
+}
+
 func TestHardening_P1_16_DecodeStateValueInt64PrecisionAndMalformedJSON(t *testing.T) {
 	const bigInt int64 = 9007199254740993 // 2^53 + 1, loses precision in float64!
 
@@ -191,6 +347,15 @@ func TestHardening_P1_16_DecodeStateValueInt64PrecisionAndMalformedJSON(t *testi
 	// Malformed JSON must return an error rather than falling back to string.
 	_, err = DecodeStateValue(&state.Record{Value: []byte(`{"broken":`), ValueType: "json"})
 	require.Error(t, err)
+
+	// toUint64 must reject float64 >= 2^64.
+	_, err = toUint64(float64(math.MaxUint64)) // rounds to 2^64 in float64
+	require.Error(t, err)
+	_, err = toUint64(math.Ldexp(1, 64))
+	require.Error(t, err)
+	v, err := toUint64(float64(42))
+	require.NoError(t, err)
+	assert.Equal(t, uint64(42), v)
 }
 
 func TestHardening_P1_18_And_P1_21_WindowCeilDivAndDedupBy(t *testing.T) {
@@ -310,6 +475,499 @@ func TestHardening_P1_22_StrictSignalsOrdinalAndDeterministicIDs(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, detectSess.cooldownIntents, 1)
 	assert.Equal(t, int64(1), detectSess.cooldownIntents[0].KeepaliveSec)
+}
+
+func TestHardening_P1_23_ModelKeyCollisionAndPeerNamespaceIsolation(t *testing.T) {
+	// Length-prefixed keys cannot collide.
+	assert.NotEqual(t, modelFeatureKey("a", "b:f:c"), modelFeatureKey("a:f:b", "c"))
+	assert.NotEqual(t, modelMetaKey("a:__meta"), modelMetaKey("a"))
+
+	// Normal entity named "peer:global" MUST NOT impersonate or collide with real peer rollup "peer:global".
+	ctx := context.Background()
+	clk := execctx.NewVirtualClock(time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
+	store := state.NewMemoryStore(state.WithClock(clk))
+	c := &contract.Contract{
+		ID:         "peer_iso",
+		StateEpoch: 1,
+		Execution:  contract.ExecutionSpec{Profile: execctx.ProfileDetect},
+		Models: map[string]contract.ModelSpec{
+			"m": {
+				Entity: "user",
+				Fallback: &contract.FallbackSpec{
+					Order: []string{"global"},
+				},
+				Features: map[string]contract.FeatureSpec{
+					"x": {Type: "numeric_stats", MinSamples: 5},
+				},
+			},
+		},
+	}
+	ec := &execctx.Context{
+		WorkspaceUUID: "ws", RuleID: c.ID, StateEpoch: 1, PartitionKey: "p",
+		ExecutionID: "e1", Profile: execctx.ProfileDetect, EntityID: "peer:global", Clock: clk,
+	}
+	sess, err := New(ec, c, store)
+	require.NoError(t, err)
+
+	// Attacker trains normal entity literally named "peer:global" with extreme values.
+	for i := 0; i < 6; i++ {
+		_, err := sess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 999999.0 + float64(i)}, "peer:global")
+		require.NoError(t, err)
+	}
+
+	// Brand-new entity evaluating with fallback=["global"] must NOT see the attacker's normal entity!
+	res, err := sess.ModelEval(ctx, "m", map[string]any{"x": 999999.0}, "victim_cold")
+	require.NoError(t, err)
+	assert.Empty(t, res.FallbackUsed, "normal entity named 'peer:global' must never be loaded as peer rollup")
+}
+
+func TestHardening_P1_24_RollupDedupAndAtomicSaveEntity(t *testing.T) {
+	ctx := context.Background()
+	clk := execctx.NewVirtualClock(time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
+	store := state.NewMemoryStore(state.WithClock(clk))
+	c := &contract.Contract{
+		ID:         "rollup_dedup",
+		StateEpoch: 1,
+		Execution:  contract.ExecutionSpec{Profile: execctx.ProfileDetect},
+		Models: map[string]contract.ModelSpec{
+			"m": {
+				Entity: "user",
+				Features: map[string]contract.FeatureSpec{
+					"x": {Type: "numeric_stats", MinSamples: 5},
+				},
+			},
+		},
+	}
+	ec := &execctx.Context{
+		WorkspaceUUID: "ws", RuleID: c.ID, StateEpoch: 1, PartitionKey: "p",
+		ExecutionID: "e1", Profile: execctx.ProfileDetect, EntityID: "emp_1", Clock: clk,
+	}
+	sess, err := New(ec, c, store)
+	require.NoError(t, err)
+	for i := 0; i < 6; i++ {
+		_, err := sess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 10.0 + float64(i)}, "emp_1")
+		require.NoError(t, err)
+	}
+
+	// Passing the same single member 5 times must NOT satisfy MinMembers=3!
+	_, err = sess.ComputeAndSavePeerRollup(ctx, "m", "dept:eng", []string{"emp_1", "emp_1", "emp_1", "emp_1", "emp_1"}, modeling.PeerRollupOptions{
+		MinMembers: 3,
+	})
+	require.ErrorIs(t, err, modeling.ErrInsufficientRollupMembers)
+
+	// saveEntityStateToNS with a feature key exceeding MaxKeyBytes must leave ZERO meta writes in txn.
+	sessTight, err := New(ec, c, store, WithQuota(state.QuotaConfig{
+		MaxKeyBytes:   24,
+		MaxValueBytes: 65536,
+	}))
+	require.NoError(t, err)
+	ent := modeling.NewEntityState("u1")
+	ns, err := modeling.NewNumericStatsState(nil)
+	require.NoError(t, err)
+	ent.Features["this_feature_name_is_way_longer_than_24_bytes"] = ns
+	err = sessTight.saveEntityState(ctx, "m", ent)
+	require.ErrorIs(t, err, state.ErrKeyTooLarge)
+	muts, err := sessTight.Txn().BuildPlan()
+	require.NoError(t, err)
+	assert.Empty(t, muts, "failed saveEntityState must not leave partial meta-only writes in txn")
+}
+
+func TestHardening_P1_25_WeightZero_DSTTimezone_And_ColdDrift(t *testing.T) {
+	// Weight = 0 preserved.
+	cm := contract.ModelSpec{
+		Entity: "user",
+		Features: map[string]contract.FeatureSpec{
+			"ignored": {Type: "numeric_stats", Weight: contract.Float64Ptr(0.0)},
+			"periodic": {
+				Type:     "periodic_profile",
+				Cycle:    "weekly168",
+				Timezone: "America/New_York",
+			},
+		},
+	}
+
+	// Summer (EDT = UTC-4 = -240 mins) vs Winter (EST = UTC-5 = -300 mins).
+	summerMS := time.Date(2026, 7, 15, 15, 0, 0, 0, time.UTC).UnixMilli()
+	winterMS := time.Date(2026, 1, 15, 15, 0, 0, 0, time.UTC).UnixMilli()
+
+	msSummer, err := BuildModelSpecWithTime("m", cm, summerMS)
+	require.NoError(t, err)
+	require.NotNil(t, msSummer.Features["ignored"].Weight)
+	assert.Equal(t, 0.0, *msSummer.Features["ignored"].Weight)
+	require.NotNil(t, msSummer.Features["periodic"].TzOffsetMins)
+	assert.Equal(t, int32(-240), *msSummer.Features["periodic"].TzOffsetMins)
+
+	msWinter, err := BuildModelSpecWithTime("m", cm, winterMS)
+	require.NoError(t, err)
+	require.NotNil(t, msWinter.Features["periodic"].TzOffsetMins)
+	assert.Equal(t, int32(-300), *msWinter.Features["periodic"].TzOffsetMins)
+
+	// DriftResultToMap returns status="cold" when all features are insufficient_samples.
+	driftRes := &modeling.DriftResult{
+		Status: "stable",
+		Features: map[string]*modeling.FeatureDrift{
+			"f1": {FeatureName: "f1", Status: "insufficient_samples"},
+			"f2": {FeatureName: "f2", Status: "insufficient_samples"},
+		},
+	}
+	dm := DriftResultToMap(driftRes)
+	assert.Equal(t, "cold", dm["status"])
+	assert.Equal(t, "insufficient_samples", dm["drift_status"])
+}
+
+func TestPeerRollup_UnbiasedSampling_SelfExclusion_And_MemberValidity(t *testing.T) {
+	ctx := context.Background()
+	clk := execctx.NewVirtualClock(time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC))
+
+	t.Run("unbiased_murmur3_sampling_eliminates_lexicographic_prefix_bias", func(t *testing.T) {
+		store := state.NewMemoryStore(state.WithClock(clk))
+		c := &contract.Contract{
+			ID:         "rollup_unbiased",
+			StateEpoch: 1,
+			Execution:  contract.ExecutionSpec{Profile: execctx.ProfileDetect},
+			Models: map[string]contract.ModelSpec{
+				"m": {
+					Entity: "user",
+					Features: map[string]contract.FeatureSpec{
+						"x": {Type: "numeric_stats", MinSamples: 3},
+					},
+				},
+			},
+		}
+		part := state.PartitionKey{WorkspaceUUID: "ws", RuleID: c.ID, PartitionKey: "p", StateEpoch: 1}
+		lease, err := store.AcquireLease(ctx, part, "w", time.Hour, clk.Now().UnixMilli())
+		require.NoError(t, err)
+
+		// Seed 30 a_* entities (mean=10) and 30 z_* entities (mean=100).
+		// Lexicographic pre-truncation at MaxMembers=20 would ONLY load a_00..a_20 (mean=10.0)!
+		ecSeed := &execctx.Context{
+			WorkspaceUUID: "ws", RuleID: c.ID, StateEpoch: 1, PartitionKey: "p",
+			ExecutionID: "seed-unbiased", Profile: execctx.ProfileDetect, Clock: clk,
+		}
+		seedSess, err := New(ecSeed, c, store)
+		require.NoError(t, err)
+
+		allKeysAsc := make([]string, 0, 60)
+		allEntities := make([]*modeling.EntityState, 0, 60)
+		for i := 0; i < 30; i++ {
+			kA := fmt.Sprintf("a_%02d", i)
+			kZ := fmt.Sprintf("z_%02d", i)
+			allKeysAsc = append(allKeysAsc, kA)
+			_, err := seedSess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 10.0}, kA)
+			require.NoError(t, err)
+			_, err = seedSess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 100.0}, kZ)
+			require.NoError(t, err)
+		}
+		for i := 0; i < 30; i++ {
+			allKeysAsc = append(allKeysAsc, fmt.Sprintf("z_%02d", i))
+		}
+		_, err = seedSess.Commit(ctx, lease, clk.Now().UnixMilli(), "c-seed", true)
+		require.NoError(t, err)
+
+		// Load all 60 entities directly for reference engine ComputePeerRollup comparison.
+		refEC := *ecSeed
+		refEC.ExecutionID = "ref-load"
+		refSess, err := New(&refEC, c, store)
+		require.NoError(t, err)
+		mspec, err := refSess.getModelSpecAt("m", clk.Now().UnixMilli())
+		require.NoError(t, err)
+		for _, k := range allKeysAsc {
+			ent, err := refSess.loadEntityState(ctx, "m", mspec, k, nil)
+			require.NoError(t, err)
+			require.NotNil(t, ent)
+			allEntities = append(allEntities, ent)
+		}
+		refRollup, refRep, err := modeling.NewEngine().ComputePeerRollup(mspec, "peer:dept:all", allEntities, &modeling.PeerRollupOptions{
+			MaxMembers: 20,
+			NowMS:      clk.Now().UnixMilli(),
+		})
+		require.NoError(t, err)
+		require.True(t, refRep.Capped)
+		refNS := refRollup.Features["x"].(*modeling.NumericStatsState)
+
+		// Run session ComputeAndSavePeerRollup with ascending keys, reversed keys, and duplicated keys.
+		allKeysDesc := make([]string, len(allKeysAsc))
+		for i := range allKeysAsc {
+			allKeysDesc[i] = allKeysAsc[len(allKeysAsc)-1-i]
+		}
+		allKeysWithDups := append(append([]string(nil), allKeysDesc...), allKeysAsc...)
+
+		for idx, keys := range [][]string{allKeysAsc, allKeysDesc, allKeysWithDups} {
+			runEC := *ecSeed
+			runEC.ExecutionID = fmt.Sprintf("rollup-run-%d", idx)
+			rSess, err := New(&runEC, c, store)
+			require.NoError(t, err)
+			rep, err := rSess.ComputeAndSavePeerRollup(ctx, "m", "dept:all", keys, modeling.PeerRollupOptions{
+				MaxMembers: 20,
+				NowMS:      clk.Now().UnixMilli(),
+			})
+			require.NoError(t, err)
+			assert.True(t, rep.Capped)
+			assert.Equal(t, 20, rep.IncludedMembers)
+
+			saved, err := rSess.loadPeerEntityState(ctx, "m", mspec, "peer:dept:all", nil)
+			require.NoError(t, err)
+			require.NotNil(t, saved)
+			gotNS := saved.Features["x"].(*modeling.NumericStatsState)
+
+			// Must be unbiased (both a_* and z_* represented) AND identical to full-population engine rollup!
+			assert.Greater(t, gotNS.Mean, 30.0, "must eliminate lexicographic a_* prefix bias (got mean=%.2f)", gotNS.Mean)
+			assert.Less(t, gotNS.Mean, 80.0, "must stay balanced between a_* and z_* (got mean=%.2f)", gotNS.Mean)
+			assert.Equal(t, refNS.Count, gotNS.Count)
+			assert.InDelta(t, refNS.Mean, gotNS.Mean, 1e-12, "session rollup must match full-population Murmur3 sample bit-for-bit")
+			assert.InDelta(t, refNS.M2, gotNS.M2, 1e-9, "session rollup M2 must match full-population Murmur3 sample bit-for-bit")
+		}
+	})
+
+	t.Run("zero_self_inclusion_bias_explicit_and_contract_exclude_current_entity", func(t *testing.T) {
+		store := state.NewMemoryStore(state.WithClock(clk))
+		c := &contract.Contract{
+			ID:         "rollup_self_excl",
+			StateEpoch: 1,
+			Execution:  contract.ExecutionSpec{Profile: execctx.ProfileDetect},
+			Models: map[string]contract.ModelSpec{
+				"m": {
+					Entity: "user",
+					Fallback: &contract.FallbackSpec{
+						Order:                []string{"dept"},
+						ExcludeCurrentEntity: true,
+					},
+					Features: map[string]contract.FeatureSpec{
+						"x": {Type: "numeric_stats", MinSamples: 3},
+					},
+				},
+			},
+		}
+		part := state.PartitionKey{WorkspaceUUID: "ws", RuleID: c.ID, PartitionKey: "p", StateEpoch: 1}
+		lease, err := store.AcquireLease(ctx, part, "w", time.Hour, clk.Now().UnixMilli())
+		require.NoError(t, err)
+
+		ecSeed := &execctx.Context{
+			WorkspaceUUID: "ws", RuleID: c.ID, StateEpoch: 1, PartitionKey: "p",
+			ExecutionID: "seed-excl", Profile: execctx.ProfileDetect, Clock: clk,
+		}
+		seedSess, err := New(ecSeed, c, store)
+		require.NoError(t, err)
+		for _, k := range []string{"emp_1", "emp_2", "emp_3", "emp_4"} {
+			_, err := seedSess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 10.0}, k)
+			require.NoError(t, err)
+		}
+		// Extreme outlier entity whose self-inclusion would distort mean from 10.0 to ~200008.0.
+		_, err = seedSess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 1_000_000.0}, "emp_outlier")
+		require.NoError(t, err)
+		_, err = seedSess.Commit(ctx, lease, clk.Now().UnixMilli(), "c-seed", true)
+		require.NoError(t, err)
+
+		allMembers := []string{"emp_outlier", "emp_1", "emp_2", "emp_3", "emp_4"}
+
+		// 1. Explicit ExcludeEntityKey excludes emp_outlier completely.
+		ec1 := *ecSeed
+		ec1.ExecutionID = "excl-explicit"
+		s1, err := New(&ec1, c, store)
+		require.NoError(t, err)
+		rep1, err := s1.ComputeAndSavePeerRollup(ctx, "m", "dept:eng_explicit", allMembers, modeling.PeerRollupOptions{
+			ExcludeEntityKey: "emp_outlier",
+			NowMS:            clk.Now().UnixMilli(),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 4, rep1.IncludedMembers)
+		mspec, err := s1.getModelSpecAt("m", clk.Now().UnixMilli())
+		require.NoError(t, err)
+		peer1, err := s1.loadPeerEntityState(ctx, "m", mspec, "peer:dept:eng_explicit", nil)
+		require.NoError(t, err)
+		assert.InDelta(t, 10.0, peer1.Features["x"].(*modeling.NumericStatsState).Mean, 1e-12)
+
+		// 2. Contract fallback.exclude_current_entity automatically excludes session's EntityID.
+		ec2 := *ecSeed
+		ec2.ExecutionID = "excl-auto-current"
+		ec2.EntityID = "emp_outlier"
+		s2, err := New(&ec2, c, store)
+		require.NoError(t, err)
+		rep2, err := s2.ComputeAndSavePeerRollup(ctx, "m", "dept:eng_loo", allMembers, modeling.PeerRollupOptions{
+			NowMS: clk.Now().UnixMilli(),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 4, rep2.IncludedMembers)
+		peer2, err := s2.loadPeerEntityState(ctx, "m", mspec, "peer:dept:eng_loo", nil)
+		require.NoError(t, err)
+		assert.InDelta(t, 10.0, peer2.Features["x"].(*modeling.NumericStatsState).Mean, 1e-12)
+	})
+
+	t.Run("exclude_prefixes_and_target_prefix_filtered_before_max_members_cap", func(t *testing.T) {
+		store := state.NewMemoryStore(state.WithClock(clk))
+		c := &contract.Contract{
+			ID:         "rollup_prefix_cap",
+			StateEpoch: 1,
+			Execution:  contract.ExecutionSpec{Profile: execctx.ProfileDetect},
+			Models: map[string]contract.ModelSpec{
+				"m": {
+					Entity: "user",
+					Features: map[string]contract.FeatureSpec{
+						"x": {Type: "numeric_stats", MinSamples: 3},
+					},
+				},
+			},
+		}
+		part := state.PartitionKey{WorkspaceUUID: "ws", RuleID: c.ID, PartitionKey: "p", StateEpoch: 1}
+		lease, err := store.AcquireLease(ctx, part, "w", time.Hour, clk.Now().UnixMilli())
+		require.NoError(t, err)
+
+		ecSeed := &execctx.Context{
+			WorkspaceUUID: "ws", RuleID: c.ID, StateEpoch: 1, PartitionKey: "p",
+			ExecutionID: "seed-pfx", Profile: execctx.ProfileDetect, Clock: clk,
+		}
+		seedSess, err := New(ecSeed, c, store)
+		require.NoError(t, err)
+
+		keys := make([]string, 0, 20)
+		// 10 excluded service accounts + 1 target-prefix child key + 5 valid employees.
+		for i := 0; i < 10; i++ {
+			k := fmt.Sprintf("svc:bot_%02d", i)
+			keys = append(keys, k)
+			_, err := seedSess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 9999.0}, k)
+			require.NoError(t, err)
+		}
+		keys = append(keys, "dept:eng:sub", "peer:dept:eng:sub")
+		_, err = seedSess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 8888.0}, "dept:eng:sub")
+		require.NoError(t, err)
+		_, err = seedSess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 8888.0}, "peer:dept:eng:sub")
+		require.NoError(t, err)
+
+		for i := 0; i < 5; i++ {
+			k := fmt.Sprintf("z_emp_%02d", i)
+			keys = append(keys, k)
+			_, err := seedSess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 20.0}, k)
+			require.NoError(t, err)
+		}
+		_, err = seedSess.Commit(ctx, lease, clk.Now().UnixMilli(), "c-pfx", true)
+		require.NoError(t, err)
+
+		ecRun := *ecSeed
+		ecRun.ExecutionID = "run-pfx"
+		rSess, err := New(&ecRun, c, store)
+		require.NoError(t, err)
+		rep, err := rSess.ComputeAndSavePeerRollup(ctx, "m", "dept:eng", keys, modeling.PeerRollupOptions{
+			MaxMembers:      4,
+			MinMembers:      3,
+			ExcludePrefixes: []string{"svc:"},
+			NowMS:           clk.Now().UnixMilli(),
+		})
+		require.NoError(t, err)
+		assert.True(t, rep.Capped)
+		assert.Equal(t, 4, rep.IncludedMembers)
+
+		mspec, err := rSess.getModelSpecAt("m", clk.Now().UnixMilli())
+		require.NoError(t, err)
+		peer, err := rSess.loadPeerEntityState(ctx, "m", mspec, "peer:dept:eng", nil)
+		require.NoError(t, err)
+		assert.InDelta(t, 20.0, peer.Features["x"].(*modeling.NumericStatsState).Mean, 1e-12)
+	})
+
+	t.Run("zero_sample_tainted_entities_excluded_and_invalid_bounds_fail_closed", func(t *testing.T) {
+		store := state.NewMemoryStore(state.WithClock(clk))
+		c := &contract.Contract{
+			ID:         "rollup_validity",
+			StateEpoch: 1,
+			Execution:  contract.ExecutionSpec{Profile: execctx.ProfileDetect},
+			Models: map[string]contract.ModelSpec{
+				"m": {
+					Entity: "user",
+					Fallback: &contract.FallbackSpec{
+						Order: []string{"dept"},
+					},
+					Gate: &contract.GateSpec{
+						MaxAnomalyScore: contract.Float64Ptr(0.50),
+						ColdBypass:      true,
+					},
+					Features: map[string]contract.FeatureSpec{
+						"bytes": {Type: "numeric_stats", MinSamples: 3},
+						"res": {
+							Type:         "rolling_distinct",
+							Duration:     "1h",
+							Resolution:   "15m",
+							Exact:        16,
+							P:            8,
+							GateBehavior: "window_only",
+						},
+					},
+				},
+			},
+		}
+		part := state.PartitionKey{WorkspaceUUID: "ws", RuleID: c.ID, PartitionKey: "p", StateEpoch: 1}
+		lease, err := store.AcquireLease(ctx, part, "w", time.Hour, clk.Now().UnixMilli())
+		require.NoError(t, err)
+
+		// Seed 2 clean entities + 3 empty/zero-sample entities persisted with 0 observations.
+		ecSeed := &execctx.Context{
+			WorkspaceUUID: "ws", RuleID: c.ID, StateEpoch: 1, PartitionKey: "p",
+			ExecutionID: "seed-valid", Profile: execctx.ProfileDetect, Clock: clk,
+		}
+		seedSess, err := New(ecSeed, c, store)
+		require.NoError(t, err)
+		for _, k := range []string{"clean_1", "clean_2"} {
+			_, err := seedSess.ModelEvalUpdate(ctx, "m", map[string]any{"bytes": 50.0}, k)
+			require.NoError(t, err)
+		}
+		// Persist 3 entities whose only feature is a zero-sample RollingDistinct (tainted-only bucket).
+		for _, k := range []string{"tainted_1", "tainted_2", "tainted_3"} {
+			ent := modeling.NewEntityState(k)
+			rd, err := modeling.NewRollingDistinctState(900, 4, 16, 8, nil)
+			require.NoError(t, err)
+			require.NoError(t, rd.ObserveTainted("evil:target", clk.Now().UnixMilli()))
+			require.Equal(t, uint64(0), rd.SampleCount(), "tainted-only rolling_distinct must have 0 clean samples")
+			ent.Features["res"] = rd
+			ent.Meta.Version = 1
+			mspec, err := seedSess.getModelSpecAt("m", clk.Now().UnixMilli())
+			require.NoError(t, err)
+			ent.SyncMeta(mspec)
+			require.NoError(t, seedSess.saveEntityState(ctx, "m", ent))
+		}
+		_, err = seedSess.Commit(ctx, lease, clk.Now().UnixMilli(), "c-valid-1", true)
+		require.NoError(t, err)
+
+		// Invalid bounds fail closed immediately.
+		ecCheck := *ecSeed
+		ecCheck.ExecutionID = "check-bounds"
+		chkSess, err := New(&ecCheck, c, store)
+		require.NoError(t, err)
+		_, err = chkSess.ComputeAndSavePeerRollup(ctx, "m", "dept:sec", []string{"clean_1", "clean_2"}, modeling.PeerRollupOptions{MaxMembers: -1})
+		require.Error(t, err)
+		_, err = chkSess.ComputeAndSavePeerRollup(ctx, "m", "dept:sec", []string{"clean_1", "clean_2"}, modeling.PeerRollupOptions{MaxMembers: modeling.DefaultRollupMaxMembers + 1})
+		require.Error(t, err)
+		_, err = chkSess.ComputeAndSavePeerRollup(ctx, "m", "dept:sec", []string{"clean_1", "clean_2"}, modeling.PeerRollupOptions{MinMembers: 2})
+		require.Error(t, err)
+		_, err = chkSess.ComputeAndSavePeerRollup(ctx, "m", "dept:sec", []string{"clean_1", "clean_2"}, modeling.PeerRollupOptions{MinMembers: 5, MaxMembers: 4})
+		require.Error(t, err)
+
+		// 2 clean + 3 tainted-only entities must NOT satisfy MinMembers=3!
+		_, err = chkSess.ComputeAndSavePeerRollup(ctx, "m", "dept:sec",
+			[]string{"clean_1", "clean_2", "tainted_1", "tainted_2", "tainted_3"},
+			modeling.PeerRollupOptions{MinMembers: 3, NowMS: clk.Now().UnixMilli()},
+		)
+		require.ErrorIs(t, err, modeling.ErrInsufficientRollupMembers)
+
+		// Add a 3rd clean entity -> rollup now succeeds with exactly 3 included clean members!
+		ecAdd := *ecSeed
+		ecAdd.ExecutionID = "seed-valid-3"
+		addSess, err := New(&ecAdd, c, store)
+		require.NoError(t, err)
+		_, err = addSess.ModelEvalUpdate(ctx, "m", map[string]any{"bytes": 50.0}, "clean_3")
+		require.NoError(t, err)
+		_, err = addSess.Commit(ctx, lease, clk.Now().UnixMilli(), "c-valid-2", true)
+		require.NoError(t, err)
+
+		ecFinal := *ecSeed
+		ecFinal.ExecutionID = "rollup-valid-3"
+		finSess, err := New(&ecFinal, c, store)
+		require.NoError(t, err)
+		rep, err := finSess.ComputeAndSavePeerRollup(ctx, "m", "dept:sec",
+			[]string{"clean_1", "clean_2", "clean_3", "tainted_1", "tainted_2", "tainted_3"},
+			modeling.PeerRollupOptions{MinMembers: 3, NowMS: clk.Now().UnixMilli()},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, 3, rep.EligibleMembers)
+		assert.Equal(t, 3, rep.IncludedMembers)
+	})
 }
 
 func TestHardening_P1_10_ContractMaxKeysEnforcedOnCommit(t *testing.T) {
@@ -511,6 +1169,60 @@ func TestHardening_P01_SessionPhase2GuardsAndUnifiedOutbox(t *testing.T) {
 		require.NoError(t, err)
 		_, err = sess0.EmitSignal(ctx, "s1", "high", nil)
 		require.NoError(t, err)
+	})
+
+	t.Run("gate_mode_block_and_missing_manifest_feature_error", func(t *testing.T) {
+		store := state.NewMemoryStore(state.WithClock(clk))
+		c := &contract.Contract{
+			ID:         "gate_block",
+			StateEpoch: 1,
+			Execution:  contract.ExecutionSpec{Profile: execctx.ProfileDetect},
+			Models: map[string]contract.ModelSpec{
+				"m": {
+					Entity: "user",
+					Gate:   &contract.GateSpec{Mode: "block", ColdBypass: true},
+					Features: map[string]contract.FeatureSpec{
+						"x": {Type: "numeric_stats"},
+					},
+				},
+			},
+		}
+		ec := &execctx.Context{
+			WorkspaceUUID: "ws", RuleID: c.ID, StateEpoch: 1, PartitionKey: "p",
+			ExecutionID: "e_blk", Profile: execctx.ProfileDetect, EntityID: "alice", Clock: clk,
+		}
+		sess, err := New(ec, c, store)
+		require.NoError(t, err)
+		res, err := sess.ModelEvalUpdate(ctx, "m", map[string]any{"x": 10.0}, "alice")
+		require.NoError(t, err)
+		assert.Equal(t, "blocked", res.Learning)
+		assert.True(t, res.Gated)
+		muts, err := sess.Txn().BuildPlan()
+		require.NoError(t, err)
+		assert.Empty(t, muts)
+
+		// Missing manifest feature returns explicit error instead of silently continuing.
+		part := state.PartitionKeyFromContext(ec)
+		lease, err := store.AcquireLease(ctx, part, "w", time.Minute, clk.Now().UnixMilli())
+		require.NoError(t, err)
+		metaBlob := []byte(`{"entity_key":"alice","feature_manifest":{"x":{"type":"numeric_stats"}}}`)
+		_, err = store.Commit(ctx, state.CommitRequest{
+			Lease:       lease,
+			ExecutionID: "seed_corrupt_meta",
+			Mutations: []state.Mutation{
+				{Kind: state.OpPut, Namespace: "model:m", Key: modelMetaKey("alice"), Value: metaBlob, ValueType: "model_meta"},
+			},
+			NowMS: clk.Now().UnixMilli(),
+		})
+		require.NoError(t, err)
+
+		ecLoad := *ec
+		ecLoad.ExecutionID = "e_load_corrupt"
+		sessLoad, err := New(&ecLoad, c, store)
+		require.NoError(t, err)
+		_, err = sessLoad.ModelEval(ctx, "m", map[string]any{"x": 10.0}, "alice")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "missing feature state")
 	})
 
 	t.Run("unified_trigger_and_signal_ordinal_space_and_option_c_commit", func(t *testing.T) {

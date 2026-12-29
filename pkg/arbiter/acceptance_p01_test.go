@@ -91,6 +91,7 @@ func TestAcceptance_01_ProfileAndCacheIsolation(t *testing.T) {
 
 	mutatingScript := `
 state_put("prod_k", "written")
+model_eval_update("m", {"x": 10.0})
 signal_emit("alert_sig", "high", {"k": "v"})
 `
 

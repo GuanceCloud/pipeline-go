@@ -141,7 +141,7 @@ type FuncElemExp struct {
 	TriggerOut string `json:"trigger_out"`
 }
 
-// StatefulFnExps holds the FuncExample entries for the 7 stateful builtins
+// StatefulFnExps holds the FuncExample entries for the 10 stateful builtins
 // (kept separate from Legacy FnExps so TestFnAll enforces 44:44 Legacy parity).
 var StatefulFnExps = map[string]*FuncExample{}
 
@@ -175,7 +175,7 @@ func GenerateDocs2ForProfile(p execctx.ExecutionProfile) ([]*FuncElem, error) {
 	return generateDocs2From(allFnExpsMerged(), ExportProfileFuncsForDocs(p))
 }
 
-// GenerateStatefulDocs2 returns documentation elements for the 7 stateful builtins.
+// GenerateStatefulDocs2 returns documentation elements for the 10 stateful builtins.
 func GenerateStatefulDocs2() ([]*FuncElem, error) {
 	return generateDocs2From(StatefulFnExps, cloneFnMap(statefulFuncs))
 }

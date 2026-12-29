@@ -29,13 +29,14 @@ func init() {
 	}
 
 	judgeDeniedFuncs := map[string]struct{}{
-		FnStatePutDesc.Name:    {},
-		FnStateDelDesc.Name:    {},
-		FnSignalEmitDesc.Name:  {},
-		FnHTTPRequestDesc.Name: {},
-		FnCallFuncDesc.Name:    {},
-		FnPushLogDesc.Name:     {},
-		FnTriggerDesc.Name:     {},
+		FnStatePutDesc.Name:        {},
+		FnStateDelDesc.Name:        {},
+		FnModelEvalUpdateDesc.Name: {},
+		FnSignalEmitDesc.Name:      {},
+		FnHTTPRequestDesc.Name:     {},
+		FnCallFuncDesc.Name:        {},
+		FnPushLogDesc.Name:         {},
+		FnTriggerDesc.Name:         {},
 	}
 
 	isolatedDeniedFuncs := map[string]struct{}{

@@ -103,6 +103,8 @@ func statefulEffectFlags(name string) (vm.EffectFlags, bool) {
 		return vm.EffectCache | vm.EffectNonDet, true
 	case FnWinSumDesc.Name, FnWinUniqDesc.Name:
 		return vm.EffectWindow | vm.EffectAggregate | vm.EffectNonDet, true
+	case FnModelEvalDesc.Name, FnModelEvalUpdateDesc.Name, FnModelDriftDesc.Name:
+		return vm.EffectAggregate | vm.EffectCache | vm.EffectNonDet, true
 	case FnSignalEmitDesc.Name:
 		return vm.EffectTrigger | vm.EffectNonDet, true
 	default:

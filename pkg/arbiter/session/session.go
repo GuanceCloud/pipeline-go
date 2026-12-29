@@ -5,8 +5,8 @@
 
 // Package session provides Arbiter's unified DecisionSession bridging execution
 // context, declarative rule contracts, pluggable StateStore (Memory / Redis+Lua /
-// Object Storage snapshots), bounded windows, atomic signal cooldowns, and
-// isolated replay/shadow side-effect recording.
+// Object Storage snapshots), pure-Go ModelKV statistical kernel, bounded windows,
+// atomic signal cooldowns, and isolated replay/shadow side-effect recording.
 package session
 
 import (
@@ -18,21 +18,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/contract"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/execctx"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/modeling"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/state"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
 )
 
 const (
-	nsWindowPrefix = "win:"
+	nsWindowPrefix    = "win:"
+	nsModelPrefix     = "model:"
+	nsPeerModelPrefix = "peer_model:"
 
 	maxPendingSignals  = 4096
 	maxRecordedEffects = 4096
@@ -170,14 +173,15 @@ func WithRequireDurableStore(require bool) SessionOption {
 	}
 }
 
-// DecisionSession orchestrates all stateful, window, trigger, and signal
-// operations for a single Arbiter script execution.
+// DecisionSession orchestrates all stateful, window, statistical modeling,
+// trigger, and signal operations for a single Arbiter script execution.
 type DecisionSession struct {
 	mu                  sync.Mutex
 	execCtx             *execctx.Context
 	contract            *contract.Contract
 	store               state.StateStore
 	txn                 *state.StateTxn
+	engine              *modeling.Engine
 	snapshotMgr         *state.SnapshotManager
 	quota               state.QuotaConfig
 	storeQuota          *state.QuotaConfig
@@ -201,6 +205,10 @@ type DecisionSession struct {
 	dedupKey      string
 	namespace     string
 	stateReadOnly bool
+
+	modelSpecs     map[string]modeling.ModelSpec
+	modelTimezones map[string]map[string]*time.Location
+	modelGates     map[string]*contract.GateSpec
 
 	outputOrdinal   int
 	pendingSignals  []SignalRecord
@@ -288,6 +296,7 @@ func New(ec *execctx.Context, c *contract.Contract, store state.StateStore, opts
 		execCtx:            ec,
 		contract:           c,
 		store:              store,
+		engine:             modeling.NewEngine(),
 		quota:              state.DefaultQuotaConfig(),
 		outboxMaxItemBytes: state.DefaultMaxOutboxItemBytes,
 		partition:          part,
@@ -299,6 +308,9 @@ func New(ec *execctx.Context, c *contract.Contract, store state.StateStore, opts
 		executionID:        ec.ExecutionID,
 		dedupKey:           ec.DedupKey,
 		namespace:          ec.Namespace(),
+		modelSpecs:         make(map[string]modeling.ModelSpec),
+		modelTimezones:     make(map[string]map[string]*time.Location),
+		modelGates:         make(map[string]*contract.GateSpec),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -343,6 +355,38 @@ func New(ec *execctx.Context, c *contract.Contract, store state.StateStore, opts
 				return nil, fmt.Errorf("arbiter session: invalid allowed_lateness %q", c.Execution.AllowedLateness)
 			}
 			s.allowedLatenessMS = latMS
+		}
+		refTSMS := ec.EffectiveEventTimeMS()
+		for mname, cm := range c.Models {
+			ms, err := BuildModelSpecWithTime(mname, cm, refTSMS)
+			if err != nil {
+				return nil, err
+			}
+			s.modelSpecs[mname] = ms
+			if cm.Gate != nil {
+				gCopy := *cm.Gate
+				if cm.Gate.AllowUpdate != nil {
+					v := *cm.Gate.AllowUpdate
+					gCopy.AllowUpdate = &v
+				}
+				if cm.Gate.MaxAnomalyScore != nil {
+					v := *cm.Gate.MaxAnomalyScore
+					gCopy.MaxAnomalyScore = &v
+				}
+				s.modelGates[mname] = &gCopy
+			}
+			for fname, cf := range cm.Features {
+				if cf.TzOffsetMins == nil && cf.Timezone != "" {
+					loc, err := time.LoadLocation(cf.Timezone)
+					if err != nil {
+						return nil, fmt.Errorf("model %q feature %q load timezone %q: %w", mname, fname, cf.Timezone, err)
+					}
+					if s.modelTimezones[mname] == nil {
+						s.modelTimezones[mname] = make(map[string]*time.Location)
+					}
+					s.modelTimezones[mname][fname] = loc
+				}
+			}
 		}
 	}
 
@@ -623,6 +667,177 @@ func (s *DecisionSession) WinUniq(ctx context.Context, viewName, entityKey, memb
 	return wd.Count(nowMS, durMS), nil
 }
 
+// ModelEval evaluates a behavioral model in strictly read-only mode (safe in detect/judge/replay/shadow).
+func (s *DecisionSession) ModelEval(ctx context.Context, modelName string, rawObs map[string]any, entityKey string) (*modeling.EvalResult, error) {
+	eventTSMS := s.execCtx.EffectiveEventTimeMS()
+	mspec, err := s.getModelSpecAt(modelName, eventTSMS)
+	if err != nil {
+		return nil, err
+	}
+	if entityKey == "" {
+		entityKey = s.resolveModelEntityKey(modelName)
+	}
+	if entityKey == "" {
+		return nil, fmt.Errorf("model_eval %q: entity key is empty", modelName)
+	}
+	if !utf8.ValidString(entityKey) {
+		return nil, fmt.Errorf("model_eval %q: entity key must be valid UTF-8", modelName)
+	}
+
+	obsMap, _, err := ConvertObservations(mspec, rawObs)
+	if err != nil {
+		return nil, err
+	}
+
+	entity, err := s.loadEntityState(ctx, modelName, mspec, entityKey, nil)
+	if err != nil {
+		return nil, err
+	}
+	fallbacks := s.resolvePeerFallbacks(modelName, mspec)
+	peers, err := s.buildPeerLookup(ctx, modelName, mspec, fallbacks)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.engine.Evaluate(mspec, entity, modeling.EvalRequest{
+		EntityKey:    entityKey,
+		Observations: obsMap,
+		FallbackKeys: fallbacks,
+		EventTSMS:    eventTSMS,
+	}, peers)
+}
+
+// ModelEvalUpdate evaluates a behavioral model BEFORE updating and applies the unified
+// 8-rule fail-closed UpdateGate (with WindowOnly protection). Forbidden in judge profile.
+func (s *DecisionSession) ModelEvalUpdate(ctx context.Context, modelName string, rawObs map[string]any, entityKey string) (*modeling.EvalResult, error) {
+	if !s.canMutateState() {
+		return nil, fmt.Errorf("model_eval_update %q: %w", modelName, state.ErrReadOnly)
+	}
+	eventTSMS := s.execCtx.EffectiveEventTimeMS()
+	mspec, err := s.getModelSpecAt(modelName, eventTSMS)
+	if err != nil {
+		return nil, err
+	}
+	if entityKey == "" {
+		entityKey = s.resolveModelEntityKey(modelName)
+	}
+	if entityKey == "" {
+		return nil, fmt.Errorf("model_eval_update %q: entity key is empty", modelName)
+	}
+	if !utf8.ValidString(entityKey) {
+		return nil, fmt.Errorf("model_eval_update %q: entity key must be valid UTF-8", modelName)
+	}
+
+	obsMap, opMap, err := ConvertObservations(mspec, rawObs)
+	if err != nil {
+		return nil, err
+	}
+
+	entity, err := s.loadEntityState(ctx, modelName, mspec, entityKey, nil)
+	if err != nil {
+		return nil, err
+	}
+	fallbacks := s.resolvePeerFallbacks(modelName, mspec)
+	peers, err := s.buildPeerLookup(ctx, modelName, mspec, fallbacks)
+	if err != nil {
+		return nil, err
+	}
+
+	// Enforce explicit GateSpec readonly / block / allow_update=false policies before any baseline update.
+	if gate := s.modelGates[modelName]; gate != nil {
+		mode := strings.ToLower(strings.TrimSpace(gate.Mode))
+		disallowed := (gate.AllowUpdate != nil && !*gate.AllowUpdate) ||
+			mode == "readonly" || mode == "block"
+		if disallowed {
+			res, err := s.engine.Evaluate(mspec, entity, modeling.EvalRequest{
+				EntityKey:    entityKey,
+				Observations: obsMap,
+				FallbackKeys: fallbacks,
+				EventTSMS:    eventTSMS,
+			}, peers)
+			if err != nil {
+				return nil, err
+			}
+			res.Learning = "blocked"
+			res.Gated = true
+			return res, nil
+		}
+	}
+
+	nowMS := s.execCtx.NowMS()
+	updated, res, err := s.engine.EvalAndUpdate(mspec, entity, modeling.EvalUpdateRequest{
+		EntityKey:    entityKey,
+		Observations: obsMap,
+		Ops:          opMap,
+		FallbackKeys: fallbacks,
+		EventTSMS:    eventTSMS,
+		NowMS:        nowMS,
+	}, peers)
+	if err != nil {
+		return nil, err
+	}
+
+	if updated != nil && (res.Learning == "applied" || res.Learning == "window_only") {
+		if err := s.saveEntityState(ctx, modelName, updated); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
+// ModelDrift computes PSI / JSD / Wasserstein-1 distribution drift between two entities or peer groups.
+func (s *DecisionSession) ModelDrift(ctx context.Context, driftName, leftOverride, rightOverride string) (*modeling.DriftResult, error) {
+	if s.contract == nil || s.contract.Drifts == nil {
+		return nil, fmt.Errorf("model_drift %q: no drifts declared in contract", driftName)
+	}
+	dspec, ok := s.contract.Drifts[driftName]
+	if !ok {
+		return nil, fmt.Errorf("model_drift %q: undeclared drift", driftName)
+	}
+	mspec, err := s.getModelSpecAt(dspec.Model, s.execCtx.EffectiveEventTimeMS())
+	if err != nil {
+		return nil, err
+	}
+
+	leftKey, leftPeer := leftOverride, strings.HasPrefix(leftOverride, "peer:")
+	if leftKey == "" {
+		leftKey, leftPeer = s.resolveDriftEntityRef(dspec.Model, dspec.Left)
+	}
+	rightKey, rightPeer := rightOverride, strings.HasPrefix(rightOverride, "peer:")
+	if rightKey == "" {
+		rightKey, rightPeer = s.resolveDriftEntityRef(dspec.Model, dspec.Right)
+	}
+	if leftKey == "" || rightKey == "" {
+		return &modeling.DriftResult{Status: "incompatible", Features: map[string]*modeling.FeatureDrift{}}, nil
+	}
+
+	left, err := s.loadDriftEntityState(ctx, dspec.Model, mspec, leftKey, leftPeer, dspec.Features)
+	if err != nil {
+		return nil, err
+	}
+	right, err := s.loadDriftEntityState(ctx, dspec.Model, mspec, rightKey, rightPeer, dspec.Features)
+	if err != nil {
+		return nil, err
+	}
+	res, err := modeling.ComputeDrift(mspec, left, right, dspec.Features, dspec.MinSamples)
+	if err != nil {
+		return nil, err
+	}
+	if res != nil && res.Status != "incompatible" && len(res.Features) > 0 {
+		allInsufficient := true
+		for _, fd := range res.Features {
+			if fd != nil && fd.Status != "insufficient_samples" {
+				allInsufficient = false
+				break
+			}
+		}
+		if allInsufficient {
+			res.Status = "insufficient_samples"
+		}
+	}
+	return res, nil
+}
+
 // EmitSignal buffers a structured signal with atomic cooldown intent or records it in isolated profiles.
 func (s *DecisionSession) EmitSignal(ctx context.Context, signalName, severity string, payload map[string]any) (*SignalRecord, error) {
 	if signalName == "" {
@@ -839,6 +1054,250 @@ func (s *DecisionSession) StageTriggerWithKeepalive(
 		})
 	}
 	return &rec, nil
+}
+
+// SavePeerEntity persists a computed peer/rollup EntityState directly into the peer namespace
+// of the current session transaction.
+func (s *DecisionSession) SavePeerEntity(ctx context.Context, modelName string, peer *modeling.EntityState) error {
+	if !s.canMutateState() {
+		return fmt.Errorf("save peer entity %q: %w", modelName, state.ErrReadOnly)
+	}
+	if peer == nil || peer.Meta == nil || peer.Meta.EntityKey == "" {
+		return errors.New("save peer entity: missing entity key")
+	}
+	if !utf8.ValidString(peer.Meta.EntityKey) {
+		return errors.New("save peer entity: entity key must be valid UTF-8")
+	}
+	peerCopy := peer.Clone()
+	peerCopy.Meta.IsRollup = true
+	return s.saveEntityStateToNS(ctx, nsPeerModelPrefix+modelName, modelName, peerCopy)
+}
+
+type hashedRollupCandidate struct {
+	key string
+	h1  uint64
+	h2  uint64
+}
+
+func matchesPeerTargetPrefix(entityKey, targetKey string) bool {
+	if targetKey == "" {
+		return false
+	}
+	if entityKey == targetKey {
+		return true
+	}
+	if strings.HasSuffix(targetKey, ":") || strings.HasSuffix(targetKey, "/") {
+		return strings.HasPrefix(entityKey, targetKey)
+	}
+	return strings.HasPrefix(entityKey, targetKey+":") || strings.HasPrefix(entityKey, targetKey+"/")
+}
+
+func validateRollupKey(k string) error {
+	if len(k) == 0 || len(k) > modeling.MaxEntityKeyBytes {
+		return fmt.Errorf("entity_key length (%d) must be in 1..=%d", len(k), modeling.MaxEntityKeyBytes)
+	}
+	if strings.IndexByte(k, 0) >= 0 {
+		return errors.New("entity_key must not contain NUL byte")
+	}
+	if !utf8.ValidString(k) {
+		return errors.New("entity_key must be valid UTF-8")
+	}
+	return nil
+}
+
+// entityHasEligibleRollupSamples reports whether ent carries at least one
+// spec-compatible feature with clean baseline observations (> 0) among the
+// requested feature set. Entities with zero clean samples (e.g. uninitialized
+// shells, tainted-only window_only entities, or entities lacking all requested
+// FeatureNames) must not inflate EligibleMembers/MinMembers or occupy
+// MaxMembers sampling slots.
+func entityHasEligibleRollupSamples(ent *modeling.EntityState, spec modeling.ModelSpec, featureFilter map[string]struct{}) bool {
+	if ent == nil || ent.Meta == nil || ent.Meta.EntityKey == "" || ent.Meta.IsRollup {
+		return false
+	}
+	for fname, st := range ent.Features {
+		if st == nil {
+			continue
+		}
+		if featureFilter != nil {
+			if _, ok := featureFilter[fname]; !ok {
+				continue
+			}
+		}
+		fspec, declared := spec.SpecFor(fname)
+		if spec.StrictSchema && !declared {
+			continue
+		}
+		if declared && fspec.Type != "" && fspec.Type != st.Type() {
+			continue
+		}
+		if st.SampleCount() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ComputeAndSavePeerRollup aggregates member entities in the partition using modeling.Engine.ComputePeerRollup
+// (capped at N_max=4000 via deterministic unbiased Murmur3 hash-ordered sampling) and stages the
+// resulting peer rollup into the peer namespace of StateTxn.
+func (s *DecisionSession) ComputeAndSavePeerRollup(ctx context.Context, modelName, targetPeerKey string, memberKeys []string, opts modeling.PeerRollupOptions) (*modeling.PeerRollupReport, error) {
+	if !s.canMutateState() {
+		return nil, fmt.Errorf("compute peer rollup %q: %w", modelName, state.ErrReadOnly)
+	}
+	mspec, err := s.getModelSpecAt(modelName, s.execCtx.EffectiveEventTimeMS())
+	if err != nil {
+		return nil, err
+	}
+	trimmedTarget := strings.TrimSpace(targetPeerKey)
+	peerKey := normalizePeerKey(trimmedTarget)
+	if peerKey == "" {
+		return nil, errors.New("compute peer rollup: target peer key must not be empty")
+	}
+	if err := validateRollupKey(peerKey); err != nil {
+		return nil, fmt.Errorf("compute peer rollup: target peer key: %w", err)
+	}
+
+	// Validate rollup bounds up front so invalid options fail closed before storage reads.
+	maxMembers := modeling.DefaultRollupMaxMembers
+	if opts.MaxMembers < 0 {
+		return nil, fmt.Errorf("compute peer rollup: rollup max_members (%d) must be >= 0", opts.MaxMembers)
+	}
+	if opts.MaxMembers > 0 {
+		if opts.MaxMembers > modeling.DefaultRollupMaxMembers {
+			return nil, fmt.Errorf("compute peer rollup: rollup max_members (%d) exceeds deterministic cap %d", opts.MaxMembers, modeling.DefaultRollupMaxMembers)
+		}
+		maxMembers = opts.MaxMembers
+	}
+	minMembers := modeling.DefaultRollupMinMembers
+	if opts.MinMembers != 0 {
+		if opts.MinMembers < modeling.DefaultRollupMinMembers {
+			return nil, fmt.Errorf("compute peer rollup: rollup min_members (%d) must be >= %d", opts.MinMembers, modeling.DefaultRollupMinMembers)
+		}
+		minMembers = opts.MinMembers
+	}
+	if minMembers > maxMembers {
+		return nil, fmt.Errorf("compute peer rollup: rollup min_members (%d) cannot exceed max_members (%d)", minMembers, maxMembers)
+	}
+	if opts.ExcludeEntityKey != "" {
+		if err := validateRollupKey(opts.ExcludeEntityKey); err != nil {
+			return nil, fmt.Errorf("compute peer rollup: exclude_entity_key: %w", err)
+		}
+	}
+
+	var featureFilter map[string]struct{}
+	if len(opts.FeatureNames) > 0 {
+		featureFilter = make(map[string]struct{}, len(opts.FeatureNames))
+		for _, fn := range opts.FeatureNames {
+			if len(fn) == 0 || len(fn) > modeling.MaxFeatureNameBytes || !utf8.ValidString(fn) {
+				return nil, fmt.Errorf("compute peer rollup: invalid feature name %q", fn)
+			}
+			featureFilter[fn] = struct{}{}
+		}
+	}
+
+	// Enforce zero self-inclusion bias: exclude explicit ExcludeEntityKey and,
+	// when the contract declares fallback.exclude_current_entity, also exclude
+	// the session's current entity key.
+	var excludeCurrentKey string
+	if mspec.PeerFallback != nil && mspec.PeerFallback.ExcludeCurrentEntity {
+		if cur := s.resolveModelEntityKey(modelName); cur != "" {
+			excludeCurrentKey = cur
+			if opts.ExcludeEntityKey == "" {
+				opts.ExcludeEntityKey = cur
+			}
+		}
+	}
+
+	// Deduplicate, apply ALL exclusion filters (target prefixes, ExcludeEntityKey,
+	// ExcludeCurrentEntity, ExcludePrefixes), and sort by deterministic Murmur3
+	// hash order BEFORE loading from storage. This guarantees:
+	//   1. Zero lexicographic prefix bias when capping at maxMembers
+	//   2. Identical member selection to modeling.Engine.ComputePeerRollup over all entities
+	//   3. Bounded storage reads (<= maxMembers+1 existing eligible entities)
+	//   4. Excluded/duplicate keys never consume cap slots or inflate MinMembers.
+	seen := make(map[string]struct{}, len(memberKeys))
+	candidates := make([]hashedRollupCandidate, 0, len(memberKeys))
+	for _, mk := range memberKeys {
+		if mk == "" {
+			continue
+		}
+		if matchesPeerTargetPrefix(mk, peerKey) || matchesPeerTargetPrefix(mk, trimmedTarget) {
+			continue
+		}
+		if opts.ExcludeEntityKey != "" && mk == opts.ExcludeEntityKey {
+			continue
+		}
+		if excludeCurrentKey != "" && mk == excludeCurrentKey {
+			continue
+		}
+		excludedByPrefix := false
+		for _, pfx := range opts.ExcludePrefixes {
+			if pfx != "" && strings.HasPrefix(mk, pfx) {
+				excludedByPrefix = true
+				break
+			}
+		}
+		if excludedByPrefix {
+			continue
+		}
+		if _, dup := seen[mk]; dup {
+			continue
+		}
+		seen[mk] = struct{}{}
+		h1, h2 := modeling.Murmur3X64_128([]byte(mk), modeling.PeerRollupHashSeed)
+		candidates = append(candidates, hashedRollupCandidate{
+			key: mk,
+			h1:  h1,
+			h2:  h2,
+		})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].h1 != candidates[j].h1 {
+			return candidates[i].h1 < candidates[j].h1
+		}
+		if candidates[i].h2 != candidates[j].h2 {
+			return candidates[i].h2 < candidates[j].h2
+		}
+		return candidates[i].key < candidates[j].key
+	})
+
+	loadLimit := maxMembers + 1
+	if loadLimit > len(candidates) {
+		loadLimit = len(candidates)
+	}
+
+	members := make([]*modeling.EntityState, 0, loadLimit)
+	for _, cand := range candidates {
+		ent, err := s.loadEntityState(ctx, modelName, mspec, cand.key, opts.FeatureNames)
+		if err != nil {
+			return nil, err
+		}
+		if ent == nil {
+			continue
+		}
+		if err := ent.Validate(); err != nil {
+			return nil, fmt.Errorf("compute peer rollup %q member %q invalid: %w", modelName, cand.key, err)
+		}
+		if !entityHasEligibleRollupSamples(ent, mspec, featureFilter) {
+			continue
+		}
+		members = append(members, ent)
+		if len(members) > maxMembers {
+			break
+		}
+	}
+	if opts.NowMS == 0 {
+		opts.NowMS = s.execCtx.NowMS()
+	}
+	rollup, report, err := s.engine.ComputePeerRollup(mspec, peerKey, members, &opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.saveEntityStateToNS(ctx, nsPeerModelPrefix+modelName, modelName, rollup); err != nil {
+		return nil, err
+	}
+	return report, nil
 }
 
 // Commit atomically commits buffered state mutations, cooldowns, and watermark to StateStore.
@@ -1116,62 +1575,320 @@ func (s *DecisionSession) resolveWindowDedupID(viewName string, ws contract.Wind
 	return s.execCtx.EventID, nil
 }
 
-func normalizePlatypusMap(in map[string]any) map[string]any {
-	if in == nil {
-		return map[string]any{}
+func (s *DecisionSession) getModelSpec(modelName string) (modeling.ModelSpec, error) {
+	ms, ok := s.modelSpecs[modelName]
+	if !ok {
+		return modeling.ModelSpec{}, fmt.Errorf("model %q: undeclared model in contract", modelName)
 	}
-	out := make(map[string]any, len(in))
-	for k, v := range in {
-		out[k] = normalizePlatypusValue(v)
+	return ms, nil
+}
+
+func (s *DecisionSession) getModelSpecAt(modelName string, eventTimeMS int64) (modeling.ModelSpec, error) {
+	ms, err := s.getModelSpec(modelName)
+	if err != nil {
+		return modeling.ModelSpec{}, err
+	}
+	tzMap := s.modelTimezones[modelName]
+	if len(tzMap) == 0 {
+		return ms, nil
+	}
+	featuresCopy := make(map[string]modeling.FeatureSpec, len(ms.Features))
+	refTime := time.UnixMilli(eventTimeMS)
+	for fname, fs := range ms.Features {
+		if loc, ok := tzMap[fname]; ok && loc != nil {
+			_, offsetSecs := refTime.In(loc).Zone()
+			offMins := int32(offsetSecs / 60)
+			fs.TzOffsetMins = &offMins
+		}
+		featuresCopy[fname] = fs
+	}
+	ms.Features = featuresCopy
+	return ms, nil
+}
+
+func (s *DecisionSession) resolveModelEntityKey(modelName string) string {
+	if s.execCtx.EntityID != "" {
+		return s.execCtx.EntityID
+	}
+	if s.contract != nil && s.contract.Models != nil {
+		if cm, ok := s.contract.Models[modelName]; ok && cm.Entity != "" && s.execCtx.Input != nil {
+			if v, ok := s.execCtx.Input[cm.Entity]; ok {
+				if str, ok := v.(string); ok && str != "" {
+					return str
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (s *DecisionSession) resolvePeerFallbacks(modelName string, mspec modeling.ModelSpec) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(k string) {
+		k = normalizePeerKey(k)
+		if k == "" {
+			return
+		}
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			out = append(out, k)
+		}
+	}
+	for _, pg := range s.execCtx.PeerGroups {
+		add(pg)
+	}
+	if mspec.PeerFallback != nil {
+		for _, ord := range mspec.PeerFallback.Order {
+			// If order names an input attribute like "department", resolve input["department"] as "peer:department:<val>".
+			if s.execCtx.Input != nil {
+				if v, ok := s.execCtx.Input[ord]; ok {
+					if sv, ok := v.(string); ok && sv != "" {
+						add(ord + ":" + sv)
+						continue
+					}
+				}
+			}
+			add(ord)
+		}
 	}
 	return out
 }
 
-func normalizePlatypusValue(v any) any {
-	switch tv := v.(type) {
-	case json.Number:
-		s := tv.String()
-		if !strings.ContainsAny(s, ".eE") {
-			if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
-				return iv
+func (s *DecisionSession) resolveDriftEntityRef(modelName, ref string) (string, bool) {
+	switch ref {
+	case "current_entity":
+		return s.resolveModelEntityKey(modelName), false
+	case "department_peer", "peer":
+		if len(s.execCtx.PeerGroups) > 0 {
+			return normalizePeerKey(s.execCtx.PeerGroups[0]), true
+		}
+		if s.execCtx.Input != nil {
+			if v, ok := s.execCtx.Input["department"]; ok {
+				if sv, ok := v.(string); ok && sv != "" {
+					return normalizePeerKey("department:" + sv), true
+				}
 			}
 		}
-		if fv, err := tv.Float64(); err == nil {
-			return fv
-		}
-		return s
-	case int:
-		return int64(tv)
-	case int32:
-		return int64(tv)
-	case uint:
-		return int64(tv)
-	case uint32:
-		return int64(tv)
-	case uint64:
-		if tv > math.MaxInt64 {
-			return float64(tv)
-		}
-		return int64(tv)
-	case float32:
-		return float64(tv)
-	case map[string]any:
-		return normalizePlatypusMap(tv)
-	case []string:
-		res := make([]any, len(tv))
-		for i, s := range tv {
-			res[i] = s
-		}
-		return res
-	case []any:
-		res := make([]any, len(tv))
-		for i, e := range tv {
-			res[i] = normalizePlatypusValue(e)
-		}
-		return res
+		return normalizePeerKey("department"), true
+	case "global", "global_peer":
+		return normalizePeerKey("global"), true
 	default:
-		return v
+		return ref, strings.HasPrefix(ref, "peer:")
 	}
+}
+
+func (s *DecisionSession) buildPeerLookup(ctx context.Context, modelName string, mspec modeling.ModelSpec, fallbacks []string) (modeling.PeerLookup, error) {
+	if len(fallbacks) == 0 {
+		return nil, nil
+	}
+	cache := make(map[string]*modeling.EntityState, len(fallbacks))
+	for _, fk := range fallbacks {
+		ent, err := s.loadPeerEntityState(ctx, modelName, mspec, fk, nil)
+		if err != nil {
+			return nil, err
+		}
+		if ent != nil {
+			cache[fk] = ent
+		}
+	}
+	return func(peerKey string) *modeling.EntityState {
+		return cache[peerKey]
+	}, nil
+}
+
+func modelMetaKey(entityKey string) string {
+	return fmt.Sprintf("%d:%s:__meta", len(entityKey), entityKey)
+}
+
+func modelFeatureKey(entityKey, fname string) string {
+	return fmt.Sprintf("%d:%s:f:%s", len(entityKey), entityKey, fname)
+}
+
+func (s *DecisionSession) loadEntityState(ctx context.Context, modelName string, mspec modeling.ModelSpec, entityKey string, onlyFeatures []string) (*modeling.EntityState, error) {
+	return s.loadEntityStateFromNS(ctx, nsModelPrefix+modelName, modelName, mspec, entityKey, onlyFeatures, false)
+}
+
+func (s *DecisionSession) loadPeerEntityState(ctx context.Context, modelName string, mspec modeling.ModelSpec, peerKey string, onlyFeatures []string) (*modeling.EntityState, error) {
+	return s.loadEntityStateFromNS(ctx, nsPeerModelPrefix+modelName, modelName, mspec, peerKey, onlyFeatures, true)
+}
+
+func (s *DecisionSession) loadDriftEntityState(ctx context.Context, modelName string, mspec modeling.ModelSpec, key string, isPeer bool, onlyFeatures []string) (*modeling.EntityState, error) {
+	if isPeer {
+		ent, err := s.loadPeerEntityState(ctx, modelName, mspec, key, onlyFeatures)
+		if err != nil || ent != nil {
+			return ent, err
+		}
+		// Fallback to normal entity namespace only for explicit drift comparisons
+		// where a caller trained a literal "peer:..." entity directly via model_eval_update.
+		return s.loadEntityState(ctx, modelName, mspec, key, onlyFeatures)
+	}
+	return s.loadEntityState(ctx, modelName, mspec, key, onlyFeatures)
+}
+
+func (s *DecisionSession) loadEntityStateFromNS(ctx context.Context, ns, modelName string, mspec modeling.ModelSpec, entityKey string, onlyFeatures []string, expectRollup bool) (*modeling.EntityState, error) {
+	metaRec, err := s.txn.Get(ctx, ns, modelMetaKey(entityKey))
+	if errors.Is(err, state.ErrKeyNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var meta modeling.EntityMeta
+	if err := json.Unmarshal(metaRec.Value, &meta); err != nil {
+		return nil, fmt.Errorf("decode entity meta %s/%s: %w", modelName, entityKey, err)
+	}
+	if meta.EntityKey != entityKey {
+		return nil, fmt.Errorf("entity meta key mismatch for %s: expected %q, got %q", modelName, entityKey, meta.EntityKey)
+	}
+	if meta.IsRollup != expectRollup {
+		return nil, fmt.Errorf("entity rollup flag mismatch for %s/%s: expected is_rollup=%v, got %v", modelName, entityKey, expectRollup, meta.IsRollup)
+	}
+
+	ent := &modeling.EntityState{
+		Meta:     &meta,
+		Features: make(map[string]modeling.FeatureState, len(meta.FeatureManifest)),
+	}
+
+	fnames := onlyFeatures
+	if len(fnames) == 0 {
+		fnames = make([]string, 0, len(meta.FeatureManifest))
+		for fname := range meta.FeatureManifest {
+			fnames = append(fnames, fname)
+		}
+		sort.Strings(fnames)
+	}
+
+	keys := make([]string, 0, len(fnames))
+	for _, fname := range fnames {
+		keys = append(keys, modelFeatureKey(entityKey, fname))
+	}
+	recs, err := s.txn.MGet(ctx, ns, keys)
+	if err != nil {
+		return nil, err
+	}
+	for _, fname := range fnames {
+		rec, ok := recs[modelFeatureKey(entityKey, fname)]
+		if !ok || rec == nil {
+			if _, declared := meta.FeatureManifest[fname]; declared {
+				return nil, fmt.Errorf("missing feature state %s/%s/%s declared in manifest", modelName, entityKey, fname)
+			}
+			continue
+		}
+		pt := modeling.PrimitiveType(rec.ValueType)
+		manifestEntry, hasManifest := meta.FeatureManifest[fname]
+		if !pt.Valid() {
+			if hasManifest {
+				pt = manifestEntry.Type
+			} else if fs, ok := mspec.SpecFor(fname); ok {
+				pt = fs.Type
+			}
+		} else if hasManifest && manifestEntry.Type != "" && manifestEntry.Type != pt {
+			return nil, fmt.Errorf("feature type mismatch for %s/%s/%s: record=%q manifest=%q", modelName, entityKey, fname, pt, manifestEntry.Type)
+		}
+		st, err := modeling.DecodeFeature(pt, rec.Value)
+		if err != nil {
+			return nil, fmt.Errorf("decode feature %s/%s/%s: %w", modelName, entityKey, fname, err)
+		}
+		if st.Type() != pt {
+			return nil, fmt.Errorf("decoded feature type mismatch for %s/%s/%s: expected %q, got %q", modelName, entityKey, fname, pt, st.Type())
+		}
+		ent.Features[fname] = st
+	}
+	return ent, nil
+}
+
+func (s *DecisionSession) saveEntityState(ctx context.Context, modelName string, ent *modeling.EntityState) error {
+	return s.saveEntityStateToNS(ctx, nsModelPrefix+modelName, modelName, ent)
+}
+
+func (s *DecisionSession) saveEntityStateToNS(ctx context.Context, ns, modelName string, ent *modeling.EntityState) error {
+	if ent == nil || ent.Meta == nil {
+		return nil
+	}
+	if err := ent.Validate(); err != nil {
+		return err
+	}
+	ttlMode, ttlMS, err := s.defaultStateTTL()
+	if err != nil {
+		return err
+	}
+	entityKey := ent.Meta.EntityKey
+	if !utf8.ValidString(entityKey) {
+		return fmt.Errorf("save entity %s: entity key must be valid UTF-8", modelName)
+	}
+
+	maxKeyBytes := s.quota.MaxKeyBytes
+	if maxKeyBytes <= 0 {
+		maxKeyBytes = state.DefaultQuotaConfig().MaxKeyBytes
+	}
+	maxValBytes := s.quota.MaxValueBytes
+	if maxValBytes <= 0 {
+		maxValBytes = state.DefaultQuotaConfig().MaxValueBytes
+	}
+	if len(ns) > maxKeyBytes {
+		return state.ErrKeyTooLarge
+	}
+
+	// Pre-encode and validate ALL blobs (meta + every feature) before mutating s.txn
+	// so any encoding or quota failure leaves zero partial meta-only writes in s.txn.
+	metaKey := modelMetaKey(entityKey)
+	if len(metaKey) > maxKeyBytes {
+		return state.ErrKeyTooLarge
+	}
+	metaBytes, err := json.Marshal(ent.Meta)
+	if err != nil {
+		return fmt.Errorf("marshal entity meta %s/%s: %w", modelName, entityKey, err)
+	}
+	if len(metaBytes) > maxValBytes {
+		return state.ErrValueTooLarge
+	}
+
+	fnames := make([]string, 0, len(ent.Features))
+	for fname := range ent.Features {
+		fnames = append(fnames, fname)
+	}
+	sort.Strings(fnames)
+
+	type stagedFeature struct {
+		key       string
+		valueType string
+		blob      []byte
+	}
+	staged := make([]stagedFeature, 0, len(fnames))
+	for _, fname := range fnames {
+		st := ent.Features[fname]
+		if st == nil {
+			continue
+		}
+		fk := modelFeatureKey(entityKey, fname)
+		if len(fk) > maxKeyBytes {
+			return state.ErrKeyTooLarge
+		}
+		blob, err := modeling.EncodeFeature(st)
+		if err != nil {
+			return fmt.Errorf("encode feature %s/%s/%s: %w", modelName, entityKey, fname, err)
+		}
+		if len(blob) > maxValBytes {
+			return state.ErrValueTooLarge
+		}
+		staged = append(staged, stagedFeature{
+			key:       fk,
+			valueType: string(st.Type()),
+			blob:      blob,
+		})
+	}
+
+	if err := s.txn.Put(ns, metaKey, metaBytes, "model_meta", ttlMode, ttlMS); err != nil {
+		return err
+	}
+	for _, sf := range staged {
+		if err := s.txn.Put(ns, sf.key, sf.blob, sf.valueType, ttlMode, ttlMS); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func encodeStateValue(v any) ([]byte, string, error) {

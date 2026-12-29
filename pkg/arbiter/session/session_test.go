@@ -15,6 +15,7 @@ import (
 
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/contract"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/execctx"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/modeling"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/state"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -616,11 +617,380 @@ func TestSession_SIEM24h_IncrementalWindows_Dedup_Cooldown(t *testing.T) {
 }
 
 // ============================================================================
-// 3. Redis Restart + Object Storage Snapshot Recovery
+// 3. UEBA ModelEvalUpdate, UpdateGate, WindowOnly, PeerFallback, and Drift
+// ============================================================================
+
+const uebaContractYAML = `
+id: ueba_insider_data_exfil
+version: 1
+state_epoch: 1
+execution:
+  profile: detect
+  trigger: event
+  allowed_lateness: 5m
+state:
+  ttl: 90d
+  ttl_mode: sliding
+  max_keys: 10000
+  max_bytes: 16777216
+models:
+  employee_behavior:
+    entity: employee_id
+    fallback:
+      order: [department, global]
+      shrinkage_k: 20
+      exclude_current_entity: true
+    gate:
+      max_anomaly_score: 0.75
+      cold_bypass: true
+    features:
+      files_15m:
+        type: numeric_stats
+        direction: upper
+        min_samples: 20
+        clamp_sigma: 4.0
+      bytes_15m:
+        type: numeric_stats
+        direction: upper
+        min_samples: 20
+        clamp_sigma: 4.0
+      login_device:
+        type: category_freq
+        min_samples: 20
+        max_categories: 64
+      login_hour:
+        type: periodic_profile
+        cycle: weekly168
+        timezone: Asia/Shanghai
+        min_samples: 20
+      active_resources:
+        type: rolling_distinct
+        duration: 6h
+        resolution: 15m
+        exact: 32
+        p: 8
+        min_samples: 20
+        gate_behavior: window_only
+drifts:
+  employee_vs_department:
+    model: employee_behavior
+    left: current_entity
+    right: department_peer
+    features: [files_15m, bytes_15m, login_device, login_hour]
+    min_samples: 10
+outputs:
+  signals:
+    insider_exfiltration:
+      cooldown: 1h
+      stage: 1
+      max_hops: 1
+`
+
+func TestSession_UEBA_ModelEvalUpdate_UpdateGate_WindowOnly_PeerFallback_Drift(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	require.NoError(t, err)
+	// 2026-03-02 is a Monday.
+	startMonday := time.Date(2026, 3, 2, 10, 0, 0, 0, shanghai)
+	require.Equal(t, time.Monday, startMonday.Weekday())
+
+	c := mustParseAndValidateYAML(t, uebaContractYAML)
+
+	runWithBothStores(t, startMonday, func(t *testing.T, b storeBackend) {
+		ctx := context.Background()
+		clock := b.clock
+		store := b.store
+
+		part := state.PartitionKey{
+			WorkspaceUUID: "wksp_test_001",
+			RuleID:        c.ID,
+			PartitionKey:  "dept-eng",
+			StateEpoch:    c.StateEpoch,
+		}
+		const leaseTTL = 10 * 24 * time.Hour
+		lease, err := store.AcquireLease(ctx, part, "ueba-worker", leaseTTL, clock.Now().UnixMilli())
+		require.NoError(t, err)
+
+		execSeq := 0
+		newUEBASession := func(empID, dept string) (*DecisionSession, *execctx.Context) {
+			execSeq++
+			ec := newBaseExecCtx(c, clock, part.PartitionKey, fmt.Sprintf("ueba-exec-%05d", execSeq), empID)
+			ec.Input = map[string]any{
+				"employee_id": empID,
+				"department":  dept,
+			}
+			sess, err := New(ec, c, store)
+			require.NoError(t, err)
+			return sess, ec
+		}
+
+		// --- 1. Warm up 3 mature employees (emp_1, emp_2, emp_3) in department:eng ---
+		// 6 weeks x 5 weekdays (Mon-Fri 10:00 Asia/Shanghai) = 30 normal observations per employee.
+		employees := []string{"emp_1", "emp_2", "emp_3"}
+		fileCycle := []float64{8, 9, 10, 11, 12}
+		byteCycle := []float64{8e6, 9e6, 10e6, 11e6, 12e6}
+
+		for week := 0; week < 6; week++ {
+			for day := 0; day < 5; day++ {
+				obsIdx := week*5 + day
+				dayTS := startMonday.AddDate(0, 0, week*7+day)
+				clock.Set(dayTS)
+				lease = renewLeaseIfNeeded(t, ctx, store, lease, leaseTTL, clock)
+
+				for empIdx, empID := range employees {
+					// Slight per-employee minute offset within the same 10:00 AM CST hour slot.
+					clock.Set(dayTS.Add(time.Duration(empIdx) * time.Minute))
+					sess, _ := newUEBASession(empID, "eng")
+
+					device := "corp-macbook-mdm"
+					if obsIdx%5 == 4 {
+						device = "corp-thinkpad-mdm"
+					}
+					obs := map[string]any{
+						"files_15m":        fileCycle[(obsIdx+empIdx)%len(fileCycle)],
+						"bytes_15m":        byteCycle[(obsIdx+empIdx)%len(byteCycle)],
+						"login_device":     device,
+						"login_hour":       1.0,
+						"active_resources": "repo:eng-core",
+					}
+					res, err := sess.ModelEvalUpdate(ctx, "employee_behavior", obs, empID)
+					require.NoError(t, err)
+					require.False(t, res.Gated, "normal warmup obs #%d for %s must not be gated (score=%.3f, reasons=%v)", obsIdx, empID, res.Score, res.Reasons)
+					require.Equal(t, "applied", res.Learning, "normal warmup obs #%d for %s must apply learning", obsIdx, empID)
+
+					if obsIdx%2 == 0 {
+						res2, err := sess.ModelEvalUpdate(ctx, "employee_behavior", map[string]any{
+							"active_resources": "doc:eng-wiki",
+						}, empID)
+						require.NoError(t, err)
+						require.False(t, res2.Gated)
+						require.Equal(t, "applied", res2.Learning)
+					}
+
+					_, err = sess.Commit(ctx, lease, clock.Now().UnixMilli(), fmt.Sprintf("cur-w%d-d%d-%s", week, day, empID), true)
+					require.NoError(t, err)
+				}
+			}
+		}
+
+		// Advance 1 hour past the last warmup 15m bucket so all 30 clean warmup buckets are closed in History.
+		clock.Advance(1 * time.Hour)
+		lease = renewLeaseIfNeeded(t, ctx, store, lease, leaseTTL, clock)
+
+		// Record emp_1's clean pre-attack baseline via read-only ModelEval.
+		probeSession, _ := newUEBASession("emp_1", "eng")
+		preAttackEval, err := probeSession.ModelEval(ctx, "employee_behavior", map[string]any{
+			"files_15m":        10.0,
+			"bytes_15m":        10e6,
+			"login_device":     "corp-macbook-mdm",
+			"login_hour":       1.0,
+			"active_resources": "repo:eng-core",
+		}, "emp_1")
+		require.NoError(t, err)
+		require.Equal(t, modeling.MaturityMature, preAttackEval.Maturity)
+		preFilesMean := preAttackEval.Features["files_15m"].Metrics["mean"].(float64)
+		preFilesCount := preAttackEval.Features["files_15m"].Metrics["sample_count"].(uint64)
+		preBytesMean := preAttackEval.Features["bytes_15m"].Metrics["mean"].(float64)
+		preResMean := preAttackEval.Features["active_resources"].Metrics["bucket_mean"].(float64)
+		preResBuckets := preAttackEval.Features["active_resources"].Metrics["baseline_buckets"].(uint64)
+		assert.InDelta(t, 10.0, preFilesMean, 0.01)
+		assert.Equal(t, uint64(30), preFilesCount)
+		assert.InDelta(t, 10e6, preBytesMean, 1e4)
+		assert.Equal(t, uint64(30), preResBuckets)
+		assert.InDelta(t, 1.5, preResMean, 1e-12)
+
+		// --- 2. Compute & save department peer rollup (peer:department:eng) ---
+		clock.Advance(1 * time.Hour)
+		lease = renewLeaseIfNeeded(t, ctx, store, lease, leaseTTL, clock)
+		rollupSess, _ := newUEBASession("rollup_job", "eng")
+		report, err := rollupSess.ComputeAndSavePeerRollup(
+			ctx,
+			"employee_behavior",
+			"peer:department:eng",
+			employees,
+			modeling.PeerRollupOptions{NowMS: clock.Now().UnixMilli()},
+		)
+		require.NoError(t, err)
+		require.NotNil(t, report)
+		assert.Equal(t, "peer:department:eng", report.TargetKey)
+		assert.Equal(t, 3, report.EligibleMembers)
+		assert.Equal(t, 3, report.IncludedMembers)
+		assert.False(t, report.Capped)
+
+		_, err = rollupSess.Commit(ctx, lease, clock.Now().UnixMilli(), "cur-peer-rollup", true)
+		require.NoError(t, err)
+
+		// --- 3. Compromised account attack burst on emp_1 (midnight unknown device + 800 files + 900MB + sensitive resources) ---
+		// Move to Sunday 02:00 AM Asia/Shanghai (off-hours midnight slot never seen in Mon-Fri daytime warmup).
+		attackBase := time.Date(2026, 4, 12, 2, 0, 0, 0, shanghai)
+		require.Equal(t, time.Sunday, attackBase.Weekday())
+		clock.Set(attackBase)
+		lease = renewLeaseIfNeeded(t, ctx, store, lease, leaseTTL, clock)
+
+		attackTargets := []string{
+			"secret:hr-payroll",
+			"secret:prod-db-creds",
+			"secret:source-vault",
+			"secret:customer-pii",
+			"secret:fin-ledger",
+		}
+		for i, targetRes := range attackTargets {
+			clock.Set(attackBase.Add(time.Duration(i) * time.Minute)) // all within same 15m bucket [02:00, 02:15)
+			attackSess, _ := newUEBASession("emp_1", "eng")
+
+			attackObs := map[string]any{
+				"files_15m":        800.0,
+				"bytes_15m":        900e6,
+				"login_device":     "unknown-attacker-vm",
+				"login_hour":       1.0,
+				"active_resources": targetRes,
+			}
+			attackRes, err := attackSess.ModelEvalUpdate(ctx, "employee_behavior", attackObs, "emp_1")
+			require.NoError(t, err)
+			assert.GreaterOrEqual(t, attackRes.Score, 0.85, "attack #%d score must be >= 0.85 (got %.3f)", i+1, attackRes.Score)
+			assert.True(t, attackRes.Gated, "attack #%d must be gated by UpdateGate", i+1)
+			assert.True(t, attackRes.WindowOnly, "attack #%d must route rolling_distinct via window_only", i+1)
+			assert.Equal(t, "window_only", attackRes.Learning, "attack #%d learning must be window_only", i+1)
+
+			// Verify Platypus map conversion preserves key fields cleanly.
+			evalMap := EvalResultToMap(attackRes)
+			assert.Equal(t, true, evalMap["gated"])
+			assert.Equal(t, true, evalMap["window_only"])
+			assert.Equal(t, "window_only", evalMap["learning"])
+
+			// On attack #i (i > 0), previous tainted attack targets must already be tracked in current_bucket_distinct.
+			curBucketDistinct := attackRes.Features["active_resources"].Metrics["current_bucket_distinct"].(uint64)
+			assert.Equal(t, uint64(i), curBucketDistinct, "window_only must accumulate previous attack targets in active bucket")
+
+			_, err = attackSess.Commit(ctx, lease, clock.Now().UnixMilli(), fmt.Sprintf("cur-attack-%d", i), true)
+			require.NoError(t, err)
+		}
+
+		// Verify repeated attacks did NOT poison emp_1's files_15m / bytes_15m baselines while active_resources tracked all 5 targets!
+		postAttackSess, _ := newUEBASession("emp_1", "eng")
+		postAttackEval, err := postAttackSess.ModelEval(ctx, "employee_behavior", map[string]any{
+			"files_15m":        10.0,
+			"bytes_15m":        10e6,
+			"login_device":     "corp-macbook-mdm",
+			"login_hour":       1.0,
+			"active_resources": "secret:sixth-probe",
+		}, "emp_1")
+		require.NoError(t, err)
+
+		postFilesMean := postAttackEval.Features["files_15m"].Metrics["mean"].(float64)
+		postFilesCount := postAttackEval.Features["files_15m"].Metrics["sample_count"].(uint64)
+		postBytesMean := postAttackEval.Features["bytes_15m"].Metrics["mean"].(float64)
+		postResMean := postAttackEval.Features["active_resources"].Metrics["bucket_mean"].(float64)
+		postResBuckets := postAttackEval.Features["active_resources"].Metrics["baseline_buckets"].(uint64)
+		postResCurDistinct := postAttackEval.Features["active_resources"].Metrics["current_bucket_distinct"].(uint64)
+
+		assert.InDelta(t, preFilesMean, postFilesMean, 1e-12, "repeated attacks MUST NOT poison files_15m mean baseline")
+		assert.Equal(t, preFilesCount, postFilesCount, "repeated attacks MUST NOT increment files_15m sample count")
+		assert.InDelta(t, preBytesMean, postBytesMean, 1e-12, "repeated attacks MUST NOT poison bytes_15m mean baseline")
+		assert.Equal(t, preResBuckets, postResBuckets, "tainted buckets MUST NOT enter rolling_distinct clean baseline_buckets")
+		assert.InDelta(t, preResMean, postResMean, 1e-12, "tainted buckets MUST NOT poison rolling_distinct clean bucket_mean")
+		assert.Equal(t, uint64(len(attackTargets)), postResCurDistinct, "active_resources rolling_distinct must still track all 5 attack targets")
+
+		// --- 4. Brand-new employee (emp_new) in department:eng with anomalous behavior -> peer fallback triggers high score ---
+		clock.Set(attackBase.Add(10 * time.Minute))
+		newEmpSess, _ := newUEBASession("emp_new", "eng")
+		newEmpAttackRes, err := newEmpSess.ModelEvalUpdate(ctx, "employee_behavior", map[string]any{
+			"files_15m":        800.0,
+			"bytes_15m":        900e6,
+			"login_device":     "unknown-attacker-vm",
+			"login_hour":       1.0,
+			"active_resources": "secret:prod-db-creds",
+		}, "emp_new")
+		require.NoError(t, err)
+		assert.Equal(t, "peer:department:eng", newEmpAttackRes.FallbackUsed, "cold emp_new must fall back to peer:department:eng")
+		assert.GreaterOrEqual(t, newEmpAttackRes.Score, 0.85, "anomalous emp_new evaluated against peer:department:eng must score >= 0.85")
+		assert.True(t, newEmpAttackRes.Gated, "peer fallback high score must gate cold emp_new (no cold_bypass when fallback active)")
+		assert.Equal(t, "window_only", newEmpAttackRes.Learning)
+		_, err = newEmpSess.Commit(ctx, lease, clock.Now().UnixMilli(), "cur-emp-new-attack", true)
+		require.NoError(t, err)
+
+		// Contrast: brand-new benign employee in department:eng at normal weekday daytime passes cleanly via peer fallback!
+		mondayDaytime := time.Date(2026, 4, 13, 10, 0, 0, 0, shanghai)
+		require.Equal(t, time.Monday, mondayDaytime.Weekday())
+		clock.Set(mondayDaytime)
+		lease = renewLeaseIfNeeded(t, ctx, store, lease, leaseTTL, clock)
+		benignNewSess, _ := newUEBASession("emp_new_benign", "eng")
+		benignNewRes, err := benignNewSess.ModelEvalUpdate(ctx, "employee_behavior", map[string]any{
+			"files_15m":        10.0,
+			"bytes_15m":        10e6,
+			"login_device":     "corp-macbook-mdm",
+			"login_hour":       1.0,
+			"active_resources": "repo:eng-core",
+		}, "emp_new_benign")
+		require.NoError(t, err)
+		assert.Equal(t, "peer:department:eng", benignNewRes.FallbackUsed)
+		assert.Less(t, benignNewRes.Score, 0.30)
+		assert.False(t, benignNewRes.Gated)
+		assert.Equal(t, "applied", benignNewRes.Learning)
+		_, err = benignNewSess.Commit(ctx, lease, clock.Now().UnixMilli(), "cur-emp-new-benign", true)
+		require.NoError(t, err)
+
+		// --- 5. ModelDrift("employee_vs_department") ---
+		// 5a. emp_1 vs department_peer (auto-resolved via current_entity / department_peer) -> stable!
+		driftSess, _ := newUEBASession("emp_1", "eng")
+		driftStable, err := driftSess.ModelDrift(ctx, "employee_vs_department", "", "")
+		require.NoError(t, err)
+		require.NotNil(t, driftStable)
+		assert.Equal(t, "stable", driftStable.Status)
+		assert.Equal(t, 0, driftStable.IncompatibleCount)
+		assert.Less(t, driftStable.OverallDriftScore, 0.10)
+		for _, fname := range []string{"files_15m", "bytes_15m", "login_device", "login_hour"} {
+			fd, ok := driftStable.Features[fname]
+			require.True(t, ok, "missing drift feature %q", fname)
+			assert.Equal(t, "stable", fd.Status)
+			assert.NotNil(t, fd.PSI, "expected PSI metric for %q", fname)
+		}
+		assert.NotNil(t, driftStable.Features["files_15m"].Wasserstein1)
+		assert.NotNil(t, driftStable.Features["login_device"].JSD)
+		assert.NotNil(t, driftStable.Features["login_hour"].JSD)
+
+		driftMap := DriftResultToMap(driftStable)
+		assert.Equal(t, "ok", driftMap["status"])
+		assert.Equal(t, "stable", driftMap["drift_status"])
+
+		// 5b. Warm up emp_shifted (different department without rollup, ~80 files / 80MB / linux device) -> significant_drift vs peer:department:eng!
+		shiftStart := time.Date(2026, 4, 20, 10, 0, 0, 0, shanghai) // Monday
+		for week := 0; week < 4; week++ {
+			for day := 0; day < 5; day++ {
+				obsIdx := week*5 + day
+				clock.Set(shiftStart.AddDate(0, 0, week*7+day))
+				lease = renewLeaseIfNeeded(t, ctx, store, lease, leaseTTL, clock)
+				sShift, _ := newUEBASession("emp_shifted", "research")
+				res, err := sShift.ModelEvalUpdate(ctx, "employee_behavior", map[string]any{
+					"files_15m":        78.0 + float64(obsIdx%5),
+					"bytes_15m":        78e6 + float64(obsIdx%5)*1e6,
+					"login_device":     "corp-linux-workstation",
+					"login_hour":       1.0,
+					"active_resources": "repo:ml-data",
+				}, "emp_shifted")
+				require.NoError(t, err)
+				require.Equal(t, "applied", res.Learning)
+				_, err = sShift.Commit(ctx, lease, clock.Now().UnixMilli(), fmt.Sprintf("cur-shift-%d", obsIdx), true)
+				require.NoError(t, err)
+			}
+		}
+
+		driftShiftSess, _ := newUEBASession("emp_shifted", "eng")
+		driftSignificant, err := driftShiftSess.ModelDrift(ctx, "employee_vs_department", "emp_shifted", "peer:department:eng")
+		require.NoError(t, err)
+		require.NotNil(t, driftSignificant)
+		assert.Equal(t, "significant_drift", driftSignificant.Status)
+		assert.GreaterOrEqual(t, driftSignificant.OverallDriftScore, 0.25)
+		assert.Greater(t, *driftSignificant.Features["files_15m"].Wasserstein1, 50.0)
+		assert.Greater(t, *driftSignificant.Features["login_device"].JSD, 0.5)
+	})
+}
+
+// ============================================================================
+// 4. Redis Restart + Object Storage Snapshot Recovery
 // ============================================================================
 
 const combinedRecoveryContractYAML = `
-id: combined_siem_recovery
+id: combined_siem_ueba_recovery
 version: 3
 state_epoch: 2
 execution:
@@ -646,6 +1016,40 @@ windows:
     resolution: 5m
     max_members: 2048
     group_by: src_ip
+models:
+  employee_behavior:
+    entity: employee_id
+    gate:
+      max_anomaly_score: 0.75
+      cold_bypass: true
+    features:
+      files_15m:
+        type: numeric_stats
+        direction: upper
+        min_samples: 20
+        clamp_sigma: 4.0
+      bytes_15m:
+        type: numeric_stats
+        direction: upper
+        min_samples: 20
+        clamp_sigma: 4.0
+      login_device:
+        type: category_freq
+        min_samples: 20
+        max_categories: 64
+      login_hour:
+        type: periodic_profile
+        cycle: weekly168
+        timezone: Asia/Shanghai
+        min_samples: 20
+      active_resources:
+        type: rolling_distinct
+        duration: 6h
+        resolution: 15m
+        exact: 32
+        p: 8
+        min_samples: 20
+        gate_behavior: window_only
 outputs:
   signals:
     combined_alert:
@@ -710,7 +1114,32 @@ func TestSession_RedisRestart_ObjectStorageSnapshotRecovery(t *testing.T) {
 		return sess, ec
 	}
 
-	// --- 1. Populate persistent KV + sum window (12 events) + exact_distinct window (6 accounts) ---
+	// --- 1. Populate UEBA baseline (25 normal weekday daytime obs for emp_alice) ---
+	fileCycle := []float64{8, 9, 10, 11, 12}
+	byteCycle := []float64{8e6, 9e6, 10e6, 11e6, 12e6}
+	for week := 0; week < 5; week++ {
+		for day := 0; day < 5; day++ {
+			idx := week*5 + day
+			clock.Set(startMonday.AddDate(0, 0, week*7+day))
+			lease = renewLeaseIfNeeded(t, ctx, redisStore, lease, leaseTTL, clock)
+
+			sess, _ := newSession("emp_alice", "10.0.0.10", fmt.Sprintf("ev-ueba-%02d", idx))
+			res, err := sess.ModelEvalUpdate(ctx, "employee_behavior", map[string]any{
+				"files_15m":        fileCycle[idx%len(fileCycle)],
+				"bytes_15m":        byteCycle[idx%len(byteCycle)],
+				"login_device":     "corp-macbook-alice",
+				"login_hour":       1.0,
+				"active_resources": "repo:payments",
+			}, "emp_alice")
+			require.NoError(t, err)
+			require.Equal(t, "applied", res.Learning)
+
+			_, err = sess.Commit(ctx, lease, clock.Now().UnixMilli(), fmt.Sprintf("cur-ueba-%02d", idx), true)
+			require.NoError(t, err)
+		}
+	}
+
+	// --- 2. Populate persistent KV + sum window (12 events) + exact_distinct window (6 accounts) ---
 	var lastEC *execctx.Context
 	for i := 1; i <= 12; i++ {
 		clock.Advance(2 * time.Minute)
@@ -744,7 +1173,21 @@ func TestSession_RedisRestart_ObjectStorageSnapshotRecovery(t *testing.T) {
 	expectedWM := clock.Now().UnixMilli()
 	const expectedCursor = "cur-final-12"
 
-	// --- 2. Persist durable snapshot via SavePartition ---
+	// Capture exact pre-crash UEBA metrics.
+	preEvalSess, _ := newSession("emp_alice", "10.0.0.10", "pre-probe")
+	preEval, err := preEvalSess.ModelEval(ctx, "employee_behavior", map[string]any{
+		"files_15m":        10.0,
+		"bytes_15m":        10e6,
+		"login_device":     "corp-macbook-alice",
+		"login_hour":       1.0,
+		"active_resources": "repo:payments",
+	}, "emp_alice")
+	require.NoError(t, err)
+	preMean := preEval.Features["files_15m"].Metrics["mean"].(float64)
+	preSamples := preEval.Features["files_15m"].Metrics["sample_count"].(uint64)
+	require.Equal(t, uint64(25), preSamples)
+
+	// --- 3. Persist durable snapshot via SavePartition ---
 	savedSnap, err := snapMgr.SavePartition(ctx, part, clock.Now().UnixMilli())
 	require.NoError(t, err)
 	require.NotNil(t, savedSnap)
@@ -779,6 +1222,10 @@ func TestSession_RedisRestart_ObjectStorageSnapshotRecovery(t *testing.T) {
 	emptyUniq, err := emptySess.WinUniq(ctx, "spray_targets_24h", "10.0.0.99", "")
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), emptyUniq)
+	emptyEval, err := emptySess.ModelEval(ctx, "employee_behavior", map[string]any{"files_15m": 10.0}, "emp_alice")
+	require.NoError(t, err)
+	assert.True(t, emptyEval.IsUnknown)
+	assert.Equal(t, "cold", emptyEval.Status)
 
 	emptyExport, err := redisStore.ExportPartition(ctx, part, clock.Now().UnixMilli())
 	require.NoError(t, err)
@@ -837,12 +1284,47 @@ func TestSession_RedisRestart_ObjectStorageSnapshotRecovery(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(7), recUniqNext)
 
+	// UEBA baseline intact (same mean/samples + immediately detects & gates attack burst).
+	postEval, err := postSess.ModelEval(ctx, "employee_behavior", map[string]any{
+		"files_15m":        10.0,
+		"bytes_15m":        10e6,
+		"login_device":     "corp-macbook-alice",
+		"login_hour":       1.0,
+		"active_resources": "repo:payments",
+	}, "emp_alice")
+	require.NoError(t, err)
+	assert.False(t, postEval.IsUnknown)
+	assert.Equal(t, modeling.MaturityMature, postEval.Maturity)
+	assert.InDelta(t, preMean, postEval.Features["files_15m"].Metrics["mean"].(float64), 1e-12)
+	assert.Equal(t, preSamples, postEval.Features["files_15m"].Metrics["sample_count"].(uint64))
+	assert.Less(t, postEval.Score, 0.25)
+
+	// Commit recovered session cleanly before advancing clock to midnight attack.
 	_, err = postSess.Commit(ctx, recoveredLease, clock.Now().UnixMilli(), "cur-post-recovery", true)
+	require.NoError(t, err)
+
+	// Verify restored baseline actively detects a midnight exfiltration burst and gates poisoning.
+	midnightAttack := time.Date(2026, 4, 5, 2, 0, 0, 0, shanghai)
+	clock.Set(midnightAttack)
+	recoveredLease = renewLeaseIfNeeded(t, ctx, redisStore, recoveredLease, leaseTTL, clock)
+	attackPostSess, _ := newSession("emp_alice", "10.0.0.99", "post-recovery-attack")
+	attackPostRes, err := attackPostSess.ModelEvalUpdate(ctx, "employee_behavior", map[string]any{
+		"files_15m":        800.0,
+		"bytes_15m":        900e6,
+		"login_device":     "unknown-attacker-host",
+		"login_hour":       1.0,
+		"active_resources": "secret:vault-keys",
+	}, "emp_alice")
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, attackPostRes.Score, 0.85)
+	assert.True(t, attackPostRes.Gated)
+	assert.Equal(t, "window_only", attackPostRes.Learning)
+	_, err = attackPostSess.Commit(ctx, recoveredLease, clock.Now().UnixMilli(), "cur-post-recovery-attack", true)
 	require.NoError(t, err)
 }
 
 // ============================================================================
-// 4. ProfileJudge Read-Only & ProfileReplay / ProfileShadow Zero Production Side Effects
+// 5. ProfileJudge Read-Only & ProfileReplay / ProfileShadow Zero Production Side Effects
 // ============================================================================
 
 func TestSession_JudgeReadOnly_And_ReplayShadowZeroProductionSideEffects(t *testing.T) {
@@ -868,34 +1350,71 @@ func TestSession_JudgeReadOnly_And_ReplayShadowZeroProductionSideEffects(t *test
 		require.NoError(t, err)
 
 		// --- Seed production state via ProfileDetect ---
-		ecSeed := &execctx.Context{
-			WorkspaceUUID: part.WorkspaceUUID,
-			RuleID:        c.ID,
-			RuleVersion:   c.Version,
-			StateEpoch:    c.StateEpoch,
-			PartitionKey:  part.PartitionKey,
-			ExecutionID:   "seed-exec-1",
-			Profile:       execctx.ProfileDetect,
-			EntityID:      "emp_bob",
-			EventID:       "seed-ev-1",
-			EventTimeMS:   clock.Now().UnixMilli(),
-			Input:         map[string]any{"src_ip": "10.1.1.1", "employee_id": "emp_bob"},
-			Clock:         clock,
-		}
-		seedSess, err := New(ecSeed, c, store)
-		require.NoError(t, err)
-		_, err = seedSess.StatePut(ctx, "prod:key", "prod-v1", nil)
-		require.NoError(t, err)
-		for k := 1; k <= 5; k++ {
-			_, err = seedSess.WinSum(ctx, "failed_logins_24h", "10.1.1.1", 1.0, fmt.Sprintf("seed-win-%d", k))
+		fileCycle := []float64{8, 9, 10, 11, 12}
+		byteCycle := []float64{8e6, 9e6, 10e6, 11e6, 12e6}
+		for i := 0; i < 20; i++ {
+			week, day := i/5, i%5
+			clock.Set(startMonday.AddDate(0, 0, week*7+day))
+			lease = renewLeaseIfNeeded(t, ctx, store, lease, leaseTTL, clock)
+
+			ec := &execctx.Context{
+				WorkspaceUUID: part.WorkspaceUUID,
+				RuleID:        c.ID,
+				RuleVersion:   c.Version,
+				StateEpoch:    c.StateEpoch,
+				PartitionKey:  part.PartitionKey,
+				ExecutionID:   fmt.Sprintf("seed-exec-%02d", i),
+				Profile:       execctx.ProfileDetect,
+				EntityID:      "emp_bob",
+				EventID:       fmt.Sprintf("seed-ev-%02d", i),
+				EventTimeMS:   clock.Now().UnixMilli(),
+				Input:         map[string]any{"src_ip": "10.1.1.1", "employee_id": "emp_bob"},
+				Clock:         clock,
+			}
+			sess, err := New(ec, c, store)
+			require.NoError(t, err)
+
+			res, err := sess.ModelEvalUpdate(ctx, "employee_behavior", map[string]any{
+				"files_15m":        fileCycle[i%len(fileCycle)],
+				"bytes_15m":        byteCycle[i%len(byteCycle)],
+				"login_device":     "corp-macbook-bob",
+				"login_hour":       1.0,
+				"active_resources": "repo:billing",
+			}, "emp_bob")
+			require.NoError(t, err)
+			require.Equal(t, "applied", res.Learning)
+
+			if i == 19 {
+				_, err = sess.StatePut(ctx, "prod:key", "prod-v1", nil)
+				require.NoError(t, err)
+				for k := 1; k <= 5; k++ {
+					_, err = sess.WinSum(ctx, "failed_logins_24h", "10.1.1.1", 1.0, fmt.Sprintf("seed-win-%d", k))
+					require.NoError(t, err)
+				}
+			}
+
+			_, err = sess.Commit(ctx, lease, clock.Now().UnixMilli(), fmt.Sprintf("prod-cur-%02d", i), true)
 			require.NoError(t, err)
 		}
-		_, err = seedSess.Commit(ctx, lease, clock.Now().UnixMilli(), "prod-cur-1", true)
-		require.NoError(t, err)
 
 		prodWM := clock.Now().UnixMilli()
-		const prodCursor = "prod-cur-1"
+		const prodCursor = "prod-cur-19"
 		prodNamespace := fmt.Sprintf("rule:%s", c.ID)
+
+		normalObs := map[string]any{
+			"files_15m":        10.0,
+			"bytes_15m":        10e6,
+			"login_device":     "corp-macbook-bob",
+			"login_hour":       1.0,
+			"active_resources": "repo:billing",
+		}
+		attackObs := map[string]any{
+			"files_15m":        850.0,
+			"bytes_15m":        950e6,
+			"login_device":     "unknown-host",
+			"login_hour":       1.0,
+			"active_resources": "secret:root-keys",
+		}
 
 		// --- Part 1: ProfileJudge enforces strict Read-Only ---
 		clock.Advance(1 * time.Minute)
@@ -927,6 +1446,15 @@ func TestSession_JudgeReadOnly_And_ReplayShadowZeroProductionSideEffects(t *test
 		require.NoError(t, err)
 		assert.Equal(t, 5.0, jWin)
 
+		jEvalNormal, err := judgeSess.ModelEval(ctx, "employee_behavior", normalObs, "emp_bob")
+		require.NoError(t, err)
+		assert.Equal(t, modeling.MaturityMature, jEvalNormal.Maturity)
+		assert.Less(t, jEvalNormal.Score, 0.25)
+
+		jEvalAttack, err := judgeSess.ModelEval(ctx, "employee_behavior", attackObs, "emp_bob")
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, jEvalAttack.Score, 0.85)
+
 		// All write/side-effect operations MUST fail with state.ErrReadOnly.
 		_, err = judgeSess.StatePut(ctx, "prod:key", "tampered", nil)
 		require.ErrorIs(t, err, state.ErrReadOnly)
@@ -938,6 +1466,9 @@ func TestSession_JudgeReadOnly_And_ReplayShadowZeroProductionSideEffects(t *test
 		require.ErrorIs(t, err, state.ErrReadOnly)
 
 		_, err = judgeSess.WinUniq(ctx, "spray_targets_24h", "10.1.1.1", "acct-judge")
+		require.ErrorIs(t, err, state.ErrReadOnly)
+
+		_, err = judgeSess.ModelEvalUpdate(ctx, "employee_behavior", normalObs, "emp_bob")
 		require.ErrorIs(t, err, state.ErrReadOnly)
 
 		_, err = judgeSess.EmitSignal(ctx, "combined_alert", "high", map[string]any{"src": "judge"})
@@ -1006,6 +1537,15 @@ func TestSession_JudgeReadOnly_And_ReplayShadowZeroProductionSideEffects(t *test
 				require.NoError(t, err)
 				assert.Equal(t, 9.0, winInSandboxRead)
 
+				// ModelEvalUpdate inside sandbox updates CoW overlay and is visible to subsequent ModelEval inside sandbox.
+				updRes, err := isoSess.ModelEvalUpdate(ctx, "employee_behavior", normalObs, "emp_bob")
+				require.NoError(t, err)
+				assert.Equal(t, "applied", updRes.Learning)
+
+				evalAfterUpd, err := isoSess.ModelEval(ctx, "employee_behavior", normalObs, "emp_bob")
+				require.NoError(t, err)
+				assert.Equal(t, uint64(21), evalAfterUpd.Features["files_15m"].Metrics["sample_count"].(uint64), "sandbox RYW must reflect updated model sample count")
+
 				// EmitSignal succeeds and is recorded (not emitted to production).
 				sigRec, err := isoSess.EmitSignal(ctx, "combined_alert", "high", map[string]any{
 					"profile": string(prof),
@@ -1037,7 +1577,7 @@ func TestSession_JudgeReadOnly_And_ReplayShadowZeroProductionSideEffects(t *test
 				assert.Equal(t, string(execctx.SideEffectRecord), outcome.RecordedSideEffects[0].Action)
 				assert.Equal(t, string(prof), outcome.RecordedSideEffects[0].Payload["profile"])
 
-				// IsolatedMutations reports all buffered sandbox mutations (KV + window).
+				// IsolatedMutations reports all buffered sandbox mutations (KV + window + model).
 				require.NotEmpty(t, outcome.IsolatedMutations)
 				mutKeys := make(map[string]bool, len(outcome.IsolatedMutations))
 				for _, m := range outcome.IsolatedMutations {
@@ -1046,6 +1586,7 @@ func TestSession_JudgeReadOnly_And_ReplayShadowZeroProductionSideEffects(t *test
 				assert.True(t, mutKeys[prodNamespace+"|prod:key"])
 				assert.True(t, mutKeys[prodNamespace+"|sandbox:only_key"])
 				assert.True(t, mutKeys[nsWindowPrefix+"failed_logins_24h|10.1.1.1"])
+				assert.True(t, mutKeys[nsModelPrefix+"employee_behavior|"+modelMetaKey("emp_bob")])
 
 				// Verify ZERO production mutations occurred in backing StateStore!
 				prodRec, err := store.Get(ctx, part, prodNamespace, "prod:key", clock.Now().UnixMilli())
@@ -1082,6 +1623,10 @@ func TestSession_JudgeReadOnly_And_ReplayShadowZeroProductionSideEffects(t *test
 				prodWin, err := verifySess.WinSum(ctx, "failed_logins_24h", "10.1.1.1", 0, "")
 				require.NoError(t, err)
 				assert.Equal(t, 5.0, prodWin, "production window must remain untouched at 5.0")
+
+				prodEval, err := verifySess.ModelEval(ctx, "employee_behavior", normalObs, "emp_bob")
+				require.NoError(t, err)
+				assert.Equal(t, uint64(20), prodEval.Features["files_15m"].Metrics["sample_count"].(uint64), "production UEBA baseline sample count must remain 20")
 
 				prodSnap, err := store.ExportPartition(ctx, part, clock.Now().UnixMilli())
 				require.NoError(t, err)

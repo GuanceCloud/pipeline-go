@@ -1129,7 +1129,7 @@ for i = 0; i < 1000; i += 1 {
 }
 
 func TestHardening_P01_RegistryProfileEffectsAndNoBypass(t *testing.T) {
-	// 1. Legacy registry has exact 44 builtins; profiled Detect registry has 48 (44 - 3 + 7).
+	// 1. Legacy registry has exact 44 builtins; profiled Detect registry has 51 (44 - 3 + 10).
 	legReg := BuildArbiterVMRegistry(Funcs)
 	assert.Equal(t, 44, legReg.Len())
 
@@ -1138,7 +1138,7 @@ func TestHardening_P01_RegistryProfileEffectsAndNoBypass(t *testing.T) {
 	assert.Same(t, detReg, BuildArbiterVMRegistryWithProfile(FuncsForProfile(execctx.ProfileDetect), execctx.ProfileDetect))
 	assert.Equal(t, len(detFns), detReg.Len())
 
-	// 2. All 7 stateful builtins must be non-EffectPure and NoLocalMutation=false.
+	// 2. All 10 stateful builtins must be non-EffectPure and NoLocalMutation=false.
 	for name := range statefulFuncs {
 		spec, ok := detReg.Lookup(name)
 		require.True(t, ok, "missing stateful builtin %s", name)

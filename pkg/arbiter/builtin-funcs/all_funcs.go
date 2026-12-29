@@ -236,7 +236,7 @@ var Funcs = map[string]*runtimev2.Fn{
 	},
 }
 
-// statefulFuncs holds the 7 profile-gated stateful/window/signal builtins
+// statefulFuncs holds the 10 profile-gated stateful/modeling/signal builtins
 // (excluded from unprofiled Legacy Funcs).
 var statefulFuncs = map[string]*runtimev2.Fn{
 	FnExecContextDesc.Name: {
@@ -269,6 +269,21 @@ var statefulFuncs = map[string]*runtimev2.Fn{
 		Call:      FnWinUniq,
 		Desc:      FnWinUniqDesc,
 	},
+	FnModelEvalDesc.Name: {
+		CallCheck: FnModelEvalCheck,
+		Call:      FnModelEval,
+		Desc:      FnModelEvalDesc,
+	},
+	FnModelEvalUpdateDesc.Name: {
+		CallCheck: FnModelEvalUpdateCheck,
+		Call:      FnModelEvalUpdate,
+		Desc:      FnModelEvalUpdateDesc,
+	},
+	FnModelDriftDesc.Name: {
+		CallCheck: FnModelDriftCheck,
+		Call:      FnModelDrift,
+		Desc:      FnModelDriftDesc,
+	},
 	FnSignalEmitDesc.Name: {
 		CallCheck: FnSignalEmitCheck,
 		Call:      FnSignalEmit,
@@ -276,15 +291,18 @@ var statefulFuncs = map[string]*runtimev2.Fn{
 	},
 }
 
-// StatefulFnDescs provides read-only FnDesc metadata for the 7 stateful builtins.
+// StatefulFnDescs provides read-only FnDesc metadata for the 10 stateful builtins.
 var StatefulFnDescs = map[string]runtimev2.FnDesc{
-	FnExecContextDesc.Name: FnExecContextDesc,
-	FnStateGetDesc.Name:    FnStateGetDesc,
-	FnStatePutDesc.Name:    FnStatePutDesc,
-	FnStateDelDesc.Name:    FnStateDelDesc,
-	FnWinSumDesc.Name:      FnWinSumDesc,
-	FnWinUniqDesc.Name:     FnWinUniqDesc,
-	FnSignalEmitDesc.Name:  FnSignalEmitDesc,
+	FnExecContextDesc.Name:     FnExecContextDesc,
+	FnStateGetDesc.Name:        FnStateGetDesc,
+	FnStatePutDesc.Name:        FnStatePutDesc,
+	FnStateDelDesc.Name:        FnStateDelDesc,
+	FnWinSumDesc.Name:          FnWinSumDesc,
+	FnWinUniqDesc.Name:         FnWinUniqDesc,
+	FnModelEvalDesc.Name:       FnModelEvalDesc,
+	FnModelEvalUpdateDesc.Name: FnModelEvalUpdateDesc,
+	FnModelDriftDesc.Name:      FnModelDriftDesc,
+	FnSignalEmitDesc.Name:      FnSignalEmitDesc,
 }
 
 // StatefulFuncs returns a shallow map copy of the 10 stateful builtins

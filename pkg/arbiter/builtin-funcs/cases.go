@@ -1298,6 +1298,48 @@ printf("%v", cnt)
 	},
 }
 
+var _ = AddExps(cModelEval)
+var cModelEval = &FuncExample{
+	FnName: FnModelEvalDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "model_eval",
+			Script: `res = model_eval("user_behavior", {"bytes_out": 1024})
+printf("%s", res["status"])
+`,
+			Stdout: `cold`,
+		},
+	},
+}
+
+var _ = AddExps(cModelEvalUpdate)
+var cModelEvalUpdate = &FuncExample{
+	FnName: FnModelEvalUpdateDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "model_eval_update",
+			Script: `res = model_eval_update("user_behavior", {"bytes_out": 1024})
+printf("%s", res["learning"])
+`,
+			Stdout: `applied`,
+		},
+	},
+}
+
+var _ = AddExps(cModelDrift)
+var cModelDrift = &FuncExample{
+	FnName: FnModelDriftDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "model_drift",
+			Script: `res = model_drift("dept_drift")
+printf("%s", res["drift_status"])
+`,
+			Stdout: `stable`,
+		},
+	},
+}
+
 var _ = AddExps(cSignalEmit)
 var cSignalEmit = &FuncExample{
 	FnName: FnSignalEmitDesc.Name,
