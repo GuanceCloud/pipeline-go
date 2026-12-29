@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"regexp/syntax"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/GuanceCloud/pipeline-go/ptinput"
@@ -26,13 +25,21 @@ var (
 	_defaultValueSplitPattern = regexp.MustCompile("=")
 )
 
-var _regexpCache = reCache{
-	m: map[string]*regexp.Regexp{},
-}
+var _regexpCache = newReCache(maxRegexpCacheSize)
 
 type reCache struct {
-	m map[string]*regexp.Regexp
-	sync.RWMutex
+	cache *boundedClockCache[*regexp.Regexp]
+}
+
+func newReCache(maxSize int) reCache {
+	return reCache{cache: newBoundedClockCache[*regexp.Regexp](maxSize)}
+}
+
+func (c *reCache) len() int {
+	if c.cache == nil {
+		return 0
+	}
+	return c.cache.Len()
 }
 
 func (c *reCache) set(p string) error {
@@ -50,31 +57,11 @@ func (c *reCache) getOrCompile(p string) (*regexp.Regexp, error) {
 		return nil, err
 	}
 
-	c.Lock()
-	defer c.Unlock()
-
-	if c.m == nil {
-		c.m = map[string]*regexp.Regexp{}
-	}
-	if existing, ok := c.m[p]; ok {
-		return existing, nil
-	}
-	if len(c.m) >= maxRegexpCacheSize {
-		c.m = make(map[string]*regexp.Regexp, 64)
-	}
-	c.m[p] = r
-	return r, nil
+	return c.cache.Put(p, r), nil
 }
 
 func (c *reCache) get(p string) (*regexp.Regexp, bool) {
-	c.RLock()
-	defer c.RUnlock()
-	if c.m != nil {
-		v, ok := c.m[p]
-		return v, ok
-	}
-
-	return nil, false
+	return c.cache.Get(p)
 }
 
 type compiledKVSplitCall struct {

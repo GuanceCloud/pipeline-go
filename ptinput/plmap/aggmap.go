@@ -48,6 +48,13 @@ func InitLog() {
 	l = logger.SLogger("pl-map")
 }
 
+const (
+	DefaultMaxBuckets     = 256
+	DefaultMaxTagGroups   = 64
+	DefaultMaxCardinality = 100_000
+	MinAggInterval        = 100 * time.Millisecond
+)
+
 type AggBuckets struct {
 	uploadDataFn UploadFunc
 	// key: [hash(name), hash(...tagName)]
@@ -55,15 +62,45 @@ type AggBuckets struct {
 
 	gTags [][2]string
 
+	maxBuckets     int
+	maxTagGroups   int
+	maxCardinality int
+
 	sync.RWMutex
 }
 
 func NewAggBkt(upFn UploadFunc, globalTags [][2]string) *AggBuckets {
 	return &AggBuckets{
-		uploadDataFn: upFn,
-		data:         map[point.Category]map[string]*bucket{},
-		gTags:        append([][2]string(nil), globalTags...),
+		uploadDataFn:   upFn,
+		data:           map[point.Category]map[string]*bucket{},
+		gTags:          append([][2]string(nil), globalTags...),
+		maxBuckets:     DefaultMaxBuckets,
+		maxTagGroups:   DefaultMaxTagGroups,
+		maxCardinality: DefaultMaxCardinality,
 	}
+}
+
+// SetLimits configures maximum concurrent buckets and per-bucket tag-value
+// series cardinality (<= 0 resets each bound to its default).
+func (a *AggBuckets) SetLimits(maxBuckets, maxCardinality int) {
+	a.Lock()
+	defer a.Unlock()
+	if maxBuckets <= 0 {
+		maxBuckets = DefaultMaxBuckets
+	}
+	if maxCardinality <= 0 {
+		maxCardinality = DefaultMaxCardinality
+	}
+	a.maxBuckets = maxBuckets
+	a.maxCardinality = maxCardinality
+}
+
+func (a *AggBuckets) totalBucketsLocked() int {
+	n := 0
+	for _, catBuk := range a.data {
+		n += len(catBuk)
+	}
+	return n
 }
 
 func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time.Duration,
@@ -80,6 +117,10 @@ func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time
 		return
 	}
 
+	if interval > 0 && interval < MinAggInterval {
+		interval = MinAggInterval
+	}
+
 	a.Lock()
 	if a.data == nil {
 		a.data = map[point.Category]map[string]*bucket{}
@@ -93,8 +134,24 @@ func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time
 
 	buk, ok = catBuk[name]
 	if !ok {
+		maxBkt := a.maxBuckets
+		if maxBkt <= 0 {
+			maxBkt = DefaultMaxBuckets
+		}
+		if a.totalBucketsLocked() >= maxBkt {
+			a.Unlock()
+			return
+		}
+		maxTG := a.maxTagGroups
+		if maxTG <= 0 {
+			maxTG = DefaultMaxTagGroups
+		}
+		maxCard := a.maxCardinality
+		if maxCard <= 0 {
+			maxCard = DefaultMaxCardinality
+		}
 		buk = newBucket(cat, name, interval, count,
-			keepValue, a.uploadDataFn, a.gTags)
+			keepValue, a.uploadDataFn, a.gTags, maxTG, maxCard)
 		catBuk[name] = buk
 
 		buk.startScan()
@@ -152,7 +209,7 @@ type ptsGroup struct {
 	countLimit int
 }
 
-func (g *ptsGroup) addMetric(tagsValue []string, name, action string, value any) bool {
+func (g *ptsGroup) addMetric(tagsValue []string, name, action string, value any, seriesCount *int, maxSeries int) bool {
 	if !isValidAggAction(action) {
 		return false
 	}
@@ -170,6 +227,9 @@ func (g *ptsGroup) addMetric(tagsValue []string, name, action string, value any)
 		}
 	}
 	if agg == nil {
+		if maxSeries > 0 && seriesCount != nil && *seriesCount >= maxSeries {
+			return false
+		}
 		clonedTags := make([]string, len(tagsValue))
 		copy(clonedTags, tagsValue)
 		agg = &aggFields{
@@ -177,6 +237,9 @@ func (g *ptsGroup) addMetric(tagsValue []string, name, action string, value any)
 			fields: map[string]aggMetric{},
 		}
 		g.timeline[tagsHash] = append(g.timeline[tagsHash], agg)
+		if seriesCount != nil {
+			*seriesCount++
+		}
 	}
 
 	m, ok := agg.fields[name]
@@ -208,7 +271,11 @@ type bucket struct {
 	curCount   int
 
 	// tagsNameHash -> collision-safe entries (tagsName + ptsGroup)
-	groups map[uint64][]*tagNameGroup
+	groups       map[uint64][]*tagNameGroup
+	groupCount   int
+	seriesCount  int
+	maxTagGroups int
+	maxSeries    int
 
 	extraTags  map[string]string
 	globalTags [][2]string
@@ -335,6 +402,10 @@ func (buk *bucket) AddMetric(fieldName, action string, tagsName,
 		}
 	}
 	if group == nil {
+		if buk.maxTagGroups > 0 && buk.groupCount >= buk.maxTagGroups {
+			buk.Unlock()
+			return false
+		}
 		t := make([]string, len(tagsName))
 		copy(t, tagsName)
 		group = &ptsGroup{
@@ -344,9 +415,10 @@ func (buk *bucket) AddMetric(fieldName, action string, tagsName,
 			tagsName: t,
 			group:    group,
 		})
+		buk.groupCount++
 	}
 
-	added := group.addMetric(tagsValue, fieldName, action, aggField)
+	added := group.addMetric(tagsValue, fieldName, action, aggField, &buk.seriesCount, buk.maxSeries)
 	if added && buk.countLimit > 0 {
 		buk.curCount++
 		if buk.curCount >= buk.countLimit {
@@ -371,16 +443,19 @@ func (buk *bucket) AddMetric(fieldName, action string, tagsName,
 
 func newBucket(cat point.Category, name string, interval time.Duration,
 	count int, keepValue bool, uploadFn UploadFunc, gTags [][2]string,
+	maxTagGroups, maxSeries int,
 ) *bucket {
 	return &bucket{
-		bukName:    name,
-		interval:   interval,
-		keepValue:  keepValue,
-		countLimit: count,
-		groups:     map[uint64][]*tagNameGroup{},
-		uploadFn:   uploadFn,
-		category:   cat,
-		globalTags: gTags,
+		bukName:      name,
+		interval:     interval,
+		keepValue:    keepValue,
+		countLimit:   count,
+		groups:       map[uint64][]*tagNameGroup{},
+		maxTagGroups: maxTagGroups,
+		maxSeries:    maxSeries,
+		uploadFn:     uploadFn,
+		category:     cat,
+		globalTags:   gTags,
 	}
 }
 
@@ -439,6 +514,8 @@ func endAgg(b *bucket) []*point.Point {
 
 	if !b.keepValue {
 		b.groups = map[uint64][]*tagNameGroup{}
+		b.groupCount = 0
+		b.seriesCount = 0
 		b.curCount = 0
 	}
 

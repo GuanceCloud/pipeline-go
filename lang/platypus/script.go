@@ -71,11 +71,15 @@ type PlScript struct {
 	customFnCall  map[string]plruntime.FuncCall
 	customFnCheck map[string]plruntime.FuncCheck
 
-	vmProg        *vm.Program
-	schema        *ptinput.FieldSchema
-	legacyV1Funcs map[string]plruntime.FuncCall
-	backend       lang.EngineBackend
-	languageABI   parser.LanguageABI
+	vmProg              *vm.Program
+	schema              *ptinput.FieldSchema
+	legacyV1Funcs       map[string]plruntime.FuncCall
+	backend             lang.EngineBackend
+	languageABI         parser.LanguageABI
+	vmFuel              int64
+	vmMaxCallDepth      int
+	vmMaxStringBytes    int
+	vmMaxContainerElems int
 
 	opt        Opt
 	ownsBucket bool
@@ -207,15 +211,19 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 		funcs.BindVMProgramSchema(prog, schema)
 
 		s := &PlScript{
-			name:          name,
-			content:       scripts[name],
-			vmProg:        prog,
-			schema:        schema,
-			legacyV1Funcs: legacyV1Funcs,
-			backend:       opt.Backend,
-			languageABI:   opt.LanguageABI,
-			updateTS:      time.Now().UnixNano(),
-			metric:        stats.NewBoundMetric(tags),
+			name:                name,
+			content:             scripts[name],
+			vmProg:              prog,
+			schema:              schema,
+			legacyV1Funcs:       legacyV1Funcs,
+			backend:             opt.Backend,
+			languageABI:         opt.LanguageABI,
+			vmFuel:              opt.VMFuel,
+			vmMaxCallDepth:      opt.VMMaxCallDepth,
+			vmMaxStringBytes:    opt.VMMaxStringBytes,
+			vmMaxContainerElems: opt.VMMaxContainerElems,
+			updateTS:            time.Now().UnixNano(),
+			metric:              stats.NewBoundMetric(tags),
 			opt: Opt{
 				Meta:      tags,
 				Cat:       opt.Cat,
@@ -461,11 +469,15 @@ func (script *PlScript) runVMSingle(
 		pv.BindPt(ptWrap, script.schema)
 
 		err := v.Execute(script.vmProg, vm.ExecOptions{
-			Input:         pv,
-			SlotInput:     pv.SlotInput(),
-			HostPoint:     pv,
-			Signal:        signal,
-			LegacyV1Funcs: script.legacyV1Funcs,
+			Input:             pv,
+			SlotInput:         pv.SlotInput(),
+			HostPoint:         pv,
+			Signal:            signal,
+			Fuel:              script.vmFuel,
+			MaxCallDepth:      script.vmMaxCallDepth,
+			MaxStringBytes:    script.vmMaxStringBytes,
+			MaxContainerElems: script.vmMaxContainerElems,
+			LegacyV1Funcs:     script.legacyV1Funcs,
 		})
 		if err != nil {
 			pv.CommitPt() // preserve CommitPrefixError semantics
@@ -502,10 +514,14 @@ func (script *PlScript) runVMSingle(
 	}
 
 	err := v.Execute(script.vmProg, vm.ExecOptions{
-		Input:         plpt,
-		HostPoint:     plpt,
-		Signal:        signal,
-		LegacyV1Funcs: script.legacyV1Funcs,
+		Input:             plpt,
+		HostPoint:         plpt,
+		Signal:            signal,
+		Fuel:              script.vmFuel,
+		MaxCallDepth:      script.vmMaxCallDepth,
+		MaxStringBytes:    script.vmMaxStringBytes,
+		MaxContainerElems: script.vmMaxContainerElems,
+		LegacyV1Funcs:     script.legacyV1Funcs,
 	})
 	if err != nil {
 		script.writeMetric(1, 0, 1, time.Since(startTime))
@@ -829,7 +845,11 @@ func (script *PlScript) runBatchShadowOracle(
 		out := outcomes[i]
 		// Legacy runtime has no deterministic Fuel budget; skip shadow
 		// comparison on points intentionally halted by vm.ErrFuelExhausted.
-		if env.Fuel > 0 && errors.Is(out.vmErr, vm.ErrFuelExhausted) {
+		effFuel := script.vmFuel
+		if env.Fuel > 0 {
+			effFuel = env.Fuel
+		}
+		if effFuel > 0 && errors.Is(out.vmErr, vm.ErrFuelExhausted) {
 			continue
 		}
 		proc := script.proc.Load()
@@ -923,13 +943,20 @@ func (script *PlScript) runBatchVM(
 	v := vm.Acquire()
 	defer vm.Release(v)
 
+	effFuel := script.vmFuel
+	if env.Fuel > 0 {
+		effFuel = env.Fuel
+	}
 	execOpts := vm.ExecOptions{
-		Input:         pv,
-		SlotInput:     pv.SlotInput(),
-		HostPoint:     pv,
-		Signal:        signal,
-		Fuel:          env.Fuel,
-		LegacyV1Funcs: script.legacyV1Funcs,
+		Input:             pv,
+		SlotInput:         pv.SlotInput(),
+		HostPoint:         pv,
+		Signal:            signal,
+		Fuel:              effFuel,
+		MaxCallDepth:      script.vmMaxCallDepth,
+		MaxStringBytes:    script.vmMaxStringBytes,
+		MaxContainerElems: script.vmMaxContainerElems,
+		LegacyV1Funcs:     script.legacyV1Funcs,
 	}
 
 	// Reuse the single pooled *vm.VM across the batch via v.Execute (which inlines
