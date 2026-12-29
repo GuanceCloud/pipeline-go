@@ -397,6 +397,13 @@ func BindVMProgramSchema(prog *vm.Program, schema *ptinput.FieldSchema) {
 		case *compiledCoverSite:
 			s.boundSchema = schema
 			s.slot = lookupSchemaSlot(schema, s.normKey)
+		case *compiledPtKvsSite:
+			if s.hasStatic {
+				s.boundSchema = schema
+				s.slot = lookupSchemaSlot(schema, s.staticKey)
+			} else {
+				s.slot = noFieldSlot
+			}
 		case *compiledPrefixPointSite:
 			s.boundSchema = schema
 			s.srcSlot = lookupSchemaSlot(schema, s.srcNorm)
@@ -864,6 +871,7 @@ type compiledReplaceSite struct {
 
 type compiledMatchSite struct {
 	re          *regexp.Regexp
+	matcher     *saferegexp.Matcher
 	targetAttrK string // non-empty when Param[1] is AttrExpr
 }
 
@@ -949,7 +957,11 @@ type compiledPrefixPointSite struct {
 }
 
 type compiledPtKvsSite struct {
-	argToSlot []int
+	argToSlot   []int
+	staticKey   string
+	hasStatic   bool
+	boundSchema *ptinput.FieldSchema
+	slot        ptinput.FieldSlot
 }
 
 type compiledNullIfSite struct {
@@ -1661,7 +1673,8 @@ func specMatch() vm.FunctionSpec {
 				return nil, errchain.NewErr(ctx.ScriptName(), param0.StartPos(),
 					fmt.Sprintf("expect StringLiteral, got %s", param0.NodeType))
 			}
-			re, err := _regexpCache.getOrCompile(param0.StringLiteral().Val)
+			pattern := param0.StringLiteral().Val
+			re, err := _regexpCache.getOrCompile(pattern)
 			if err != nil {
 				return nil, errchain.NewErr(ctx.ScriptName(), param0.StartPos(),
 					fmt.Sprintf("func match: regexp compile failed: %s", err.Error()))
@@ -1673,7 +1686,7 @@ func specMatch() vm.FunctionSpec {
 				return nil, errchain.NewErr(ctx.ScriptName(), param1.StartPos(),
 					fmt.Sprintf("expect StringLiteral, Identifier or AttrExpr, got %s", param1.NodeType))
 			}
-			cd := &compiledMatchSite{re: re}
+			cd := &compiledMatchSite{re: re, matcher: saferegexp.NewMatcher(pattern, re)}
 			if param1.NodeType == ast.TypeAttrExpr {
 				cd.targetAttrK = param1.AttrExpr().String()
 				ctx.RecordInputKey(vmNormKey(cd.targetAttrK))
@@ -1696,7 +1709,7 @@ func specMatch() vm.FunctionSpec {
 			}
 			matched := false
 			if val.Kind == vm.KindString {
-				matched = cd.re.MatchString(val.Str)
+				matched = cd.matcher.MatchString(val.Str)
 			}
 			if len(dst) > 0 {
 				dst[0].SetBool(matched)
@@ -2841,10 +2854,13 @@ func specPtKvsGet() vm.FunctionSpec {
 			if err != nil {
 				return nil, err
 			}
+			cd := &compiledPtKvsSite{argToSlot: argToSlot, slot: noFieldSlot}
 			if nameNode := ptKvsFuncArgValueNode(dstNodes[0]); nameNode != nil && nameNode.NodeType == ast.TypeStringLiteral {
-				ctx.RecordInputKey(vmNormKey(nameNode.StringLiteral().Val))
+				nk := vmNormKey(nameNode.StringLiteral().Val)
+				ctx.RecordInputKey(nk)
+				cd.staticKey = nk
+				cd.hasStatic = true
 			}
-			cd := &compiledPtKvsSite{argToSlot: argToSlot}
 			expr.PrivateData = cd
 			return cd, nil
 		},
@@ -2869,8 +2885,22 @@ func specPtKvsGet() vm.FunctionSpec {
 				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[1]), "parameter raw: type not match")
 			}
 
-			normKey := vmNormKey(slots[0].Str)
 			var out vm.Value
+			if !slots[1].Bool() && cd.hasStatic && cd.slot != noFieldSlot {
+				if pv, ok := v.HostPoint().(*ptinput.PointView); ok && pv.Schema() == cd.boundSchema {
+					if val, found := pv.GetSlotValue(cd.slot); found {
+						out = val
+					} else {
+						out = vm.NilValue()
+					}
+					if len(dst) > 0 {
+						dst[0] = out
+					}
+					return 1, nil
+				}
+			}
+
+			normKey := vmNormKey(slots[0].Str)
 			if slots[1].Bool() {
 				pt, _ := vmHostPoint(v)
 				if pt == nil {
@@ -2906,15 +2936,17 @@ func specPtKvsSet() vm.FunctionSpec {
 			if err != nil {
 				return nil, err
 			}
+			cd := &compiledPtKvsSite{argToSlot: argToSlot, slot: noFieldSlot}
 			if nameNode := ptKvsFuncArgValueNode(dstNodes[0]); nameNode != nil && nameNode.NodeType == ast.TypeStringLiteral {
 				k := nameNode.StringLiteral().Val
 				// pt_kvs_set("_", ...) writes literal "_" (NOT "message"), so only
 				// project non-"_" static keys into OutputKeys / FieldSchema.
 				if k != "_" {
 					ctx.RecordOutputKey(k)
+					cd.staticKey = k
+					cd.hasStatic = true
 				}
 			}
-			cd := &compiledPtKvsSite{argToSlot: argToSlot}
 			expr.PrivateData = cd
 			return cd, nil
 		},
@@ -2945,6 +2977,17 @@ func specPtKvsSet() vm.FunctionSpec {
 				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[3]), "parameter raw: type not match")
 			}
 
+			if !slots[3].Bool() && cd.hasStatic && cd.slot != noFieldSlot &&
+				slots[1].Kind != vm.KindList && slots[1].Kind != vm.KindMap {
+				if pv, ok := v.HostPoint().(*ptinput.PointView); ok && pv.Schema() == cd.boundSchema {
+					pv.SetSlotValue(cd.slot, slots[1], slots[2].Bool())
+					if len(dst) > 0 {
+						dst[0].SetBool(true)
+					}
+					return 1, nil
+				}
+			}
+
 			// pt_kvs_set uses literal name (does NOT map "_" -> "message")!
 			ok := vmSetPointVal(v, slots[0].Str, slots[1], slots[2].Bool(), slots[3].Bool())
 			if len(dst) > 0 {
@@ -2966,19 +3009,29 @@ func specPtKvsDel() vm.FunctionSpec {
 			if err != nil {
 				return nil, err
 			}
+			cd := &compiledPtKvsSite{argToSlot: argToSlot, slot: noFieldSlot}
 			if nameNode := ptKvsFuncArgValueNode(dstNodes[0]); nameNode != nil && nameNode.NodeType == ast.TypeStringLiteral {
-				ctx.RecordOutputKey(vmNormKey(nameNode.StringLiteral().Val))
+				nk := vmNormKey(nameNode.StringLiteral().Val)
+				ctx.RecordOutputKey(nk)
+				cd.staticKey = nk
+				cd.hasStatic = true
 			}
-			cd := &compiledPtKvsSite{argToSlot: argToSlot}
 			expr.PrivateData = cd
 			return cd, nil
 		},
 		Invoke: func(v *vm.VM, site *vm.CallSite, args []vm.Value, _ []vm.Value) (int, error) {
+			cd := site.ConstData.(*compiledPtKvsSite)
 			if site.ArgNames != nil && len(site.ArgNames) > 0 && site.ArgNames[0] != "" {
 				v.SetLocal(site.ArgNames[0], args[0])
 			}
 			if args[0].Kind != vm.KindString {
 				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(0), "parameter name: type not match")
+			}
+			if cd.hasStatic && cd.slot != noFieldSlot {
+				if pv, ok := v.HostPoint().(*ptinput.PointView); ok && pv.Schema() == cd.boundSchema {
+					pv.DeleteSlot(cd.slot)
+					return 0, nil
+				}
 			}
 			// pt_kvs_del maps "_" -> "message" (matching deletePtKey).
 			vmDeletePointKey(v, vmNormKey(args[0].Str))

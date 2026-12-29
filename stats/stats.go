@@ -113,6 +113,12 @@ type MetricBinder interface {
 	BindMetric(tags map[string]string) *MetricHandle
 }
 
+// TimeoutStats is an optional extension interface implemented by RecStats to
+// record signal-triggered script timeouts without breaking custom Stats mocks.
+type TimeoutStats interface {
+	WriteTimeout(tags map[string]string, ptTimeout float64)
+}
+
 type boundMetricState struct {
 	holder *statsHolder
 	handle *MetricHandle
@@ -163,12 +169,57 @@ func (b *BoundMetric) Write(pt, ptDrop, ptError float64, cost time.Duration) {
 	holder.value.WriteMetric(b.tags, pt, ptDrop, ptError, cost)
 }
 
+func (b *BoundMetric) WriteTimeout(ptTimeout float64) {
+	if ptTimeout <= 0 {
+		return
+	}
+	holder := statsState.Load()
+	if holder == nil || holder.value == nil {
+		return
+	}
+	if b == nil {
+		if ts, ok := holder.value.(TimeoutStats); ok {
+			ts.WriteTimeout(nil, ptTimeout)
+		}
+		return
+	}
+	if st := b.state.Load(); st != nil && st.holder == holder {
+		if st.handle != nil {
+			st.handle.WriteTimeout(ptTimeout)
+			return
+		}
+		if ts, ok := holder.value.(TimeoutStats); ok {
+			ts.WriteTimeout(b.tags, ptTimeout)
+		}
+		return
+	}
+	var handle *MetricHandle
+	if binder, ok := holder.value.(MetricBinder); ok {
+		handle = binder.BindMetric(b.tags)
+	}
+	b.state.Store(&boundMetricState{
+		holder: holder,
+		handle: handle,
+	})
+	if handle != nil {
+		handle.WriteTimeout(ptTimeout)
+		return
+	}
+	if ts, ok := holder.value.(TimeoutStats); ok {
+		ts.WriteTimeout(b.tags, ptTimeout)
+	}
+}
+
 func (stats *RecStats) BindMetric(tags map[string]string) *MetricHandle {
 	return stats.metric.BindMetric(tags)
 }
 
 func (stats *RecStats) WriteMetric(tags map[string]string, pt, ptDrop, ptError float64, cost time.Duration) {
 	stats.metric.WriteMetric(tags, pt, ptDrop, ptError, cost)
+}
+
+func (stats *RecStats) WriteTimeout(tags map[string]string, ptTimeout float64) {
+	stats.metric.WriteTimeout(tags, ptTimeout)
 }
 
 func (stats *RecStats) ReadEvents(events []*ChangeEvent) []*ChangeEvent {
@@ -197,4 +248,17 @@ func WriteMetric(tags map[string]string, pt, ptDrop, ptError float64, cost time.
 		return
 	}
 	stats.WriteMetric(tags, pt, ptDrop, ptError, cost)
+}
+
+func WriteTimeout(tags map[string]string, ptTimeout float64) {
+	if ptTimeout <= 0 {
+		return
+	}
+	stats := currentStats()
+	if stats == nil {
+		return
+	}
+	if ts, ok := stats.(TimeoutStats); ok {
+		ts.WriteTimeout(tags, ptTimeout)
+	}
 }

@@ -611,6 +611,7 @@ func (script *PlScript) RunWithRuntimeOpts(
 			plpt.MarkDrop(false)
 			clearSubPoints(plpt)
 			script.writeMetric(1, 0, 0, time.Since(startTime))
+			script.writeTimeoutMetric(1)
 			return nil
 		}
 		script.finishSinglePoint(plpt, opt, startTime)
@@ -705,6 +706,7 @@ func (script *PlScript) runVMSingleOutcome(
 			pv.CommitPt()
 			ptWrap.ClearSubPoints()
 			script.writeMetric(1, 0, 0, time.Since(startTime))
+			script.writeTimeoutMetric(1)
 			return nil, true
 		}
 
@@ -755,6 +757,7 @@ func (script *PlScript) runVMSingleOutcome(
 		plpt.MarkDrop(false)
 		clearSubPoints(plpt)
 		script.writeMetric(1, 0, 0, time.Since(startTime))
+		script.writeTimeoutMetric(1)
 		return nil, true
 	}
 
@@ -969,6 +972,7 @@ func (script *PlScript) runBatchLegacy(
 		ignoreStatus = opt.IgnoreStatus
 	}
 
+	timedOut := 0
 	for i, pt := range pts {
 		if pt == nil {
 			continue
@@ -1009,6 +1013,7 @@ func (script *PlScript) runBatchLegacy(
 		}
 		if signal != nil && signal.ExitSignal() {
 			res.Interrupted = true
+			timedOut++
 			res.Kept = append(res.Kept, pt)
 			if env.StopOnSignal {
 				res.NextIndex = i + 1
@@ -1034,6 +1039,9 @@ func (script *PlScript) runBatchLegacy(
 		res.Kept = append(res.Kept, pt)
 	}
 	script.writeMetric(float64(res.Processed), float64(res.Dropped), float64(res.Errors), time.Since(startTime))
+	if timedOut > 0 {
+		script.writeTimeoutMetric(float64(timedOut))
+	}
 	return res
 }
 
@@ -1188,6 +1196,7 @@ func (script *PlScript) runBatchVM(
 	// time normalization, and metrics.
 	if len(script.vmProg.Code) == 0 ||
 		(len(script.vmProg.Code) == 1 && script.vmProg.Code[0].Op() == vm.OpHalt) {
+		timedOut := 0
 		for i, pt := range pts {
 			if pt == nil {
 				continue
@@ -1199,6 +1208,7 @@ func (script *PlScript) runBatchVM(
 					break
 				}
 				res.Processed++
+				timedOut++
 				if observe != nil {
 					observe(i, nil, false, nil, true)
 				}
@@ -1223,6 +1233,9 @@ func (script *PlScript) runBatchVM(
 			res.Kept = append(res.Kept, pt)
 		}
 		script.writeMetric(float64(res.Processed), float64(res.Dropped), float64(res.Errors), time.Since(startTime))
+		if timedOut > 0 {
+			script.writeTimeoutMetric(float64(timedOut))
+		}
 		return res
 	}
 
@@ -1259,6 +1272,7 @@ func (script *PlScript) runBatchVM(
 	// Reuse the single pooled *vm.VM across the batch via v.Execute (which inlines
 	// without escaping ExecOptions, avoiding the per-record heap escape in
 	// platypus@6c9aedc's ExecuteBatch bind loop).
+	timedOut := 0
 	for i, pt := range pts {
 		if pt == nil {
 			continue
@@ -1288,6 +1302,7 @@ func (script *PlScript) runBatchVM(
 		if v.ExitedBySignal() {
 			pv.Commit()
 			res.Interrupted = true
+			timedOut++
 			res.Kept = append(res.Kept, pt)
 			if observe != nil {
 				observe(i, nil, false, nil, true)
@@ -1325,6 +1340,9 @@ func (script *PlScript) runBatchVM(
 	}
 
 	script.writeMetric(float64(res.Processed), float64(res.Dropped), float64(res.Errors), time.Since(startTime))
+	if timedOut > 0 {
+		script.writeTimeoutMetric(float64(timedOut))
+	}
 	return res
 }
 
@@ -1441,6 +1459,17 @@ func (script *PlScript) writeMetric(pt, ptDrop, ptError float64, cost time.Durat
 		return
 	}
 	stats.WriteMetric(script.opt.Meta, pt, ptDrop, ptError, cost)
+}
+
+func (script *PlScript) writeTimeoutMetric(ptTimeout float64) {
+	if ptTimeout <= 0 {
+		return
+	}
+	if script.metric != nil {
+		script.metric.WriteTimeout(ptTimeout)
+		return
+	}
+	stats.WriteTimeout(script.opt.Meta, ptTimeout)
 }
 
 func scriptUsesCache(sc *plruntime.Script) bool {
