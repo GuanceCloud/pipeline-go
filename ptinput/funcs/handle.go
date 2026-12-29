@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"reflect"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
@@ -114,8 +113,7 @@ func GroupInHandle(value interface{}, set []interface{}) bool {
 var (
 	errDateNoMatch = errors.New("no match")
 
-	tzLocCacheMu sync.RWMutex
-	tzLocCache   = make(map[string]*time.Location, 32)
+	tzLocCache = newBoundedClockCache[*time.Location](maxTZLocCacheSize)
 )
 
 const maxTZLocCacheSize = 512
@@ -134,10 +132,7 @@ func loadLocationCached(tz string) (*time.Location, error) {
 		return time.Local, nil
 	}
 
-	tzLocCacheMu.RLock()
-	loc, ok := tzLocCache[tz]
-	tzLocCacheMu.RUnlock()
-	if ok {
+	if loc, ok := tzLocCache.Get(tz); ok {
 		return loc, nil
 	}
 
@@ -146,13 +141,7 @@ func loadLocationCached(tz string) (*time.Location, error) {
 		return nil, err
 	}
 
-	tzLocCacheMu.Lock()
-	if len(tzLocCache) >= maxTZLocCacheSize {
-		tzLocCache = make(map[string]*time.Location, 32)
-	}
-	tzLocCache[tz] = loc
-	tzLocCacheMu.Unlock()
-	return loc, nil
+	return tzLocCache.Put(tz, loc), nil
 }
 
 func isASCIIDigit(b byte) bool {

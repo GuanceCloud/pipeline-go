@@ -697,7 +697,7 @@ func specLoadJSON() vm.FunctionSpec {
 					fmt.Sprintf("load_json input exceeds max size %d bytes", maxJSONInputBytes))
 			}
 
-			parsed, depthExceeded, ok := parseStrictJSONToVM(&v.Objects, jsonStr, maxJSONNestingDepth)
+			parsed, maxSeen, depthExceeded, ok := parseStrictJSONToVMWithDepth(&v.Objects, jsonStr, maxJSONNestingDepth)
 			if depthExceeded {
 				return 0, errchain.NewErr(v.Program().Name, site.Pos,
 					fmt.Sprintf("load_json input exceeds max nesting depth %d", maxJSONNestingDepth))
@@ -707,6 +707,10 @@ func specLoadJSON() vm.FunctionSpec {
 					dst[0].SetNil()
 				}
 				return 1, nil
+			}
+			if pv, _ := v.HostPoint().(*ptinput.PointView); pv != nil && len(jsonStr) == len(args[0].Str) {
+				pv.CacheValidJSON(jsonStr)
+				pv.CacheJSONDepth(jsonStr, maxSeen, true)
 			}
 			if len(dst) > 0 {
 				dst[0] = parsed
@@ -1168,33 +1172,26 @@ func specAppend() vm.FunctionSpec {
 				}
 				return 1, nil
 			}
-			src, ok := v.Objects.ListReadOnly(args[0])
+			n, ok := v.Objects.ListLen(args[0])
 			if !ok {
 				if len(dst) > 0 {
 					dst[0].SetNil()
 				}
 				return 1, nil
 			}
-			if len(src) >= maxAppendListLen {
+			if n >= maxAppendListLen {
 				return 0, errchain.NewErr(v.Program().Name, site.Pos,
 					fmt.Sprintf("append list length exceeds max limit %d", maxAppendListLen))
 			}
-			// Always copy into an independent list (arena-backed for small lists)
-			// so appending never aliases or mutates sibling lists.
-			if len(src) < 16 {
-				var tmp [16]vm.Value
-				copy(tmp[:], src)
-				tmp[len(src)] = args[1]
+			next, ok := v.Objects.AppendList(args[0], args[1])
+			if !ok {
 				if len(dst) > 0 {
-					dst[0] = vm.ListRefValue(v.Objects.PutListCopy(tmp[:len(src)+1]))
+					dst[0].SetNil()
 				}
 				return 1, nil
 			}
-			out := make([]vm.Value, len(src)+1)
-			copy(out, src)
-			out[len(src)] = args[1]
 			if len(dst) > 0 {
-				dst[0] = vm.ListRefValue(v.Objects.PutList(out))
+				dst[0] = next
 			}
 			return 1, nil
 		},

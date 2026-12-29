@@ -25,6 +25,7 @@ const (
 	maxPooledVMMarshalKVs      = 512
 	maxPooledParseVals         = 2048
 	maxPooledParseKVs          = 1024
+	maxPooledParseStrBuf       = 64 << 10
 )
 
 type vmMarshalState struct {
@@ -42,15 +43,17 @@ var vmMarshalStatePool = sync.Pool{
 }
 
 type vmJSONParseScratch struct {
-	vals []vm.Value
-	kvs  []vmJSONKV
+	vals   []vm.Value
+	kvs    []vmJSONKV
+	strBuf []byte
 }
 
 var vmJSONParseScratchPool = sync.Pool{
 	New: func() any {
 		return &vmJSONParseScratch{
-			vals: make([]vm.Value, 0, 32),
-			kvs:  make([]vmJSONKV, 0, 32),
+			vals:   make([]vm.Value, 0, 32),
+			kvs:    make([]vmJSONKV, 0, 32),
+			strBuf: make([]byte, 0, 256),
 		}
 	},
 }
@@ -65,10 +68,20 @@ var (
 // into VM ObjectStore values in a single pass while enforcing maxDepth.
 // Returns (val, depthExceeded, ok).
 func parseStrictJSONToVM(store *vm.ObjectStore, s string, maxDepth int) (vm.Value, bool, bool) {
+	val, _, depthExceeded, ok := parseStrictJSONToVMWithDepth(store, s, maxDepth)
+	return val, depthExceeded, ok
+}
+
+// parseStrictJSONToVMWithDepth behaves identically to parseStrictJSONToVM and
+// additionally returns the exact maximum JSON container nesting depth observed
+// so callers can populate PointView.CacheJSONDepth without rescanning s.
+func parseStrictJSONToVMWithDepth(store *vm.ObjectStore, s string, maxDepth int) (vm.Value, int, bool, bool) {
 	sc := vmJSONParseScratchPool.Get().(*vmJSONParseScratch)
 	sc.vals = sc.vals[:0]
 	sc.kvs = sc.kvs[:0]
-	val, nextI, depthExceeded, ok := parseStrictJSONVal(store, sc, s, 0, 0, maxDepth)
+	sc.strBuf = sc.strBuf[:0]
+	maxSeen := 0
+	val, nextI, depthExceeded, ok := parseStrictJSONVal(store, sc, s, 0, 0, maxDepth, &maxSeen)
 	// Always clear residual scratch entries on error paths so input substrings are never retained.
 	if len(sc.vals) > 0 {
 		clear(sc.vals)
@@ -78,23 +91,28 @@ func parseStrictJSONToVM(store *vm.ObjectStore, s string, maxDepth int) (vm.Valu
 		clear(sc.kvs)
 		sc.kvs = sc.kvs[:0]
 	}
+	if cap(sc.strBuf) > maxPooledParseStrBuf {
+		sc.strBuf = make([]byte, 0, 256)
+	} else {
+		sc.strBuf = sc.strBuf[:0]
+	}
 	if cap(sc.vals) <= maxPooledParseVals && cap(sc.kvs) <= maxPooledParseKVs {
 		vmJSONParseScratchPool.Put(sc)
 	}
 	if depthExceeded {
-		return vm.NilValue(), true, false
+		return vm.NilValue(), maxSeen, true, false
 	}
 	if !ok {
-		return vm.NilValue(), false, false
+		return vm.NilValue(), maxSeen, false, false
 	}
 	nextI = skipJSONWS(s, nextI)
 	if nextI != len(s) {
-		return vm.NilValue(), false, false
+		return vm.NilValue(), maxSeen, false, false
 	}
-	return val, false, true
+	return val, maxSeen, false, true
 }
 
-func parseStrictJSONVal(store *vm.ObjectStore, sc *vmJSONParseScratch, s string, i, depth, maxDepth int) (vm.Value, int, bool, bool) {
+func parseStrictJSONVal(store *vm.ObjectStore, sc *vmJSONParseScratch, s string, i, depth, maxDepth int, maxSeen *int) (vm.Value, int, bool, bool) {
 	i = skipJSONWS(s, i)
 	if i >= len(s) {
 		return vm.NilValue(), i, false, false
@@ -104,6 +122,9 @@ func parseStrictJSONVal(store *vm.ObjectStore, sc *vmJSONParseScratch, s string,
 		nextDepth := depth + 1
 		if nextDepth > maxDepth {
 			return vm.NilValue(), i, true, false
+		}
+		if nextDepth > *maxSeen {
+			*maxSeen = nextDepth
 		}
 		i = skipJSONWS(s, i+1)
 		if i >= len(s) {
@@ -120,7 +141,7 @@ func parseStrictJSONVal(store *vm.ObjectStore, sc *vmJSONParseScratch, s string,
 				sc.kvs = sc.kvs[:base]
 				return vm.NilValue(), i, false, false
 			}
-			key, kEnd, ok := parseStrictJSONString(s, i)
+			key, kEnd, ok := parseStrictJSONString(sc, s, i)
 			if !ok {
 				clear(sc.kvs[base:])
 				sc.kvs = sc.kvs[:base]
@@ -132,7 +153,7 @@ func parseStrictJSONVal(store *vm.ObjectStore, sc *vmJSONParseScratch, s string,
 				sc.kvs = sc.kvs[:base]
 				return vm.NilValue(), i, false, false
 			}
-			val, nextI, depthExceeded, ok := parseStrictJSONVal(store, sc, s, i+1, nextDepth, maxDepth)
+			val, nextI, depthExceeded, ok := parseStrictJSONVal(store, sc, s, i+1, nextDepth, maxDepth, maxSeen)
 			if !ok {
 				clear(sc.kvs[base:])
 				sc.kvs = sc.kvs[:base]
@@ -168,6 +189,9 @@ func parseStrictJSONVal(store *vm.ObjectStore, sc *vmJSONParseScratch, s string,
 		if nextDepth > maxDepth {
 			return vm.NilValue(), i, true, false
 		}
+		if nextDepth > *maxSeen {
+			*maxSeen = nextDepth
+		}
 		i = skipJSONWS(s, i+1)
 		if i >= len(s) {
 			return vm.NilValue(), i, false, false
@@ -178,7 +202,7 @@ func parseStrictJSONVal(store *vm.ObjectStore, sc *vmJSONParseScratch, s string,
 		}
 		base := len(sc.vals)
 		for {
-			val, nextI, depthExceeded, ok := parseStrictJSONVal(store, sc, s, i, nextDepth, maxDepth)
+			val, nextI, depthExceeded, ok := parseStrictJSONVal(store, sc, s, i, nextDepth, maxDepth, maxSeen)
 			if !ok {
 				clear(sc.vals[base:])
 				sc.vals = sc.vals[:base]
@@ -207,7 +231,7 @@ func parseStrictJSONVal(store *vm.ObjectStore, sc *vmJSONParseScratch, s string,
 		}
 
 	case '"':
-		str, endI, ok := parseStrictJSONString(s, i)
+		str, endI, ok := parseStrictJSONString(sc, s, i)
 		if !ok {
 			return vm.NilValue(), endI, false, false
 		}
@@ -236,7 +260,7 @@ func parseStrictJSONVal(store *vm.ObjectStore, sc *vmJSONParseScratch, s string,
 	}
 }
 
-func parseStrictJSONString(s string, i int) (string, int, bool) {
+func parseStrictJSONString(sc *vmJSONParseScratch, s string, i int) (string, int, bool) {
 	if i >= len(s) || s[i] != '"' {
 		return "", i, false
 	}
@@ -248,7 +272,7 @@ func parseStrictJSONString(s string, i int) (string, int, bool) {
 			return s[start:i], i + 1, true
 		}
 		if c == '\\' {
-			return parseEscapedJSONString(s, start, i)
+			return parseEscapedJSONString(sc, s, start, i)
 		}
 		if c < 0x20 {
 			return "", i, false
@@ -256,7 +280,7 @@ func parseStrictJSONString(s string, i int) (string, int, bool) {
 		if c >= utf8.RuneSelf {
 			r, sz := utf8.DecodeRuneInString(s[i:])
 			if r == utf8.RuneError && sz == 1 {
-				return parseEscapedJSONString(s, start, i)
+				return parseEscapedJSONString(sc, s, start, i)
 			}
 			i += sz
 			continue
@@ -266,25 +290,26 @@ func parseStrictJSONString(s string, i int) (string, int, bool) {
 	return "", i, false
 }
 
-func parseEscapedJSONString(s string, start, escIdx int) (string, int, bool) {
-	buf := make([]byte, 0, (escIdx-start)+32)
-	buf = append(buf, s[start:escIdx]...)
-	return finishEscapedJSONString(s, escIdx, buf)
+func parseEscapedJSONString(sc *vmJSONParseScratch, s string, start, escIdx int) (string, int, bool) {
+	buf := append(sc.strBuf[:0], s[start:escIdx]...)
+	str, nextI, outBuf, ok := finishEscapedJSONString(s, escIdx, buf)
+	sc.strBuf = outBuf[:0]
+	return str, nextI, ok
 }
 
-func finishEscapedJSONString(s string, i int, buf []byte) (string, int, bool) {
+func finishEscapedJSONString(s string, i int, buf []byte) (string, int, []byte, bool) {
 	spanStart := i
 	for i < len(s) {
 		c := s[i]
 		if c == '"' {
 			buf = append(buf, s[spanStart:i]...)
-			return string(buf), i + 1, true
+			return string(buf), i + 1, buf, true
 		}
 		if c == '\\' {
 			buf = append(buf, s[spanStart:i]...)
 			i++
 			if i >= len(s) {
-				return "", i, false
+				return "", i, buf, false
 			}
 			switch s[i] {
 			case '"', '\\', '/':
@@ -309,7 +334,7 @@ func finishEscapedJSONString(s string, i int, buf []byte) (string, int, bool) {
 				i++
 				r1, ok := parseHex4(s, i)
 				if !ok {
-					return "", i, false
+					return "", i, buf, false
 				}
 				i += 4
 				if utf16.IsSurrogate(r1) {
@@ -326,13 +351,13 @@ func finishEscapedJSONString(s string, i int, buf []byte) (string, int, bool) {
 					buf = utf8.AppendRune(buf, r1)
 				}
 			default:
-				return "", i, false
+				return "", i, buf, false
 			}
 			spanStart = i
 			continue
 		}
 		if c < 0x20 {
-			return "", i, false
+			return "", i, buf, false
 		}
 		if c >= utf8.RuneSelf {
 			r, sz := utf8.DecodeRuneInString(s[i:])
@@ -348,7 +373,7 @@ func finishEscapedJSONString(s string, i int, buf []byte) (string, int, bool) {
 		}
 		i++
 	}
-	return "", i, false
+	return "", i, buf, false
 }
 
 func parseHex4(s string, i int) (rune, bool) {

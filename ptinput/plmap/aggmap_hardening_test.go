@@ -7,6 +7,7 @@ package plmap
 
 import (
 	"testing"
+	"time"
 
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/stretchr/testify/assert"
@@ -90,6 +91,50 @@ func TestAggMapInvalidActionNoLeakAndIntervalResetsCount(t *testing.T) {
 	uploadsBefore := uploads
 	require.True(t, bReset.AddMetric("val", "sum", []string{"host"}, []string{"h1"}, int64(7)))
 	assert.Equal(t, uploadsBefore, uploads)
+
+	bkt.StopAllBukScanner()
+	assert.NotEmpty(t, uploaded)
+}
+
+func TestAggMapBoundedBucketsCardinalityAndMinInterval(t *testing.T) {
+	var uploaded []*point.Point
+	bkt := NewAggBkt(func(_ point.Category, _ string, d any) error {
+		uploaded = append(uploaded, d.([]*point.Point)...)
+		return nil
+	}, nil)
+	bkt.SetLimits(2, 3)
+
+	// Bucket limit caps newly created buckets at 2.
+	bkt.CreateBucket(point.Metric, "b1", 1*time.Millisecond, 0, false, nil)
+	bkt.CreateBucket(point.Metric, "b2", 0, 0, false, nil)
+	bkt.CreateBucket(point.Metric, "b3", 0, 0, false, nil)
+
+	b1, ok1 := bkt.GetBucket(point.Metric, "b1")
+	_, ok2 := bkt.GetBucket(point.Metric, "b2")
+	_, ok3 := bkt.GetBucket(point.Metric, "b3")
+	require.True(t, ok1)
+	require.True(t, ok2)
+	require.False(t, ok3, "third bucket must be rejected by maxBuckets=2")
+	assert.Equal(t, MinAggInterval, b1.interval, "sub-minimum positive interval must be clamped to MinAggInterval")
+
+	// Cardinality limit caps distinct tag-value series at 3 while still updating existing series.
+	require.True(t, b1.AddMetric("v", "sum", []string{"id"}, []string{"s1"}, int64(10)))
+	require.True(t, b1.AddMetric("v", "sum", []string{"id"}, []string{"s2"}, int64(20)))
+	require.True(t, b1.AddMetric("v", "sum", []string{"id"}, []string{"s3"}, int64(30)))
+	assert.False(t, b1.AddMetric("v", "sum", []string{"id"}, []string{"s4"}, int64(40)), "4th distinct series must be rejected")
+	// Existing series s1 must still accept updates even at cap!
+	require.True(t, b1.AddMetric("v", "sum", []string{"id"}, []string{"s1"}, int64(5)))
+
+	// After endAgg flush (keepValue=false), series counter resets cleanly.
+	b1.Lock()
+	pts := endAgg(b1)
+	assert.Equal(t, 0, b1.seriesCount)
+	assert.Equal(t, 0, b1.groupCount)
+	b1.Unlock()
+	require.Len(t, pts, 3)
+
+	// New series accepted again after flush.
+	require.True(t, b1.AddMetric("v", "sum", []string{"id"}, []string{"s4"}, int64(40)))
 
 	bkt.StopAllBukScanner()
 	assert.NotEmpty(t, uploaded)

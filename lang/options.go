@@ -43,6 +43,11 @@ type Opt struct {
 
 	Backend     EngineBackend
 	LanguageABI parser.LanguageABI
+
+	VMFuel              int64
+	VMMaxCallDepth      int
+	VMMaxStringBytes    int
+	VMMaxContainerElems int
 }
 
 type Option func(*Opt)
@@ -129,5 +134,23 @@ func WithBackend(b EngineBackend) Option {
 func WithLanguageABI(abi parser.LanguageABI) Option {
 	return func(o *Opt) {
 		o.LanguageABI = abi
+	}
+}
+
+// WithVMFuel configures an optional default per-point VM execution fuel budget
+// for both single-point Run and RunBatch (<= 0 means unlimited).
+func WithVMFuel(fuel int64) Option {
+	return func(o *Opt) {
+		o.VMFuel = fuel
+	}
+}
+
+// WithVMSandboxLimits configures optional VM recursion and memory caps
+// (maxCallDepth, maxStringBytes, maxContainerElems; <= 0 uses VM defaults).
+func WithVMSandboxLimits(maxCallDepth, maxStringBytes, maxContainerElems int) Option {
+	return func(o *Opt) {
+		o.VMMaxCallDepth = maxCallDepth
+		o.VMMaxStringBytes = maxStringBytes
+		o.VMMaxContainerElems = maxContainerElems
 	}
 }

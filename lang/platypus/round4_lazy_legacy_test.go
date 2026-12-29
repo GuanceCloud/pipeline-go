@@ -13,6 +13,7 @@ import (
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/lang"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -59,4 +60,42 @@ func TestSingleCompileAndLazyLegacyEngine(t *testing.T) {
 	require.Empty(t, errsShadow)
 	assert.NotNil(t, retShadow["s1.p"].proc.Load())
 	assert.NotNil(t, retShadow["s1.p"].VMProgram())
+}
+
+func TestVMSandboxOptionsSingleAndBatch(t *testing.T) {
+	loopScript := map[string]string{
+		"loop.p": `x = 0; for i = 0; i >= 0; i = i + 1 { x = x + 1 }`,
+	}
+	ret, errs := NewScripts(loopScript,
+		lang.WithCat(point.Logging),
+		lang.WithBackend(lang.BackendVM),
+		lang.WithVMFuel(100),
+	)
+	require.Empty(t, errs)
+	s := ret["loop.p"]
+	require.NotNil(t, s)
+
+	// Single-point Run must enforce WithVMFuel and halt deterministically.
+	pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": "hi"}, time.Now())
+	err := s.Run(pt, nil, nil)
+	require.ErrorIs(t, err, vm.ErrFuelExhausted)
+
+	// RunBatch must also enforce WithVMFuel when BatchEnv.Fuel is unset.
+	rawPt := point.NewPoint("test", point.NewKVs(map[string]any{"message": "hi"}), point.WithTime(time.Now()))
+	res := s.RunBatch([]*point.Point{rawPt}, nil, nil)
+	assert.Equal(t, 1, res.Errors)
+
+	// WithVMSandboxLimits enforces MaxStringBytes in single-point Run.
+	strScript := map[string]string{
+		"str.p": `s = "aaaaaaaaaa"; for i = 0; i < 10; i = i + 1 { s = s + s }`,
+	}
+	retStr, errsStr := NewScripts(strScript,
+		lang.WithCat(point.Logging),
+		lang.WithBackend(lang.BackendVM),
+		lang.WithVMSandboxLimits(0, 128, 0),
+	)
+	require.Empty(t, errsStr)
+	pt2 := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": "hi"}, time.Now())
+	err2 := retStr["str.p"].Run(pt2, nil, nil)
+	require.ErrorIs(t, err2, vm.ErrMemoryLimitExceeded)
 }

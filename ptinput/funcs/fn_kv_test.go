@@ -7,7 +7,6 @@ package funcs
 
 import (
 	"fmt"
-	"regexp"
 	"testing"
 	"time"
 
@@ -154,18 +153,16 @@ kv_split(_, include_keys=keys)
 	})
 
 	t.Run("regexp-cache-bounded", func(t *testing.T) {
-		c := &reCache{m: map[string]*regexp.Regexp{}}
+		c := newReCache(maxRegexpCacheSize)
 		for i := 0; i < maxRegexpCacheSize+100; i++ {
 			re, err := c.getOrCompile(fmt.Sprintf("sep_%d", i))
 			if err != nil || re == nil {
 				t.Fatalf("compile failed at %d: %v", i, err)
 			}
 		}
-		c.RLock()
-		size := len(c.m)
-		c.RUnlock()
-		if size > maxRegexpCacheSize {
-			t.Fatalf("expected cache size <= %d, got %d", maxRegexpCacheSize, size)
+		size := c.len()
+		if size != maxRegexpCacheSize {
+			t.Fatalf("expected clock cache size == %d, got %d", maxRegexpCacheSize, size)
 		}
 	})
 }

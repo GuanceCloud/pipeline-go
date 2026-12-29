@@ -15,7 +15,6 @@ import (
 	"regexp"
 	"regexp/syntax"
 	"strings"
-	"sync"
 	"unicode/utf8"
 	"unsafe"
 
@@ -1354,20 +1353,14 @@ func syntaxHasStartAnchorNode(re *syntax.Regexp) bool {
 }
 
 // Shared bounded wildcard regexp cache used by json_all and pt_kvs_set_map.
-var (
-	wildcardPatternCacheMu sync.RWMutex
-	wildcardPatternCache   = make(map[string]*regexp.Regexp, 32)
-)
+var wildcardPatternCache = newBoundedClockCache[*regexp.Regexp](maxWildcardCacheSize)
 
 func compileWildcardPatternCached(pattern string) (*regexp.Regexp, error) {
 	if len(pattern) > maxWildcardPatternLen {
 		return nil, fmt.Errorf("wildcard pattern length %d exceeds max %d", len(pattern), maxWildcardPatternLen)
 	}
 
-	wildcardPatternCacheMu.RLock()
-	re, ok := wildcardPatternCache[pattern]
-	wildcardPatternCacheMu.RUnlock()
-	if ok {
+	if re, ok := wildcardPatternCache.Get(pattern); ok {
 		return re, nil
 	}
 
@@ -1376,13 +1369,7 @@ func compileWildcardPatternCached(pattern string) (*regexp.Regexp, error) {
 		return nil, err
 	}
 
-	wildcardPatternCacheMu.Lock()
-	if len(wildcardPatternCache) >= maxWildcardCacheSize {
-		wildcardPatternCache = make(map[string]*regexp.Regexp, 32)
-	}
-	wildcardPatternCache[pattern] = compiled
-	wildcardPatternCacheMu.Unlock()
-	return compiled, nil
+	return wildcardPatternCache.Put(pattern, compiled), nil
 }
 
 // estimateJSONEscapedStringBytes estimates the JSON-encoded byte length of s,
