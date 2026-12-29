@@ -91,13 +91,13 @@ func TestMatcherParityWithStdlibRegexp(t *testing.T) {
 		"content_\u212A_bar_x",
 		"key",
 		"KEY",
-		"\u212Aey",             // Kelvin + "ey"
-		"iri\u017F",            // "iri" + long-s U+017F folds to 's'
+		"\u212Aey",  // Kelvin + "ey"
+		"iri\u017F", // "iri" + long-s U+017F folds to 's'
 		"IRIS",
-		"\u017Fkytid",          // long-s + "kytid"
-		"s\u212Aytid",          // 's' + Kelvin + "ytid"
+		"\u017Fkytid", // long-s + "kytid"
+		"s\u212Aytid", // 's' + Kelvin + "ytid"
 		"sky_abc",
-		"\u017F\u212Ay_abc",    // long-s + Kelvin + "y_abc"
+		"\u017F\u212Ay_abc", // long-s + Kelvin + "y_abc"
 		"traceId",
 		"TRACEID",
 		"traceId\n",
@@ -127,7 +127,7 @@ func TestMatcherParityWithStdlibRegexp(t *testing.T) {
 		"总耗时 12ms",
 		"panic日志 happened",
 		"PANIC日志",
-		"abc\xffdef",           // invalid UTF-8
+		"abc\xffdef", // invalid UTF-8
 		"\xff\xfe",
 		"service",
 		"my-service",
@@ -165,6 +165,10 @@ func TestMatcherParityWithStdlibRegexp(t *testing.T) {
 		`^_+$`,
 		`^[0-9]{10}[.][0-9]{3}$`,
 		`^1[0-9]{18}$`,
+		`[*?]`,
+		`[^a-z]`,
+		`(?m)^foo`,
+		`(?im)^panic: `,
 	}
 	for _, pat := range expectedFast {
 		re := regexp.MustCompile(pat)
@@ -174,8 +178,8 @@ func TestMatcherParityWithStdlibRegexp(t *testing.T) {
 		}
 	}
 
-	// Verify (?m) patterns stay on matchRegexp.
-	for _, pat := range []string{`(?m)^foo`, `(?m)bar$`, `(?m)^foo$`} {
+	// Verify unsupported (?m) patterns stay on matchRegexp.
+	for _, pat := range []string{`(?m)^`, `(?m)bar$`, `(?m)^foo$`, `(?m)^foo\z`, `(?im)^a\nb`} {
 		re := regexp.MustCompile(pat)
 		m := NewMatcher(pat, re)
 		if m.kind != matchRegexp {
@@ -218,9 +222,9 @@ func TestReplacerFastPathParityAndBounds(t *testing.T) {
 		"TID:123\nTID:456",
 		"content_message_iris_url",
 		"a-b.c/d!@#",
-		"总耗时_12ms",         // multi-byte UTF-8: each CJK rune becomes ONE '_'
-		"key\xff\xfe-val",    // invalid UTF-8 bytes
-		"a\nb\tc",            // control whitespace
+		"总耗时_12ms",        // multi-byte UTF-8: each CJK rune becomes ONE '_'
+		"key\xff\xfe-val", // invalid UTF-8 bytes
+		"a\nb\tc",         // control whitespace
 		strings.Repeat("a-", 32),
 	}
 

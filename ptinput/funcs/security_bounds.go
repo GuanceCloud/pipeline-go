@@ -1275,52 +1275,57 @@ func parseUserAgentBounded(s string) *user_agent.UserAgent {
 // sliceStringRunes returns s[start:end] in rune indices with exact Go []rune
 // semantics and zero allocations on valid UTF-8 strings.
 func sliceStringRunes(s string, start, end int64) string {
-	if start < 0 || start >= end {
+	if start < 0 || start >= end || start >= int64(len(s)) {
 		return ""
 	}
-	// Fast byte/UTF-8 walk without allocating []rune.
-	var (
-		runeIdx   int64
-		startByte = -1
-		endByte   = len(s)
-		invalid   = false
-	)
-	for bytePos := 0; bytePos < len(s); {
+	limit := len(s)
+	if end < int64(limit) {
+		limit = int(end)
+	}
+	i := 0
+	for i < limit && s[i] < utf8.RuneSelf {
+		i++
+	}
+	if i == limit {
+		return s[start:limit]
+	}
+
+	runeIdx := int64(i)
+	startByte := -1
+	if start < runeIdx {
+		startByte = int(start)
+	}
+	for i < len(s) {
 		if runeIdx == start {
-			startByte = bytePos
+			startByte = i
 		}
 		if runeIdx == end {
-			endByte = bytePos
 			break
 		}
-		if s[bytePos] < utf8.RuneSelf {
-			bytePos++
+		if s[i] < utf8.RuneSelf {
+			i++
 		} else {
-			r, size := utf8.DecodeRuneInString(s[bytePos:])
+			r, size := utf8.DecodeRuneInString(s[i:])
 			if r == utf8.RuneError && size == 1 {
-				invalid = true
-				break
+				// Preserve exact []rune replacement-char semantics on invalid UTF-8.
+				runes := []rune(s)
+				lenRunes := int64(len(runes))
+				if end > lenRunes {
+					end = lenRunes
+				}
+				if start >= end {
+					return ""
+				}
+				return string(runes[start:end])
 			}
-			bytePos += size
+			i += size
 		}
 		runeIdx++
-	}
-	if invalid {
-		// Preserve exact []rune replacement-char semantics on invalid UTF-8.
-		runes := []rune(s)
-		lenRunes := int64(len(runes))
-		if end > lenRunes {
-			end = lenRunes
-		}
-		if start < 0 || end > lenRunes || start > end {
-			return ""
-		}
-		return string(runes[start:end])
 	}
 	if startByte < 0 {
 		return ""
 	}
-	return s[startByte:endByte]
+	return s[startByte:i]
 }
 
 // regexpHasStartAnchor reports whether re contains start-of-text/line or word
