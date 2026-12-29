@@ -6,6 +6,7 @@
 package funcs
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -16,8 +17,26 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 	"github.com/spf13/cast"
 )
+
+// AfterUseVMConfigKey is the optional vm.ExecOptions.Private key carrying
+// *AfterUseVMConfig so create_point(..., after_use=...) inherits the parent
+// PlScript's sandbox budgets and LegacyV1Funcs dispatch table when running
+// under the bytecode VM.
+const AfterUseVMConfigKey = "__pipeline_after_use_vm_config"
+
+// AfterUseVMConfig holds VM execution options inherited by create_point's
+// after_use child script.
+type AfterUseVMConfig struct {
+	Fuel              int64
+	MaxCallDepth      int
+	MaxStringBytes    int
+	MaxContainerElems int
+	LegacyV1Funcs     map[string]runtime.FuncCall
+	Private           map[string]any
+}
 
 func CreatePointChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if err := normalizeFuncArgsDeprecated(funcExpr, []string{
@@ -185,6 +204,14 @@ func CreatePoint(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 				if err := srcipt.Run(plpt, ctx.Signal()); err != nil {
 					return err.ChainAppend(ctx.Name(), funcExpr.NamePos)
 				}
+			} else if v, ok := ctx.Host().(*vm.VM); ok && v != nil {
+				interrupted, err := runAfterUseVM(ctx, v, funcExpr, refCall, plpt)
+				if err != nil {
+					return err
+				}
+				if interrupted {
+					return nil
+				}
 			}
 		}
 	}
@@ -198,6 +225,61 @@ func CreatePoint(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	}
 
 	return nil
+}
+
+func runAfterUseVM(
+	ctx *runtime.Task,
+	v *vm.VM,
+	funcExpr *ast.CallExpr,
+	refCall *ast.CallExpr,
+	plpt ptinput.PlInputPt,
+) (bool, *errchain.PlError) {
+	if len(refCall.Param) != 1 || refCall.Param[0] == nil || refCall.Param[0].NodeType != ast.TypeStringLiteral {
+		return false, nil
+	}
+	prog := v.Program()
+	if prog == nil {
+		return false, nil
+	}
+	refName := refCall.Param[0].StringLiteral().Val
+	refID, ok := prog.RefIndex[refName]
+	if !ok || int(refID) >= len(prog.Refs) || prog.Refs[refID] == nil {
+		return false, nil
+	}
+	childProg := prog.Refs[refID]
+
+	execOpts := vm.ExecOptions{
+		Input:     plpt,
+		HostPoint: plpt,
+		Signal:    ctx.Signal(),
+	}
+	if rawCfg, ok := ctx.PValue(AfterUseVMConfigKey); ok {
+		if cfg, ok := rawCfg.(*AfterUseVMConfig); ok && cfg != nil {
+			execOpts.Fuel = cfg.Fuel
+			execOpts.MaxCallDepth = cfg.MaxCallDepth
+			execOpts.MaxStringBytes = cfg.MaxStringBytes
+			execOpts.MaxContainerElems = cfg.MaxContainerElems
+			execOpts.LegacyV1Funcs = cfg.LegacyV1Funcs
+			execOpts.Private = cfg.Private
+		}
+	}
+
+	subVM := vm.Acquire()
+	defer vm.Release(subVM)
+
+	if err := subVM.Execute(childProg, execOpts); err != nil {
+		var plErr *errchain.PlError
+		if errors.As(err, &plErr) {
+			return false, plErr.Copy().ChainAppend(ctx.Name(), funcExpr.NamePos)
+		}
+		plErr = runtime.NewRunError(ctx, err.Error(), funcExpr.NamePos)
+		plErr.Cause = err
+		return false, plErr
+	}
+	if subVM.ExitedBySignal() {
+		return true, nil
+	}
+	return false, nil
 }
 
 func ptCategory(cat string) point.Category {

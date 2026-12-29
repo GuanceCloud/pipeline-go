@@ -83,6 +83,7 @@ type PlScript struct {
 	vmProg              *vm.Program
 	schema              *ptinput.FieldSchema
 	legacyV1Funcs       map[string]plruntime.FuncCall
+	vmPrivate           map[string]any
 	backend             lang.EngineBackend
 	languageABI         parser.LanguageABI
 	vmFuel              int64
@@ -256,6 +257,15 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 		}
 		if opt.Cache != nil && (scriptUsesCache(ng) || (prog != nil && prog.Effects&vm.EffectCache != 0)) {
 			s.opt.Cache = opt.Cache()
+		}
+		if prog != nil && prog.Effects&vm.EffectCreatePoint != 0 {
+			s.vmPrivate = buildAfterUseVMPrivate(
+				s.vmFuel,
+				s.vmMaxCallDepth,
+				s.vmMaxStringBytes,
+				s.vmMaxContainerElems,
+				s.legacyV1Funcs,
+			)
 		}
 		s.activeRefs.Store(1)
 		return s
@@ -682,6 +692,7 @@ func (script *PlScript) runVMSingleOutcome(
 			MaxCallDepth:      script.vmMaxCallDepth,
 			MaxStringBytes:    script.vmMaxStringBytes,
 			MaxContainerElems: script.vmMaxContainerElems,
+			Private:           script.vmPrivate,
 			LegacyV1Funcs:     script.legacyV1Funcs,
 		})
 		if err != nil {
@@ -733,6 +744,7 @@ func (script *PlScript) runVMSingleOutcome(
 		MaxCallDepth:      script.vmMaxCallDepth,
 		MaxStringBytes:    script.vmMaxStringBytes,
 		MaxContainerElems: script.vmMaxContainerElems,
+		Private:           script.vmPrivate,
 		LegacyV1Funcs:     script.legacyV1Funcs,
 	})
 	if err != nil {
@@ -1221,6 +1233,16 @@ func (script *PlScript) runBatchVM(
 	if env.Fuel > 0 {
 		effFuel = env.Fuel
 	}
+	vmPrivate := script.vmPrivate
+	if env.Fuel > 0 && env.Fuel != script.vmFuel && script.vmProg.Effects&vm.EffectCreatePoint != 0 {
+		vmPrivate = buildAfterUseVMPrivate(
+			effFuel,
+			script.vmMaxCallDepth,
+			script.vmMaxStringBytes,
+			script.vmMaxContainerElems,
+			script.legacyV1Funcs,
+		)
+	}
 	execOpts := vm.ExecOptions{
 		Input:             pv,
 		SlotInput:         pv.SlotInput(),
@@ -1230,6 +1252,7 @@ func (script *PlScript) runBatchVM(
 		MaxCallDepth:      script.vmMaxCallDepth,
 		MaxStringBytes:    script.vmMaxStringBytes,
 		MaxContainerElems: script.vmMaxContainerElems,
+		Private:           vmPrivate,
 		LegacyV1Funcs:     script.legacyV1Funcs,
 	}
 
@@ -1589,4 +1612,25 @@ func nodeUsesCache(n *ast.Node) bool {
 		}
 	}
 	return false
+}
+
+func buildAfterUseVMPrivate(
+	fuel int64,
+	maxCallDepth int,
+	maxStringBytes int,
+	maxContainerElems int,
+	legacyV1Funcs map[string]plruntime.FuncCall,
+) map[string]any {
+	cfg := &funcs.AfterUseVMConfig{
+		Fuel:              fuel,
+		MaxCallDepth:      maxCallDepth,
+		MaxStringBytes:    maxStringBytes,
+		MaxContainerElems: maxContainerElems,
+		LegacyV1Funcs:     legacyV1Funcs,
+	}
+	priv := map[string]any{
+		funcs.AfterUseVMConfigKey: cfg,
+	}
+	cfg.Private = priv
+	return priv
 }
