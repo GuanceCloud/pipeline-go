@@ -2211,6 +2211,25 @@ func specSQLCover() vm.FunctionSpec {
 	}
 }
 
+func invokeSliceString(
+	v *vm.VM, site *vm.CallSite,
+	nameVal, startVal, endVal vm.Value, namePos, startPos, endPos int, dst []vm.Value,
+) (int, error) {
+	if nameVal.Kind != vm.KindString {
+		return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, namePos), "parameter name: type not match")
+	}
+	if startVal.Kind != vm.KindInt {
+		return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, startPos), "parameter start: type not match")
+	}
+	if endVal.Kind != vm.KindInt {
+		return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, endPos), "parameter end: type not match")
+	}
+	if len(dst) > 0 {
+		dst[0].SetString(sliceStringRunes(nameVal.Str, startVal.Int(), endVal.Int()))
+	}
+	return 1, nil
+}
+
 func specSliceString() vm.FunctionSpec {
 	return vm.FunctionSpec{
 		Name:    "slice_string",
@@ -2222,12 +2241,18 @@ func specSliceString() vm.FunctionSpec {
 			if err != nil {
 				return nil, err
 			}
-			cd := &compiledPtKvsSite{argToSlot: argToSlot}
+			cd := &compiledPtKvsSite{
+				argToSlot:  argToSlot,
+				positional: positionalOnlyParams(expr.Param),
+			}
 			expr.PrivateData = cd
 			return cd, nil
 		},
 		Invoke: func(v *vm.VM, site *vm.CallSite, args []vm.Value, dst []vm.Value) (int, error) {
 			cd := site.ConstData.(*compiledPtKvsSite)
+			if cd.positional && len(site.ArgNames) == 0 {
+				return invokeSliceString(v, site, args[0], args[1], args[2], 0, 1, 2, dst)
+			}
 			var slots [3]vm.Value
 			slotPos := [3]int{-1, -1, -1}
 			for i, arg := range args {
@@ -2238,19 +2263,7 @@ func specSliceString() vm.FunctionSpec {
 				slots[slot] = arg
 				slotPos[slot] = i
 			}
-			if slots[0].Kind != vm.KindString {
-				return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, slotPos[0]), "parameter name: type not match")
-			}
-			if slots[1].Kind != vm.KindInt {
-				return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, slotPos[1]), "parameter start: type not match")
-			}
-			if slots[2].Kind != vm.KindInt {
-				return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, slotPos[2]), "parameter end: type not match")
-			}
-			if len(dst) > 0 {
-				dst[0].SetString(sliceStringRunes(slots[0].Str, slots[1].Int(), slots[2].Int()))
-			}
-			return 1, nil
+			return invokeSliceString(v, site, slots[0], slots[1], slots[2], slotPos[0], slotPos[1], slotPos[2], dst)
 		},
 	}
 }

@@ -960,8 +960,22 @@ type compiledPtKvsSite struct {
 	argToSlot   []int
 	staticKey   string
 	hasStatic   bool
+	positional  bool
 	boundSchema *ptinput.FieldSchema
 	slot        ptinput.FieldSlot
+}
+
+// positionalOnlyParams reports whether every call argument is purely positional
+// (no named AssignmentExpr kwargs). Because Platypus's generic bridge omits
+// CallSite.ArgNames, compile-time positional verification is required to safely
+// bypass argToSlot permutation and named-argument SetLocal side effects.
+func positionalOnlyParams(params []*ast.Node) bool {
+	for _, p := range params {
+		if p == nil || p.NodeType == ast.TypeAssignmentExpr {
+			return false
+		}
+	}
+	return true
 }
 
 type compiledNullIfSite struct {
@@ -2843,6 +2857,55 @@ func specUserAgent() vm.FunctionSpec {
 	}
 }
 
+func invokePtKvsGet(
+	v *vm.VM, site *vm.CallSite, cd *compiledPtKvsSite,
+	nameVal, rawVal vm.Value, namePos, rawPos int, dst []vm.Value,
+) (int, error) {
+	if nameVal.Kind != vm.KindString {
+		return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(namePos), "parameter name: type not match")
+	}
+	if rawVal.Kind != vm.KindBool {
+		return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(rawPos), "parameter raw: type not match")
+	}
+
+	var out vm.Value
+	if !rawVal.Bool() && cd.hasStatic && cd.slot != noFieldSlot {
+		if pv, ok := v.HostPoint().(*ptinput.PointView); ok && pv.Schema() == cd.boundSchema {
+			if val, found := pv.GetSlotValue(cd.slot); found {
+				out = val
+			} else {
+				out = vm.NilValue()
+			}
+			if len(dst) > 0 {
+				dst[0] = out
+			}
+			return 1, nil
+		}
+	}
+
+	normKey := vmNormKey(nameVal.Str)
+	if rawVal.Bool() {
+		pt, _ := vmHostPoint(v)
+		if pt == nil {
+			out = vm.NilValue()
+		} else if val, dt, err := pt.GetRaw(normKey); err != nil {
+			out = vm.NilValue()
+		} else {
+			out = v.Objects.FromAny(val, dt)
+		}
+	} else {
+		if val, ok := vmGetPointVal(v, normKey); ok {
+			out = val
+		} else {
+			out = vm.NilValue()
+		}
+	}
+	if len(dst) > 0 {
+		dst[0] = out
+	}
+	return 1, nil
+}
+
 func specPtKvsGet() vm.FunctionSpec {
 	return vm.FunctionSpec{
 		Name:    "pt_kvs_get",
@@ -2854,7 +2917,11 @@ func specPtKvsGet() vm.FunctionSpec {
 			if err != nil {
 				return nil, err
 			}
-			cd := &compiledPtKvsSite{argToSlot: argToSlot, slot: noFieldSlot}
+			cd := &compiledPtKvsSite{
+				argToSlot:  argToSlot,
+				positional: positionalOnlyParams(expr.Param),
+				slot:       noFieldSlot,
+			}
 			if nameNode := ptKvsFuncArgValueNode(dstNodes[0]); nameNode != nil && nameNode.NodeType == ast.TypeStringLiteral {
 				nk := vmNormKey(nameNode.StringLiteral().Val)
 				ctx.RecordInputKey(nk)
@@ -2866,10 +2933,17 @@ func specPtKvsGet() vm.FunctionSpec {
 		},
 		Invoke: func(v *vm.VM, site *vm.CallSite, args []vm.Value, dst []vm.Value) (int, error) {
 			cd := site.ConstData.(*compiledPtKvsSite)
+			if cd.positional && len(site.ArgNames) == 0 {
+				rawVal := vm.BoolValue(false)
+				rawPos := -1
+				if len(args) > 1 {
+					rawVal = args[1]
+					rawPos = 1
+				}
+				return invokePtKvsGet(v, site, cd, args[0], rawVal, 0, rawPos, dst)
+			}
 			slots := [2]vm.Value{vm.NilValue(), vm.BoolValue(false)}
-			var slotPos [2]int
-			slotPos[0] = -1
-			slotPos[1] = -1
+			slotPos := [2]int{-1, -1}
 			for i, arg := range args {
 				if site.ArgNames != nil && i < len(site.ArgNames) && site.ArgNames[i] != "" {
 					v.SetLocal(site.ArgNames[i], arg)
@@ -2878,51 +2952,48 @@ func specPtKvsGet() vm.FunctionSpec {
 				slots[slot] = arg
 				slotPos[slot] = i
 			}
-			if slots[0].Kind != vm.KindString {
-				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[0]), "parameter name: type not match")
-			}
-			if slots[1].Kind != vm.KindBool {
-				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[1]), "parameter raw: type not match")
-			}
-
-			var out vm.Value
-			if !slots[1].Bool() && cd.hasStatic && cd.slot != noFieldSlot {
-				if pv, ok := v.HostPoint().(*ptinput.PointView); ok && pv.Schema() == cd.boundSchema {
-					if val, found := pv.GetSlotValue(cd.slot); found {
-						out = val
-					} else {
-						out = vm.NilValue()
-					}
-					if len(dst) > 0 {
-						dst[0] = out
-					}
-					return 1, nil
-				}
-			}
-
-			normKey := vmNormKey(slots[0].Str)
-			if slots[1].Bool() {
-				pt, _ := vmHostPoint(v)
-				if pt == nil {
-					out = vm.NilValue()
-				} else if val, dt, err := pt.GetRaw(normKey); err != nil {
-					out = vm.NilValue()
-				} else {
-					out = v.Objects.FromAny(val, dt)
-				}
-			} else {
-				if val, ok := vmGetPointVal(v, normKey); ok {
-					out = val
-				} else {
-					out = vm.NilValue()
-				}
-			}
-			if len(dst) > 0 {
-				dst[0] = out
-			}
-			return 1, nil
+			return invokePtKvsGet(v, site, cd, slots[0], slots[1], slotPos[0], slotPos[1], dst)
 		},
 	}
+}
+
+func invokePtKvsSet(
+	v *vm.VM, site *vm.CallSite, cd *compiledPtKvsSite,
+	nameVal, valArg, asTagVal, rawVal vm.Value,
+	namePos, valPos, asTagPos, rawPos int, dst []vm.Value,
+) (int, error) {
+	if nameVal.Kind != vm.KindString {
+		return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(namePos), "parameter name: type not match")
+	}
+	switch valArg.Kind {
+	case vm.KindBool, vm.KindInt, vm.KindFloat, vm.KindString, vm.KindList, vm.KindMap, vm.KindNil, vm.KindUnbound:
+	default:
+		return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(valPos), "parameter value: type not match")
+	}
+	if asTagVal.Kind != vm.KindBool {
+		return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(asTagPos), "parameter as_tag: type not match")
+	}
+	if rawVal.Kind != vm.KindBool {
+		return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(rawPos), "parameter raw: type not match")
+	}
+
+	if !rawVal.Bool() && cd.hasStatic && cd.slot != noFieldSlot &&
+		valArg.Kind != vm.KindList && valArg.Kind != vm.KindMap {
+		if pv, ok := v.HostPoint().(*ptinput.PointView); ok && pv.Schema() == cd.boundSchema {
+			pv.SetSlotValue(cd.slot, valArg, asTagVal.Bool())
+			if len(dst) > 0 {
+				dst[0].SetBool(true)
+			}
+			return 1, nil
+		}
+	}
+
+	// pt_kvs_set uses literal name (does NOT map "_" -> "message")!
+	ok := vmSetPointVal(v, nameVal.Str, valArg, asTagVal.Bool(), rawVal.Bool())
+	if len(dst) > 0 {
+		dst[0].SetBool(ok)
+	}
+	return 1, nil
 }
 
 func specPtKvsSet() vm.FunctionSpec {
@@ -2936,7 +3007,11 @@ func specPtKvsSet() vm.FunctionSpec {
 			if err != nil {
 				return nil, err
 			}
-			cd := &compiledPtKvsSite{argToSlot: argToSlot, slot: noFieldSlot}
+			cd := &compiledPtKvsSite{
+				argToSlot:  argToSlot,
+				positional: positionalOnlyParams(expr.Param),
+				slot:       noFieldSlot,
+			}
 			if nameNode := ptKvsFuncArgValueNode(dstNodes[0]); nameNode != nil && nameNode.NodeType == ast.TypeStringLiteral {
 				k := nameNode.StringLiteral().Val
 				// pt_kvs_set("_", ...) writes literal "_" (NOT "message"), so only
@@ -2952,6 +3027,20 @@ func specPtKvsSet() vm.FunctionSpec {
 		},
 		Invoke: func(v *vm.VM, site *vm.CallSite, args []vm.Value, dst []vm.Value) (int, error) {
 			cd := site.ConstData.(*compiledPtKvsSite)
+			if cd.positional && len(site.ArgNames) == 0 {
+				asTagVal := vm.BoolValue(false)
+				rawVal := vm.BoolValue(false)
+				asTagPos, rawPos := -1, -1
+				if len(args) > 2 {
+					asTagVal = args[2]
+					asTagPos = 2
+				}
+				if len(args) > 3 {
+					rawVal = args[3]
+					rawPos = 3
+				}
+				return invokePtKvsSet(v, site, cd, args[0], args[1], asTagVal, rawVal, 0, 1, asTagPos, rawPos, dst)
+			}
 			slots := [4]vm.Value{vm.NilValue(), vm.NilValue(), vm.BoolValue(false), vm.BoolValue(false)}
 			slotPos := [4]int{-1, -1, -1, -1}
 			for i, arg := range args {
@@ -2962,38 +3051,7 @@ func specPtKvsSet() vm.FunctionSpec {
 				slots[slot] = arg
 				slotPos[slot] = i
 			}
-			if slots[0].Kind != vm.KindString {
-				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[0]), "parameter name: type not match")
-			}
-			switch slots[1].Kind {
-			case vm.KindBool, vm.KindInt, vm.KindFloat, vm.KindString, vm.KindList, vm.KindMap, vm.KindNil, vm.KindUnbound:
-			default:
-				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[1]), "parameter value: type not match")
-			}
-			if slots[2].Kind != vm.KindBool {
-				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[2]), "parameter as_tag: type not match")
-			}
-			if slots[3].Kind != vm.KindBool {
-				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[3]), "parameter raw: type not match")
-			}
-
-			if !slots[3].Bool() && cd.hasStatic && cd.slot != noFieldSlot &&
-				slots[1].Kind != vm.KindList && slots[1].Kind != vm.KindMap {
-				if pv, ok := v.HostPoint().(*ptinput.PointView); ok && pv.Schema() == cd.boundSchema {
-					pv.SetSlotValue(cd.slot, slots[1], slots[2].Bool())
-					if len(dst) > 0 {
-						dst[0].SetBool(true)
-					}
-					return 1, nil
-				}
-			}
-
-			// pt_kvs_set uses literal name (does NOT map "_" -> "message")!
-			ok := vmSetPointVal(v, slots[0].Str, slots[1], slots[2].Bool(), slots[3].Bool())
-			if len(dst) > 0 {
-				dst[0].SetBool(ok)
-			}
-			return 1, nil
+			return invokePtKvsSet(v, site, cd, slots[0], slots[1], slots[2], slots[3], slotPos[0], slotPos[1], slotPos[2], slotPos[3], dst)
 		},
 	}
 }
