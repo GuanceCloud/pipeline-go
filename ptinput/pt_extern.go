@@ -96,3 +96,7 @@ func (pt *Pt) AppendSubPoint(plpt PlInputPt) {
 func (pt *Pt) GetSubPoint() []PlInputPt {
 	return pt.subPlpt
 }
+
+func (pt *Pt) ClearSubPoints() {
+	pt.subPlpt = nil
+}

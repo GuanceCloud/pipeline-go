@@ -47,19 +47,22 @@ type Opt struct {
 // BatchEnv carries optional enrichment dependencies (GeoIP and reference
 // tables) and VM sandbox limits shared across a PlScript.RunBatchWithEnv execution.
 type BatchEnv struct {
-	IPDB     ipdb.IPdb
-	RefTable refertable.PlReferTables
-	Fuel     int64 // optional per-point VM execution fuel budget (<= 0 means unlimited)
+	IPDB         ipdb.IPdb
+	RefTable     refertable.PlReferTables
+	Fuel         int64 // optional per-point VM execution fuel budget (<= 0 means unlimited)
+	StopOnSignal bool  // when true, treat Signal as a batch-level cancellation source and halt remaining points once triggered
 }
 
 // BatchRunResult summarizes a PlScript.RunBatch execution.
 type BatchRunResult struct {
-	Kept      []*point.Point
-	SubPoints []*point.Point
-	SubPlPts  []ptinput.PlInputPt
-	Processed int
-	Dropped   int
-	Errors    int
+	Kept        []*point.Point
+	SubPoints   []*point.Point
+	SubPlPts    []ptinput.PlInputPt
+	Processed   int
+	Dropped     int
+	Errors      int
+	Interrupted bool // true when at least one point exited via Signal (or batch halted early under StopOnSignal)
+	NextIndex   int  // index in input pts of the first unprocessed point when StopOnSignal halts early; len(pts) otherwise
 }
 
 type PlScript struct {
@@ -414,6 +417,12 @@ func (script *PlScript) RunWithRuntimeOpts(
 			script.writeMetric(1, 0, 1, time.Since(startTime))
 			return err
 		}
+		if signal != nil && signal.ExitSignal() {
+			plpt.MarkDrop(false)
+			clearSubPoints(plpt)
+			script.writeMetric(1, 0, 0, time.Since(startTime))
+			return nil
+		}
 		script.finishSinglePoint(plpt, opt, startTime)
 		return nil
 	}
@@ -453,12 +462,28 @@ func (script *PlScript) finishSinglePoint(plpt ptinput.PlInputPt, opt *lang.LogO
 	}
 }
 
+func clearSubPoints(plpt ptinput.PlInputPt) {
+	if c, ok := plpt.(interface{ ClearSubPoints() }); ok {
+		c.ClearSubPoints()
+	}
+}
+
 func (script *PlScript) runVMSingle(
 	plpt ptinput.PlInputPt,
 	signal plruntime.Signal,
 	opt *lang.LogOption,
 	startTime time.Time,
 ) error {
+	err, _ := script.runVMSingleOutcome(plpt, signal, opt, startTime)
+	return err
+}
+
+func (script *PlScript) runVMSingleOutcome(
+	plpt ptinput.PlInputPt,
+	signal plruntime.Signal,
+	opt *lang.LogOption,
+	startTime time.Time,
+) (error, bool) {
 	v := vm.Acquire()
 	defer vm.Release(v)
 
@@ -482,7 +507,14 @@ func (script *PlScript) runVMSingle(
 		if err != nil {
 			pv.CommitPt() // preserve CommitPrefixError semantics
 			script.writeMetric(1, 0, 1, time.Since(startTime))
-			return err
+			return err, false
+		}
+		if v.ExitedBySignal() {
+			pv.MarkDrop(false)
+			pv.CommitPt()
+			ptWrap.ClearSubPoints()
+			script.writeMetric(1, 0, 0, time.Since(startTime))
+			return nil, true
 		}
 
 		if script.opt.Cat == point.Logging {
@@ -510,7 +542,7 @@ func (script *PlScript) runVMSingle(
 		for _, sub := range ptWrap.GetSubPoint() {
 			sub.KeyTime2Time()
 		}
-		return nil
+		return nil, false
 	}
 
 	err := v.Execute(script.vmProg, vm.ExecOptions{
@@ -525,11 +557,17 @@ func (script *PlScript) runVMSingle(
 	})
 	if err != nil {
 		script.writeMetric(1, 0, 1, time.Since(startTime))
-		return err
+		return err, false
+	}
+	if v.ExitedBySignal() {
+		plpt.MarkDrop(false)
+		clearSubPoints(plpt)
+		script.writeMetric(1, 0, 0, time.Since(startTime))
+		return nil, true
 	}
 
 	script.finishSinglePoint(plpt, opt, startTime)
-	return nil
+	return nil, false
 }
 
 const shadowSideEffectMask = vm.EffectAggregate | vm.EffectCache | vm.EffectWindow | vm.EffectNetwork
@@ -557,7 +595,10 @@ func (script *PlScript) runShadowOracle(
 		shadow.MarkDrop(ptWrap.Dropped())
 	}
 
-	vmErr := script.runVMSingle(plpt, signal, opt, startTime)
+	vmErr, vmInterrupted := script.runVMSingleOutcome(plpt, signal, opt, startTime)
+	if vmInterrupted || (signal != nil && signal.ExitSignal()) {
+		return vmErr
+	}
 
 	if shadow != nil {
 		proc := script.proc.Load()
@@ -684,7 +725,8 @@ func (script *PlScript) RunBatchWithEnv(
 	env BatchEnv,
 ) BatchRunResult {
 	res := BatchRunResult{
-		Kept: make([]*point.Point, 0, len(pts)),
+		Kept:      make([]*point.Point, 0, len(pts)),
+		NextIndex: len(pts),
 	}
 	if len(pts) == 0 {
 		return res
@@ -731,9 +773,14 @@ func (script *PlScript) runBatchLegacy(
 		ignoreStatus = opt.IgnoreStatus
 	}
 
-	for _, pt := range pts {
+	for i, pt := range pts {
 		if pt == nil {
 			continue
+		}
+		if env.StopOnSignal && signal != nil && signal.ExitSignal() {
+			res.Interrupted = true
+			res.NextIndex = i
+			break
 		}
 		res.Processed++
 		plpt := ptinput.PtWrap(script.opt.Cat, pt)
@@ -764,6 +811,15 @@ func (script *PlScript) runBatchLegacy(
 			}
 			continue
 		}
+		if signal != nil && signal.ExitSignal() {
+			res.Interrupted = true
+			res.Kept = append(res.Kept, pt)
+			if env.StopOnSignal {
+				res.NextIndex = i + 1
+				break
+			}
+			continue
+		}
 		if isLogging && plpt.GetStatusMapping() {
 			lang.ProcLoggingStatus(plpt, disableStatus, ignoreStatus)
 		}
@@ -785,7 +841,7 @@ func (script *PlScript) runBatchLegacy(
 	return res
 }
 
-type batchPointObserver func(idx int, vmErr error, dropped bool, subs []ptinput.PlInputPt)
+type batchPointObserver func(idx int, vmErr error, dropped bool, subs []ptinput.PlInputPt, interrupted bool)
 
 func (script *PlScript) runBatchShadowOracle(
 	pts []*point.Point,
@@ -795,6 +851,10 @@ func (script *PlScript) runBatchShadowOracle(
 	startTime time.Time,
 	res BatchRunResult,
 ) BatchRunResult {
+	if env.StopOnSignal && signal != nil && signal.ExitSignal() {
+		return script.runBatchVM(pts, signal, opt, env, startTime, res, nil)
+	}
+
 	shadows := make([]*ptinput.Pt, len(pts))
 	for i, pt := range pts {
 		if pt == nil {
@@ -812,23 +872,29 @@ func (script *PlScript) runBatchShadowOracle(
 	}
 
 	type vmOutcome struct {
-		vmErr   error
-		dropped bool
-		subs    []ptinput.PlInputPt
+		vmErr       error
+		dropped     bool
+		subs        []ptinput.PlInputPt
+		interrupted bool
 	}
 	outcomes := make([]vmOutcome, len(pts))
 
-	res = script.runBatchVM(pts, signal, opt, env, startTime, res, func(idx int, vmErr error, dropped bool, subs []ptinput.PlInputPt) {
+	res = script.runBatchVM(pts, signal, opt, env, startTime, res, func(idx int, vmErr error, dropped bool, subs []ptinput.PlInputPt, interrupted bool) {
 		var subCopy []ptinput.PlInputPt
 		if len(subs) > 0 {
 			subCopy = append([]ptinput.PlInputPt(nil), subs...)
 		}
 		outcomes[idx] = vmOutcome{
-			vmErr:   vmErr,
-			dropped: dropped,
-			subs:    subCopy,
+			vmErr:       vmErr,
+			dropped:     dropped,
+			subs:        subCopy,
+			interrupted: interrupted,
 		}
 	})
+
+	if res.Interrupted || (signal != nil && signal.ExitSignal()) {
+		return res
+	}
 
 	isLogging := script.opt.Cat == point.Logging
 	var disableStatus bool
@@ -838,11 +904,22 @@ func (script *PlScript) runBatchShadowOracle(
 		ignoreStatus = opt.IgnoreStatus
 	}
 
-	for i, shadow := range shadows {
+	limit := res.NextIndex
+	if limit > len(shadows) {
+		limit = len(shadows)
+	}
+	for i := 0; i < limit; i++ {
+		if signal != nil && signal.ExitSignal() {
+			break
+		}
+		shadow := shadows[i]
 		if shadow == nil {
 			continue
 		}
 		out := outcomes[i]
+		if out.interrupted {
+			continue
+		}
 		// Legacy runtime has no deterministic Fuel budget; skip shadow
 		// comparison on points intentionally halted by vm.ErrFuelExhausted.
 		effFuel := script.vmFuel
@@ -919,6 +996,19 @@ func (script *PlScript) runBatchVM(
 			if pt == nil {
 				continue
 			}
+			if signal != nil && signal.ExitSignal() {
+				res.Interrupted = true
+				if env.StopOnSignal {
+					res.NextIndex = i
+					break
+				}
+				res.Processed++
+				if observe != nil {
+					observe(i, nil, false, nil, true)
+				}
+				res.Kept = append(res.Kept, pt)
+				continue
+			}
 			res.Processed++
 			pv.RebindBatchPoint(pt)
 			if isLogging && pv.GetStatusMapping() {
@@ -928,7 +1018,7 @@ func (script *PlScript) runBatchVM(
 			pv.KeyTime2Time()
 			pv.Commit()
 			if observe != nil {
-				observe(i, nil, dropped, nil)
+				observe(i, nil, dropped, nil, false)
 			}
 			if dropped {
 				res.Dropped++
@@ -966,6 +1056,11 @@ func (script *PlScript) runBatchVM(
 		if pt == nil {
 			continue
 		}
+		if env.StopOnSignal && signal != nil && signal.ExitSignal() {
+			res.Interrupted = true
+			res.NextIndex = i
+			break
+		}
 		res.Processed++
 		if pv.EnvMutated() {
 			pv.PrepareBatch(
@@ -981,6 +1076,19 @@ func (script *PlScript) runBatchVM(
 		pv.RebindBatchPoint(pt)
 		if err := v.Execute(script.vmProg, execOpts); err != nil {
 			finishBatchVMPointError(pv, pt, i, err, &res, observe)
+			continue
+		}
+		if v.ExitedBySignal() {
+			pv.Commit()
+			res.Interrupted = true
+			res.Kept = append(res.Kept, pt)
+			if observe != nil {
+				observe(i, nil, false, nil, true)
+			}
+			if env.StopOnSignal {
+				res.NextIndex = i + 1
+				break
+			}
 			continue
 		}
 		if isLogging && pv.GetStatusMapping() {
@@ -1000,7 +1108,7 @@ func (script *PlScript) runBatchVM(
 			}
 		}
 		if observe != nil {
-			observe(i, nil, dropped, subs)
+			observe(i, nil, dropped, subs, false)
 		}
 		if dropped {
 			res.Dropped++
@@ -1035,7 +1143,7 @@ func finishBatchVMPointError(
 		}
 	}
 	if observe != nil {
-		observe(origIdx, vmErr, pv.Dropped(), subs)
+		observe(origIdx, vmErr, pv.Dropped(), subs, false)
 	}
 }
 

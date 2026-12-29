@@ -18,6 +18,7 @@ import (
 
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/ptinput"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -534,4 +535,169 @@ func TestHTTPRequestHardening(t *testing.T) {
 		v, _, _ := pt.Get("res")
 		assert.Nil(t, v)
 	})
+
+	t.Run("request_context_signal_fast_path_skips_polling_ticker", func(t *testing.T) {
+		unblock := make(chan struct{})
+		srv := httpTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		}))
+		defer close(unblock)
+
+		runner, err := NewTestingRunner(fmt.Sprintf(`
+			resp = http_request("GET", %q)
+			add_key(res, resp)
+		`, srv))
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Millisecond)
+		defer cancel()
+
+		countingSig := &countingReqCtxSignal{ContextSignal: vm.NewContextSignal(ctx)}
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		start := time.Now()
+		require.Nil(t, runner.Run(pt, countingSig))
+		assert.Less(t, time.Since(start), time.Second)
+
+		// Under the RequestContextSignal fast path, no 10ms ticker goroutine polls
+		// ExitSignal() while blocked in HTTP I/O; only the synchronous runtime
+		// checks before/after the call execute.
+		assert.True(t, countingSig.reqCtxCalls.Load() >= 1, "expected RequestContext() fast path to be used")
+		v, _, _ := pt.Get("res")
+		assert.Nil(t, v)
+	})
+
+	t.Run("embedded_context_with_separate_timeout_stays_on_fallback", func(t *testing.T) {
+		unblock := make(chan struct{})
+		srv := httpTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		}))
+		defer close(unblock)
+
+		runner, err := NewTestingRunner(fmt.Sprintf(`
+			resp = http_request("GET", %q)
+			add_key(res, resp)
+		`, srv))
+		require.NoError(t, err)
+
+		// Mirrors DataKit's pipelineTimeoutSignal: embeds a never-cancelled parent
+		// context.Context while enforcing an independent wall-clock record timeout.
+		sig := &embeddedCtxTimeoutSignal{
+			Context: context.Background(),
+			started: time.Now(),
+			timeout: 35 * time.Millisecond,
+		}
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		start := time.Now()
+		require.Nil(t, runner.Run(pt, sig))
+		assert.Less(t, time.Since(start), time.Second, "embedded timeout must still cancel blocked HTTP request")
+		v, _, _ := pt.Get("res")
+		assert.Nil(t, v)
+	})
+
+	t.Run("fallback_polling_goroutine_joins_before_reset_no_race", func(t *testing.T) {
+		srv := httpTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}))
+
+		runner, err := NewTestingRunner(fmt.Sprintf(`
+			resp = http_request("GET", %q)
+			add_key(code, resp["status_code"])
+		`, srv))
+		require.NoError(t, err)
+
+		// Non-atomic reusable signal mutated by Reset() right after Run returns.
+		// Without synchronized goroutine shutdown in httpRequestContext cleanup,
+		// go test -race catches a concurrent read/write race here.
+		reusable := &nonAtomicReusableSignal{}
+		for i := 0; i < 20; i++ {
+			reusable.Reset(time.Now().Add(time.Hour))
+			pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+			require.Nil(t, runner.Run(pt, reusable))
+			v, _, err := pt.Get("code")
+			require.NoError(t, err)
+			assert.Equal(t, int64(200), v)
+		}
+	})
+
+	t.Run("cancelled_context_short_circuits_url_filter_lookup", func(t *testing.T) {
+		old := gNetFilterPolicy.Load()
+		defer gNetFilterPolicy.Store(old)
+		ReplaceNetFilter(true, nil, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		assert.True(t, requestURLBlockedCtx(ctx, "https://example.invalid/path"))
+	})
+
+	t.Run("http_transport_timeout_does_not_trip_external_signal", func(t *testing.T) {
+		old := defaultTransport
+		defaultTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		})
+		t.Cleanup(func() { defaultTransport = old })
+
+		runner, err := NewTestingRunner(`
+			resp = http_request("GET", "http://127.0.0.1/timeout")
+			add_key(after_http, true)
+			add_key(resp_is_nil, resp == nil)
+		`)
+		require.NoError(t, err)
+
+		sig := vm.NewContextSignal(context.Background())
+		pt := ptinput.NewPlPt(point.Logging, "test", nil, map[string]any{"message": ""}, time.Now())
+		require.Nil(t, runner.Run(pt, sig))
+		assert.False(t, sig.ExitSignal())
+		v, _, err := pt.Get("after_http")
+		require.NoError(t, err)
+		assert.Equal(t, true, v, "HTTP transport timeout must return nil to script without aborting as external Signal")
+		v2, _, err := pt.Get("resp_is_nil")
+		require.NoError(t, err)
+		assert.Equal(t, true, v2)
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type countingReqCtxSignal struct {
+	vm.ContextSignal
+	reqCtxCalls atomic.Int32
+}
+
+func (s *countingReqCtxSignal) RequestContext() (context.Context, context.CancelFunc) {
+	s.reqCtxCalls.Add(1)
+	return s.ContextSignal.RequestContext()
+}
+
+type embeddedCtxTimeoutSignal struct {
+	context.Context
+	started time.Time
+	timeout time.Duration
+}
+
+func (s *embeddedCtxTimeoutSignal) ExitSignal() bool {
+	return s.Context.Err() != nil || time.Since(s.started) >= s.timeout
+}
+
+type nonAtomicReusableSignal struct {
+	deadline time.Time
+	checks   int
+}
+
+func (s *nonAtomicReusableSignal) Reset(deadline time.Time) {
+	s.deadline = deadline
+	s.checks = 0
+}
+
+func (s *nonAtomicReusableSignal) ExitSignal() bool {
+	s.checks++
+	return time.Now().After(s.deadline)
 }

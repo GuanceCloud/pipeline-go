@@ -1313,6 +1313,15 @@ func (pv *PointView) GetSubPoint() []PlInputPt {
 	return pv.subPlpt
 }
 
+func (pv *PointView) ClearSubPoints() {
+	if pv.owner != nil {
+		pv.owner.ClearSubPoints()
+		return
+	}
+	clear(pv.subPlpt)
+	pv.subPlpt = pv.subPlpt[:0]
+}
+
 func (pv *PointView) GetIPDB() ipdb.IPdb {
 	if pv.owner != nil {
 		return pv.owner.GetIPDB()

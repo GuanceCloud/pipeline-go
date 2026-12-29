@@ -321,6 +321,10 @@ func (pt *PlPoint) GetSubPoint() []PlInputPt {
 	return pt.subPlpt
 }
 
+func (pt *PlPoint) ClearSubPoints() {
+	pt.subPlpt = nil
+}
+
 func (pt *PlPoint) Category() point.Category {
 	return pt.category
 }
