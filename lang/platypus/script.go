@@ -65,7 +65,11 @@ type BatchRunResult struct {
 type PlScript struct {
 	name    string
 	content string
-	proc    *plruntime.Script
+	proc    atomic.Pointer[plruntime.Script]
+
+	legacyOnce    sync.Once
+	customFnCall  map[string]plruntime.FuncCall
+	customFnCheck map[string]plruntime.FuncCheck
 
 	vmProg        *vm.Program
 	schema        *ptinput.FieldSchema
@@ -141,12 +145,44 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 		vmProgs, vmErrs = vm.CompileBundle(scripts, compileOpts)
 		retErr = vmErrs
 	} else {
-		ret, retErr = plengine.ParseScript(scripts, opt.FnCall, opt.FnCheck)
-		if opt.Backend != lang.BackendLegacy {
+		switch opt.Backend {
+		case lang.BackendLegacy:
+			ret, retErr = plengine.ParseScript(scripts, opt.FnCall, opt.FnCheck)
+		case lang.BackendVM:
 			vmProgs, vmErrs = vm.CompileBundle(scripts, compileOpts)
-		}
-		if opt.Backend == lang.BackendVM {
 			retErr = vmErrs
+		case lang.BackendShadowOracle:
+			ret, retErr = plengine.ParseScript(scripts, opt.FnCall, opt.FnCheck)
+			vmProgs, vmErrs = vm.CompileBundle(scripts, compileOpts)
+		default: // lang.BackendAuto: compile VM once; parse legacy AST only for failed fallback scripts.
+			vmProgs, vmErrs = vm.CompileBundle(scripts, compileOpts)
+			retErr = make(map[string]error, len(vmErrs))
+			if len(vmErrs) > 0 {
+				failedScripts := make(map[string]string, len(vmErrs))
+				needFullBundle := false
+				for name := range vmErrs {
+					src := scripts[name]
+					failedScripts[name] = src
+					if containsUseCall(src) {
+						needFullBundle = true
+					}
+				}
+				parseInput := failedScripts
+				if needFullBundle {
+					parseInput = scripts
+				}
+				var fallbackErrs map[string]error
+				ret, fallbackErrs = plengine.ParseScript(parseInput, opt.FnCall, opt.FnCheck)
+				for name, vmErr := range vmErrs {
+					if ret[name] == nil {
+						if legErr, ok := fallbackErrs[name]; ok && legErr != nil {
+							retErr[name] = legErr
+						} else {
+							retErr[name] = vmErr
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -173,7 +209,6 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 		s := &PlScript{
 			name:          name,
 			content:       scripts[name],
-			proc:          ng,
 			vmProg:        prog,
 			schema:        schema,
 			legacyV1Funcs: legacyV1Funcs,
@@ -186,6 +221,13 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 				Cat:       opt.Cat,
 				Namespace: opt.Namespace,
 			},
+		}
+		if ng != nil {
+			s.proc.Store(ng)
+		}
+		if opt.CustomFnSet {
+			s.customFnCall = opt.FnCall
+			s.customFnCheck = opt.FnCheck
 		}
 
 		if opt.Bucket != nil {
@@ -204,11 +246,16 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 
 	if opt.LanguageABI >= parser.LanguageABIWave1 || opt.Backend == lang.BackendVM {
 		for name, prog := range vmProgs {
-			var ng *plruntime.Script
-			if ret != nil {
-				ng = ret[name]
+			retScript[name] = buildScript(name, nil, prog)
+		}
+	} else if opt.Backend == lang.BackendAuto {
+		for name, prog := range vmProgs {
+			retScript[name] = buildScript(name, nil, prog)
+		}
+		for name := range vmErrs {
+			if ret != nil && ret[name] != nil {
+				retScript[name] = buildScript(name, ret[name], nil)
 			}
-			retScript[name] = buildScript(name, ng, prog)
 		}
 	} else {
 		for name, ng := range ret {
@@ -261,8 +308,36 @@ func buildScriptSchema(prog *vm.Program, cat point.Category) *ptinput.FieldSchem
 	return ptinput.NewFieldSchema(keys...)
 }
 
+func (script *PlScript) ensureLegacyProc() *plruntime.Script {
+	if script == nil {
+		return nil
+	}
+	if proc := script.proc.Load(); proc != nil {
+		return proc
+	}
+	if script.languageABI >= parser.LanguageABIWave1 {
+		return nil
+	}
+	script.legacyOnce.Do(func() {
+		if script.proc.Load() != nil {
+			return
+		}
+		fnCall := script.customFnCall
+		fnCheck := script.customFnCheck
+		if fnCall == nil {
+			fnCall = funcs.FuncsMap
+			fnCheck = funcs.FuncsCheckMap
+		}
+		ret, _ := plengine.ParseScript(map[string]string{script.name: script.content}, fnCall, fnCheck)
+		if proc := ret[script.name]; proc != nil {
+			script.proc.Store(proc)
+		}
+	})
+	return script.proc.Load()
+}
+
 func (script *PlScript) Engine() *plruntime.Script {
-	return script.proc
+	return script.ensureLegacyProc()
 }
 
 // VMProgram returns the compiled Register Bytecode VM program, if available.
@@ -297,7 +372,8 @@ func (script *PlScript) RunWithRuntimeOpts(
 	runtimeOpts ...plruntime.Opt,
 ) error {
 	startTime := time.Now()
-	if script.proc == nil && script.vmProg == nil {
+	proc := script.proc.Load()
+	if proc == nil && script.vmProg == nil {
 		return fmt.Errorf("no script")
 	}
 
@@ -313,15 +389,19 @@ func (script *PlScript) RunWithRuntimeOpts(
 	plpt.SetCache(script.opt.Cache)
 	plpt.SetPtWinPool(script.opt.PtWindow)
 
+	if len(runtimeOpts) > 0 && proc == nil && script.languageABI < parser.LanguageABIWave1 {
+		proc = script.ensureLegacyProc()
+	}
+
 	useLegacy := script.backend == lang.BackendLegacy ||
 		script.vmProg == nil ||
-		(len(runtimeOpts) > 0 && script.proc != nil)
+		(len(runtimeOpts) > 0 && proc != nil)
 
 	if useLegacy {
-		if script.proc == nil {
+		if proc == nil {
 			return fmt.Errorf("no legacy script")
 		}
-		err := script.proc.Run(plpt, signal, runtimeOpts...)
+		err := proc.Run(plpt, signal, runtimeOpts...)
 		if err != nil {
 			script.writeMetric(1, 0, 1, time.Since(startTime))
 			return err
@@ -330,7 +410,7 @@ func (script *PlScript) RunWithRuntimeOpts(
 		return nil
 	}
 
-	if script.backend == lang.BackendShadowOracle && script.proc != nil {
+	if script.backend == lang.BackendShadowOracle && proc != nil {
 		return script.runShadowOracle(plpt, signal, opt, startTime)
 	}
 
@@ -464,7 +544,11 @@ func (script *PlScript) runShadowOracle(
 	vmErr := script.runVMSingle(plpt, signal, opt, startTime)
 
 	if shadow != nil {
-		legErr := script.proc.Run(shadow, signal)
+		proc := script.proc.Load()
+		if proc == nil {
+			return vmErr
+		}
+		legErr := proc.Run(shadow, signal)
 		if legErr == nil {
 			if script.opt.Cat == point.Logging {
 				var disable bool
@@ -591,7 +675,8 @@ func (script *PlScript) RunBatchWithEnv(
 	}
 
 	startTime := time.Now()
-	if script.proc == nil && script.vmProg == nil {
+	proc := script.proc.Load()
+	if proc == nil && script.vmProg == nil {
 		res.Processed = len(pts)
 		res.Errors = len(pts)
 		res.Kept = append(res.Kept, pts...)
@@ -602,11 +687,11 @@ func (script *PlScript) RunBatchWithEnv(
 		defer script.leaveRun()
 	}
 
-	if (script.backend == lang.BackendLegacy && script.proc != nil) || script.vmProg == nil {
+	if (script.backend == lang.BackendLegacy && proc != nil) || script.vmProg == nil {
 		return script.runBatchLegacy(pts, signal, opt, env, startTime, res)
 	}
 
-	if script.backend == lang.BackendShadowOracle && script.proc != nil &&
+	if script.backend == lang.BackendShadowOracle && proc != nil &&
 		script.vmProg.Effects&shadowSideEffectMask == 0 {
 		return script.runBatchShadowOracle(pts, signal, opt, env, startTime, res)
 	}
@@ -645,7 +730,13 @@ func (script *PlScript) runBatchLegacy(
 		if env.RefTable != nil {
 			plpt.SetPlReferTables(env.RefTable)
 		}
-		if err := script.proc.Run(plpt, signal); err != nil {
+		proc := script.proc.Load()
+		if proc == nil {
+			res.Errors++
+			res.Kept = append(res.Kept, pt)
+			continue
+		}
+		if err := proc.Run(plpt, signal); err != nil {
 			res.Errors++
 			res.Kept = append(res.Kept, pt)
 			for _, sub := range plpt.GetSubPoint() {
@@ -741,7 +832,11 @@ func (script *PlScript) runBatchShadowOracle(
 		if env.Fuel > 0 && errors.Is(out.vmErr, vm.ErrFuelExhausted) {
 			continue
 		}
-		legErr := script.proc.Run(shadow, signal)
+		proc := script.proc.Load()
+		if proc == nil {
+			continue
+		}
+		legErr := proc.Run(shadow, signal)
 		if legErr == nil {
 			if isLogging && shadow.GetStatusMapping() {
 				lang.ProcLoggingStatus(shadow, disableStatus, ignoreStatus)
@@ -1011,6 +1106,33 @@ func scriptUsesCache(sc *plruntime.Script) bool {
 		return false
 	}
 	return scriptUsesCacheVisited(sc, map[*plruntime.Script]struct{}{})
+}
+
+func containsUseCall(src string) bool {
+	for i := 0; i < len(src); {
+		idx := strings.Index(src[i:], "use")
+		if idx < 0 {
+			return false
+		}
+		pos := i + idx
+		if pos > 0 && isIdentByte(src[pos-1]) {
+			i = pos + 3
+			continue
+		}
+		j := pos + 3
+		for j < len(src) && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n') {
+			j++
+		}
+		if j < len(src) && src[j] == '(' {
+			return true
+		}
+		i = pos + 3
+	}
+	return false
+}
+
+func isIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 func scriptUsesCacheVisited(sc *plruntime.Script, visited map[*plruntime.Script]struct{}) bool {

@@ -309,6 +309,59 @@ func (idx *JSONDocIndex) GetParts(doc string, parts []string) (raw string, kind 
 	return idx.getSegments(doc, parts, nil)
 }
 
+// GetSegments resolves pre-split gjson path segments and optional escape flags
+// (produced by SplitSimpleGJSONPath) against doc without re-splitting the path.
+func (idx *JSONDocIndex) GetSegments(doc string, segs []string, escFlags []bool) (raw string, kind JSONValueKind, found bool, supported bool) {
+	if len(segs) == 0 {
+		return "", JSONKindNull, false, false
+	}
+	return idx.getSegments(doc, segs, escFlags)
+}
+
+// SplitSimpleGJSONPath pre-splits a literal gjson path at compile time.
+//   - simple reports whether path can be resolved by JSONDocIndex.GetSegments
+//     with exact tidwall/gjson parity.
+//   - noAmplify reports whether path contains no unescaped gjson amplification
+//     or query operators ('|', '[', '{', '@', '#'), guaranteeing path
+//     amplification validation passes whenever path and document sizes are
+//     within bounds.
+func SplitSimpleGJSONPath(path string) (segs []string, escFlags []bool, simple bool, noAmplify bool) {
+	noAmplify = true
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if c == '|' || c == '[' || c == '{' || c == '@' || c == '#' {
+			noAmplify = false
+			break
+		}
+	}
+	if path == "" {
+		return nil, nil, false, noAmplify
+	}
+	switch path[0] {
+	case '@', '!', '[', '{':
+		return nil, nil, false, noAmplify
+	}
+	segs, escFlags, ok := splitSimpleGJSONPath(path, nil, nil)
+	if !ok {
+		return nil, nil, false, noAmplify
+	}
+	hasEsc := false
+	for _, e := range escFlags {
+		if e {
+			hasEsc = true
+			break
+		}
+	}
+	if !hasEsc {
+		escFlags = nil
+	}
+	return segs, escFlags, true, noAmplify
+}
+
 func (idx *JSONDocIndex) getSegments(doc string, segs []string, escFlags []bool) (string, JSONValueKind, bool, bool) {
 	if !idx.bind(doc) {
 		return "", JSONKindNull, false, false

@@ -435,6 +435,15 @@ func (pv *PointView) JSONIndexLookupParts(doc string, parts []string) (raw strin
 	return pv.jsonIdx.GetParts(doc, parts)
 }
 
+// JSONIndexLookupSegments resolves pre-split gjson path segments and optional
+// escape flags against doc using the PointView's pooled incremental JSON index.
+func (pv *PointView) JSONIndexLookupSegments(doc string, segs []string, escFlags []bool) (raw string, kind JSONValueKind, found bool, supported bool) {
+	if pv.jsonIdx == nil {
+		pv.jsonIdx = &JSONDocIndex{}
+	}
+	return pv.jsonIdx.GetSegments(doc, segs, escFlags)
+}
+
 // StatusSlot returns the cached FieldSlot for "status" in the bound schema, if present.
 func (pv *PointView) StatusSlot() (FieldSlot, bool) {
 	if pv.schema != nil && pv.schema.statusSlot >= 0 {

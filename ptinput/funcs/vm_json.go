@@ -6,10 +6,11 @@
 package funcs
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"sync"
 	"unicode/utf16"
@@ -21,14 +22,22 @@ import (
 const (
 	maxVMMarshalJSONDepth      = 1000
 	maxPooledVMMarshalBufBytes = 64 << 10
+	maxPooledVMMarshalKVs      = 512
 	maxPooledParseVals         = 2048
 	maxPooledParseKVs          = 1024
 )
 
-var vmMarshalJSONBufPool = sync.Pool{
+type vmMarshalState struct {
+	buf []byte
+	kvs []vmJSONKV
+}
+
+var vmMarshalStatePool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 0, 512)
-		return &b
+		return &vmMarshalState{
+			buf: make([]byte, 0, 512),
+			kvs: make([]vmJSONKV, 0, 32),
+		}
 	},
 }
 
@@ -454,53 +463,73 @@ type vmJSONKV struct {
 // escaping, ES6 float formatting, cycle & depth checks) without intermediate
 // ObjectStore.ToAny Go map/slice allocations.
 func vmMarshalJSON(store *vm.ObjectStore, val vm.Value) (string, error) {
-	bp := vmMarshalJSONBufPool.Get().(*[]byte)
+	st := vmMarshalStatePool.Get().(*vmMarshalState)
+	st.buf = st.buf[:0]
+	st.kvs = st.kvs[:0]
+
 	var seenBuf [16]vmJSONObjKey
-	buf, err := appendVMJSON((*bp)[:0], store, val, 0, seenBuf[:0], nil)
-	if err != nil {
-		if cap(buf) <= maxPooledVMMarshalBufBytes {
-			*bp = buf[:0]
-			vmMarshalJSONBufPool.Put(bp)
-		}
-		return "", err
+	err := appendVMJSON(st, store, val, 0, seenBuf[:0], nil)
+	var out string
+	if err == nil {
+		out = string(st.buf)
 	}
-	out := string(buf)
-	if cap(buf) <= maxPooledVMMarshalBufBytes {
-		*bp = buf[:0]
-		vmMarshalJSONBufPool.Put(bp)
+
+	if cap(st.buf) > maxPooledVMMarshalBufBytes {
+		st.buf = make([]byte, 0, 512)
+	} else {
+		st.buf = st.buf[:0]
+	}
+	if cap(st.kvs) > maxPooledVMMarshalKVs {
+		st.kvs = make([]vmJSONKV, 0, 32)
+	} else {
+		if len(st.kvs) > 0 {
+			clear(st.kvs)
+		}
+		st.kvs = st.kvs[:0]
+	}
+	vmMarshalStatePool.Put(st)
+	if err != nil {
+		return "", err
 	}
 	return out, nil
 }
 
 func appendVMJSON(
-	dst []byte,
+	st *vmMarshalState,
 	store *vm.ObjectStore,
 	val vm.Value,
 	depth int,
 	seenStack []vmJSONObjKey,
 	seenMap map[vmJSONObjKey]struct{},
-) ([]byte, error) {
+) error {
 	switch val.Kind {
 	case vm.KindNil, vm.KindUnbound, vm.KindVoid:
-		return append(dst, "null"...), nil
+		st.buf = append(st.buf, "null"...)
+		return nil
 	case vm.KindBool:
 		if val.Bool() {
-			return append(dst, "true"...), nil
+			st.buf = append(st.buf, "true"...)
+		} else {
+			st.buf = append(st.buf, "false"...)
 		}
-		return append(dst, "false"...), nil
+		return nil
 	case vm.KindInt:
-		return strconv.AppendInt(dst, val.Int(), 10), nil
+		st.buf = strconv.AppendInt(st.buf, val.Int(), 10)
+		return nil
 	case vm.KindFloat:
-		return appendJSONFloat(dst, val.Float())
+		var err error
+		st.buf, err = appendJSONFloat(st.buf, val.Float())
+		return err
 	case vm.KindString:
-		return appendJSONString(dst, val.Str), nil
+		st.buf = appendJSONString(st.buf, val.Str)
+		return nil
 	case vm.KindList:
 		if depth >= maxVMMarshalJSONDepth {
-			return nil, errVMJSONDepth
+			return errVMJSONDepth
 		}
 		key := vmJSONObjKey{kind: vm.KindList, ref: val.Ref}
 		if vmJSONHasSeen(key, seenStack, seenMap) {
-			return nil, errVMJSONCycle
+			return errVMJSONCycle
 		}
 		nextStack, nextMap := vmJSONPushSeen(key, seenStack, seenMap)
 		if nextMap != nil {
@@ -508,29 +537,28 @@ func appendVMJSON(
 		}
 		list, ok := store.ListReadOnly(val)
 		if !ok || len(list) == 0 {
-			return append(dst, "[]"...), nil
+			st.buf = append(st.buf, "[]"...)
+			return nil
 		}
-		dst = append(dst, '[')
+		st.buf = append(st.buf, '[')
 		for i := range list {
 			if i > 0 {
-				dst = append(dst, ',')
+				st.buf = append(st.buf, ',')
 			}
-			var err error
-			dst, err = appendVMJSON(dst, store, list[i], depth+1, nextStack, nextMap)
-			if err != nil {
-				return nil, err
+			if err := appendVMJSON(st, store, list[i], depth+1, nextStack, nextMap); err != nil {
+				return err
 			}
 		}
-		dst = append(dst, ']')
-		return dst, nil
+		st.buf = append(st.buf, ']')
+		return nil
 
 	case vm.KindMap:
 		if depth >= maxVMMarshalJSONDepth {
-			return nil, errVMJSONDepth
+			return errVMJSONDepth
 		}
 		key := vmJSONObjKey{kind: vm.KindMap, ref: val.Ref}
 		if vmJSONHasSeen(key, seenStack, seenMap) {
-			return nil, errVMJSONCycle
+			return errVMJSONCycle
 		}
 		nextStack, nextMap := vmJSONPushSeen(key, seenStack, seenMap)
 		if nextMap != nil {
@@ -538,51 +566,61 @@ func appendVMJSON(
 		}
 		n, ok := store.MapLen(val.Ref)
 		if !ok || n == 0 {
-			return append(dst, "{}"...), nil
+			st.buf = append(st.buf, "{}"...)
+			return nil
 		}
-		var kvBuf [16]vmJSONKV
-		var kvs []vmJSONKV
-		if n <= len(kvBuf) {
-			kvs = kvBuf[:0]
-		} else {
-			kvs = make([]vmJSONKV, 0, n)
+		base := len(st.kvs)
+		if cap(st.kvs)-base < n {
+			newCap := cap(st.kvs) * 2
+			if newCap < base+n {
+				newCap = base + n
+			}
+			grown := make([]vmJSONKV, base, newCap)
+			copy(grown, st.kvs)
+			st.kvs = grown
 		}
 		store.MapRange(val.Ref, func(k string, elem vm.Value) bool {
-			kvs = append(kvs, vmJSONKV{k: k, v: elem})
+			st.kvs = append(st.kvs, vmJSONKV{k: k, v: elem})
 			return true
 		})
-		if len(kvs) > 1 {
-			sortVMJSONKVs(kvs)
+		end := len(st.kvs)
+		if end-base > 1 {
+			sortVMJSONKVs(st.kvs[base:end])
 		}
-		dst = append(dst, '{')
-		for i, kv := range kvs {
-			if i > 0 {
-				dst = append(dst, ',')
+		st.buf = append(st.buf, '{')
+		for i := base; i < end; i++ {
+			if i > base {
+				st.buf = append(st.buf, ',')
 			}
-			dst = appendJSONString(dst, kv.k)
-			dst = append(dst, ':')
-			var err error
-			dst, err = appendVMJSON(dst, store, kv.v, depth+1, nextStack, nextMap)
-			if err != nil {
-				return nil, err
+			st.buf = appendJSONString(st.buf, st.kvs[i].k)
+			st.buf = append(st.buf, ':')
+			if err := appendVMJSON(st, store, st.kvs[i].v, depth+1, nextStack, nextMap); err != nil {
+				clear(st.kvs[base:])
+				st.kvs = st.kvs[:base]
+				return err
 			}
 		}
-		dst = append(dst, '}')
-		return dst, nil
+		clear(st.kvs[base:])
+		st.kvs = st.kvs[:base]
+		st.buf = append(st.buf, '}')
+		return nil
 
 	case vm.KindExternal:
 		raw, ok := store.GetExternal(val.Ref)
 		if !ok {
-			return append(dst, "null"...), nil
+			st.buf = append(st.buf, "null"...)
+			return nil
 		}
 		b, err := json.Marshal(raw)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return append(dst, b...), nil
+		st.buf = append(st.buf, b...)
+		return nil
 
 	default:
-		return append(dst, "null"...), nil
+		st.buf = append(st.buf, "null"...)
+		return nil
 	}
 }
 
@@ -629,7 +667,9 @@ func sortVMJSONKVs(kvs []vmJSONKV) {
 		}
 		return
 	}
-	sort.Slice(kvs, func(i, j int) bool { return kvs[i].k < kvs[j].k })
+	slices.SortFunc(kvs, func(a, b vmJSONKV) int {
+		return cmp.Compare(a.k, b.k)
+	})
 }
 
 func appendJSONFloat(dst []byte, f float64) ([]byte, error) {

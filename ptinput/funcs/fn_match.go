@@ -7,7 +7,6 @@ package funcs
 
 import (
 	"fmt"
-	"regexp"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
@@ -27,8 +26,8 @@ func MatchChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError 
 			param0.NodeType), param0.StartPos())
 	}
 
-	// 预先编译正则表达式
-	re, err := regexp.Compile(param0.StringLiteral().Val)
+	// 预先编译正则表达式（复用有界缓存避免跨脚本重复编译与常驻内存膨胀）
+	re, err := _regexpCache.getOrCompile(param0.StringLiteral().Val)
 	if err != nil {
 		return runtime.NewRunError(ctx, fmt.Sprintf(
 			"func match: regexp compile failed: %s", err.Error()), param0.StartPos())

@@ -348,6 +348,14 @@ func BindVMProgramSchema(prog *vm.Program, schema *ptinput.FieldSchema) {
 			s.boundSchema = schema
 			s.srcSlot = lookupSchemaSlot(schema, s.srcNorm)
 			s.dstSlot = lookupSchemaSlot(schema, s.dstNorm)
+		case *compiledGJSONSite:
+			s.boundSchema = schema
+			s.srcSlot = lookupSchemaSlot(schema, s.srcNorm)
+			if s.hasStaticDst {
+				s.dstSlot = lookupSchemaSlot(schema, s.dstNorm)
+			} else {
+				s.dstSlot = noFieldSlot
+			}
 		case *compiledDefaultTimeSite:
 			s.boundSchema = schema
 			s.slot = lookupSchemaSlot(schema, s.normKey)
@@ -888,9 +896,21 @@ type compiledVMJSONSite struct {
 }
 
 type compiledGJSONSite struct {
-	srcRawKey string
-	pathIdx   int
-	keyIdx    int // -1 if omitted
+	srcRawKey       string
+	srcNorm         string
+	pathIdx         int
+	keyIdx          int // -1 if omitted
+	hasStaticPath   bool
+	staticPath      string
+	staticParts     []string
+	staticEsc       []bool
+	staticSimple    bool
+	staticNoAmplify bool
+	hasStaticDst    bool
+	dstNorm         string
+	boundSchema     *ptinput.FieldSchema
+	srcSlot         ptinput.FieldSlot
+	dstSlot         ptinput.FieldSlot
 }
 
 type compiledDefaultTimeSite struct {
@@ -970,7 +990,7 @@ type compiledGroupInSite struct {
 // --- Tier 1 Builtin Registry Table (61 Native + use OpCallRef = 62/76) ---
 
 func tier1PipelineSpecs() map[string]vm.FunctionSpec {
-	return map[string]vm.FunctionSpec{
+	specs := map[string]vm.FunctionSpec{
 		"add_key":               specAddKey(),
 		"drop_key":              specDropKey(),
 		"get_key":               specGetKey(),
@@ -1036,6 +1056,18 @@ func tier1PipelineSpecs() map[string]vm.FunctionSpec {
 		// "use" uses NewLegacyV1FunctionSpec so platypus compiler emits native OpCallRef!
 		"use": vm.NewLegacyV1FunctionSpec("use", UseChecking, Use, vm.EffectReadPoint|vm.EffectWritePoint),
 	}
+	// Omit CallSite.RawExpr AST retention for all native Tier 1 specs that only
+	// need ConstData + CallSite.ArgStartPos at runtime; keep RawExpr only for
+	// specs with runtime AST/legacy-fallback paths.
+	for name, spec := range specs {
+		switch name {
+		case "group_in", "delete", "duration_precision", "use":
+		default:
+			spec.DropRawExpr = true
+			specs[name] = spec
+		}
+	}
+	return specs
 }
 
 func specAddKey() vm.FunctionSpec {
@@ -1461,11 +1493,7 @@ func specStrLen() vm.FunctionSpec {
 				v.SetLocal(site.ArgNames[0], args[0])
 			}
 			if args[0].Kind != vm.KindString {
-				pos := site.Pos
-				if site.RawExpr != nil && len(site.RawExpr.Param) > 0 {
-					pos = site.RawExpr.Param[0].StartPos()
-				}
-				return 0, errchain.NewErr(v.Program().Name, pos, "param data type expect string")
+				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(0), "param data type expect string")
 			}
 			if len(dst) > 0 {
 				dst[0].SetInt(int64(utf8.RuneCountInString(args[0].Str)))
@@ -1491,26 +1519,10 @@ func specValidJSON(name string) vm.FunctionSpec {
 				pv, _ := v.HostPoint().(*ptinput.PointView)
 				if pv != nil && pv.IsValidJSONCached(s) {
 					valid = true
-				} else if len(s) <= maxJSONInputBytes {
-					var (
-						depth   int
-						depthOK bool
-					)
+				} else if safeJSONValidPV(pv, s) {
+					valid = true
 					if pv != nil {
-						var hit bool
-						depth, depthOK, hit = pv.CachedJSONDepth(s)
-						if !hit {
-							depth, depthOK = jsonMaxDepth(s, maxJSONNestingDepth)
-							pv.CacheJSONDepth(s, depth, depthOK)
-						}
-					} else {
-						depth, depthOK = jsonMaxDepth(s, maxJSONNestingDepth)
-					}
-					if depthOK && gjson.Valid(s) {
-						valid = true
-						if pv != nil {
-							pv.CacheValidJSON(s)
-						}
+						pv.CacheValidJSON(s)
 					}
 				}
 			}
@@ -1593,7 +1605,7 @@ func specReplace() vm.FunctionSpec {
 				return nil, errchain.NewErr(ctx.ScriptName(), expr.Param[1].StartPos(),
 					fmt.Sprintf("expect StringLiteral, got %s", expr.Param[1].NodeType))
 			}
-			re, err := regexp.Compile(expr.Param[1].StringLiteral().Val)
+			re, err := _regexpCache.getOrCompile(expr.Param[1].StringLiteral().Val)
 			if err != nil {
 				return nil, errchain.NewErr(ctx.ScriptName(), expr.Param[1].StartPos(),
 					fmt.Sprintf("regular expression %s parse err: %s",
@@ -1649,7 +1661,7 @@ func specMatch() vm.FunctionSpec {
 				return nil, errchain.NewErr(ctx.ScriptName(), param0.StartPos(),
 					fmt.Sprintf("expect StringLiteral, got %s", param0.NodeType))
 			}
-			re, err := regexp.Compile(param0.StringLiteral().Val)
+			re, err := _regexpCache.getOrCompile(param0.StringLiteral().Val)
 			if err != nil {
 				return nil, errchain.NewErr(ctx.ScriptName(), param0.StartPos(),
 					fmt.Sprintf("func match: regexp compile failed: %s", err.Error()))
@@ -2106,11 +2118,15 @@ func specJSON() vm.FunctionSpec {
 				ctx.RecordOutputKey(srcNorm)
 			}
 
+			var jpath *ast.Node
+			if deleteAfterExtract || compiled.gjsonPath == nil || !compiled.gjsonPath.ok {
+				jpath = normParams[1]
+			}
 			cd := &compiledVMJSONSite{
 				call:    compiled,
 				srcNorm: srcNorm,
 				dstNorm: dstNorm,
-				jpath:   normParams[1],
+				jpath:   jpath,
 			}
 			expr.PrivateData = cd
 			return cd, nil
@@ -2159,7 +2175,7 @@ func specJSON() vm.FunctionSpec {
 
 			pv, _ := v.HostPoint().(*ptinput.PointView)
 			if pv == nil || !pv.IsValidJSONCached(cont) {
-				if !safeJSONValid(cont) {
+				if !safeJSONValidPV(pv, cont) {
 					return 0, nil
 				}
 				if pv != nil {
@@ -2232,45 +2248,67 @@ func specGJSON() vm.FunctionSpec {
 				}
 			}
 
-			ctx.RecordInputKey(vmNormKey(srcKey))
-			if normParams[2] != nil && normParams[2].NodeType == ast.TypeStringLiteral {
-				ctx.RecordOutputKey(vmNormKey(normParams[2].StringLiteral().Val))
-			} else if normParams[2] == nil && normParams[1].NodeType == ast.TypeStringLiteral {
-				ctx.RecordOutputKey(vmNormKey(normParams[1].StringLiteral().Val))
-			}
-
+			srcNorm := vmNormKey(srcKey)
+			ctx.RecordInputKey(srcNorm)
 			cd := &compiledGJSONSite{
 				srcRawKey: srcKey,
+				srcNorm:   srcNorm,
 				pathIdx:   srcIdx[1],
 				keyIdx:    srcIdx[2],
+				srcSlot:   noFieldSlot,
+				dstSlot:   noFieldSlot,
+			}
+			if normParams[1].NodeType == ast.TypeStringLiteral {
+				lit := normParams[1].StringLiteral().Val
+				segs, escFlags, simple, noAmplify := ptinput.SplitSimpleGJSONPath(lit)
+				cd.hasStaticPath = true
+				cd.staticPath = lit
+				cd.staticParts = segs
+				cd.staticEsc = escFlags
+				cd.staticSimple = simple
+				cd.staticNoAmplify = noAmplify && len(lit) <= maxGJSONPathLen
+			}
+			if normParams[2] != nil && normParams[2].NodeType == ast.TypeStringLiteral {
+				cd.hasStaticDst = true
+				cd.dstNorm = vmNormKey(normParams[2].StringLiteral().Val)
+				ctx.RecordOutputKey(cd.dstNorm)
+			} else if normParams[2] == nil && cd.hasStaticPath {
+				cd.hasStaticDst = true
+				cd.dstNorm = vmNormKey(cd.staticPath)
+				ctx.RecordOutputKey(cd.dstNorm)
 			}
 			expr.PrivateData = cd
 			return cd, nil
 		},
 		Invoke: func(v *vm.VM, site *vm.CallSite, args []vm.Value, _ []vm.Value) (int, error) {
 			cd := site.ConstData.(*compiledGJSONSite)
-			pathVal := args[cd.pathIdx]
-			if pathVal.Kind != vm.KindString {
-				pos := site.Pos
-				if site.RawExpr != nil && cd.pathIdx < len(site.RawExpr.Param) {
-					pos = site.RawExpr.Param[cd.pathIdx].StartPos()
+			var pathStr string
+			if cd.hasStaticPath {
+				pathStr = cd.staticPath
+			} else {
+				pathVal := args[cd.pathIdx]
+				if pathVal.Kind != vm.KindString {
+					return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(cd.pathIdx), "param data type expect string")
 				}
-				return 0, errchain.NewErr(v.Program().Name, pos, "param data type expect string")
-			}
-			targetKey := pathVal.Str
-			if cd.keyIdx >= 0 {
-				keyVal := args[cd.keyIdx]
-				if keyVal.Kind != vm.KindString {
-					pos := site.Pos
-					if site.RawExpr != nil && cd.keyIdx < len(site.RawExpr.Param) {
-						pos = site.RawExpr.Param[cd.keyIdx].StartPos()
-					}
-					return 0, errchain.NewErr(v.Program().Name, pos, "param data type expect string")
-				}
-				targetKey = keyVal.Str
+				pathStr = pathVal.Str
 			}
 
-			cont, ok := vmResolveKeyConv2Str(v, cd.srcRawKey)
+			var dstNorm string
+			if cd.hasStaticDst {
+				dstNorm = cd.dstNorm
+			} else {
+				targetKey := pathStr
+				if cd.keyIdx >= 0 {
+					keyVal := args[cd.keyIdx]
+					if keyVal.Kind != vm.KindString {
+						return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(cd.keyIdx), "param data type expect string")
+					}
+					targetKey = keyVal.Str
+				}
+				dstNorm = vmNormKey(targetKey)
+			}
+
+			cont, ok := vmResolveSlotConv2Str(v, cd.srcRawKey, cd.boundSchema, cd.srcSlot)
 			if !ok {
 				return 0, nil
 			}
@@ -2292,12 +2330,28 @@ func specGJSON() vm.FunctionSpec {
 			} else {
 				depth, depthOK = jsonMaxDepth(cont, maxJSONNestingDepth)
 			}
-			if !depthOK || !validateGJSONPath(cont, depth, pathVal.Str) {
+			if !depthOK {
+				return 0, nil
+			}
+			if !cd.staticNoAmplify && !validateGJSONPath(cont, depth, pathStr) {
 				return 0, nil
 			}
 			var mv vm.Value
 			if pv != nil {
-				if raw, kind, found, supported := pv.JSONIndexLookup(cont, pathVal.Str); supported {
+				var (
+					raw       string
+					kind      ptinput.JSONValueKind
+					found     bool
+					supported bool
+				)
+				if cd.hasStaticPath {
+					if cd.staticSimple {
+						raw, kind, found, supported = pv.JSONIndexLookupSegments(cont, cd.staticParts, cd.staticEsc)
+					}
+				} else {
+					raw, kind, found, supported = pv.JSONIndexLookup(cont, pathStr)
+				}
+				if supported {
 					if !found || len(raw) > maxJSONInputBytes {
 						return 0, nil
 					}
@@ -2318,11 +2372,15 @@ func specGJSON() vm.FunctionSpec {
 					default: // JSONKindNull
 						return 0, nil
 					}
-					vmSetPointVal(v, vmNormKey(targetKey), mv, false, false)
+					if cd.hasStaticDst {
+						vmSetSlotVal(v, dstNorm, cd.boundSchema, cd.dstSlot, mv, false)
+					} else {
+						vmSetPointVal(v, dstNorm, mv, false, false)
+					}
 					return 0, nil
 				}
 			}
-			res := gjson.Get(cont, pathVal.Str)
+			res := gjson.Get(cont, pathStr)
 			if len(res.Raw) > maxJSONInputBytes {
 				return 0, nil
 			}
@@ -2336,7 +2394,11 @@ func specGJSON() vm.FunctionSpec {
 			default:
 				return 0, nil
 			}
-			vmSetPointVal(v, vmNormKey(targetKey), mv, false, false)
+			if cd.hasStaticDst {
+				vmSetSlotVal(v, dstNorm, cd.boundSchema, cd.dstSlot, mv, false)
+			} else {
+				vmSetPointVal(v, dstNorm, mv, false, false)
+			}
 			return 0, nil
 		},
 	}
@@ -2576,11 +2638,7 @@ func specGeoIP() vm.FunctionSpec {
 			if !cd.hasStaticPrefix && cd.prefixIdx >= 0 {
 				pv := args[cd.prefixIdx]
 				if pv.Kind != vm.KindString {
-					pos := site.Pos
-					if site.RawExpr != nil && cd.prefixIdx < len(site.RawExpr.Param) {
-						pos = site.RawExpr.Param[cd.prefixIdx].StartPos()
-					}
-					return 0, errchain.NewErr(v.Program().Name, pos, "param data type expect string")
+					return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(cd.prefixIdx), "param data type expect string")
 				}
 				prefix = pv.Str
 			}
@@ -2709,11 +2767,7 @@ func specUserAgent() vm.FunctionSpec {
 			if !cd.hasStaticPrefix && cd.prefixIdx >= 0 {
 				pv := args[cd.prefixIdx]
 				if pv.Kind != vm.KindString {
-					pos := site.Pos
-					if site.RawExpr != nil && cd.prefixIdx < len(site.RawExpr.Param) {
-						pos = site.RawExpr.Param[cd.prefixIdx].StartPos()
-					}
-					return 0, errchain.NewErr(v.Program().Name, pos, "param data type expect string")
+					return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(cd.prefixIdx), "param data type expect string")
 				}
 				prefix = pv.Str
 			}
@@ -2809,18 +2863,10 @@ func specPtKvsGet() vm.FunctionSpec {
 				slotPos[slot] = i
 			}
 			if slots[0].Kind != vm.KindString {
-				pos := site.Pos
-				if site.RawExpr != nil && slotPos[0] >= 0 && slotPos[0] < len(site.RawExpr.Param) {
-					pos = site.RawExpr.Param[slotPos[0]].StartPos()
-				}
-				return 0, errchain.NewErr(v.Program().Name, pos, "parameter name: type not match")
+				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[0]), "parameter name: type not match")
 			}
 			if slots[1].Kind != vm.KindBool {
-				pos := site.Pos
-				if site.RawExpr != nil && slotPos[1] >= 0 && slotPos[1] < len(site.RawExpr.Param) {
-					pos = site.RawExpr.Param[slotPos[1]].StartPos()
-				}
-				return 0, errchain.NewErr(v.Program().Name, pos, "parameter raw: type not match")
+				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[1]), "parameter raw: type not match")
 			}
 
 			normKey := vmNormKey(slots[0].Str)
@@ -2885,34 +2931,18 @@ func specPtKvsSet() vm.FunctionSpec {
 				slotPos[slot] = i
 			}
 			if slots[0].Kind != vm.KindString {
-				pos := site.Pos
-				if site.RawExpr != nil && slotPos[0] >= 0 && slotPos[0] < len(site.RawExpr.Param) {
-					pos = site.RawExpr.Param[slotPos[0]].StartPos()
-				}
-				return 0, errchain.NewErr(v.Program().Name, pos, "parameter name: type not match")
+				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[0]), "parameter name: type not match")
 			}
 			switch slots[1].Kind {
 			case vm.KindBool, vm.KindInt, vm.KindFloat, vm.KindString, vm.KindList, vm.KindMap, vm.KindNil, vm.KindUnbound:
 			default:
-				pos := site.Pos
-				if site.RawExpr != nil && slotPos[1] >= 0 && slotPos[1] < len(site.RawExpr.Param) {
-					pos = site.RawExpr.Param[slotPos[1]].StartPos()
-				}
-				return 0, errchain.NewErr(v.Program().Name, pos, "parameter value: type not match")
+				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[1]), "parameter value: type not match")
 			}
 			if slots[2].Kind != vm.KindBool {
-				pos := site.Pos
-				if site.RawExpr != nil && slotPos[2] >= 0 && slotPos[2] < len(site.RawExpr.Param) {
-					pos = site.RawExpr.Param[slotPos[2]].StartPos()
-				}
-				return 0, errchain.NewErr(v.Program().Name, pos, "parameter as_tag: type not match")
+				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[2]), "parameter as_tag: type not match")
 			}
 			if slots[3].Kind != vm.KindBool {
-				pos := site.Pos
-				if site.RawExpr != nil && slotPos[3] >= 0 && slotPos[3] < len(site.RawExpr.Param) {
-					pos = site.RawExpr.Param[slotPos[3]].StartPos()
-				}
-				return 0, errchain.NewErr(v.Program().Name, pos, "parameter raw: type not match")
+				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(slotPos[3]), "parameter raw: type not match")
 			}
 
 			// pt_kvs_set uses literal name (does NOT map "_" -> "message")!
@@ -2948,11 +2978,7 @@ func specPtKvsDel() vm.FunctionSpec {
 				v.SetLocal(site.ArgNames[0], args[0])
 			}
 			if args[0].Kind != vm.KindString {
-				pos := site.Pos
-				if site.RawExpr != nil && len(site.RawExpr.Param) > 0 {
-					pos = site.RawExpr.Param[0].StartPos()
-				}
-				return 0, errchain.NewErr(v.Program().Name, pos, "parameter name: type not match")
+				return 0, errchain.NewErr(v.Program().Name, site.ArgStartPos(0), "parameter name: type not match")
 			}
 			// pt_kvs_del maps "_" -> "message" (matching deletePtKey).
 			vmDeletePointKey(v, vmNormKey(args[0].Str))
