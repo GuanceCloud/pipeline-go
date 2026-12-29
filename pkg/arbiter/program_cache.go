@@ -40,15 +40,31 @@ type inflightCompile struct {
 	err    error
 }
 
+// ProgramCacheStats summarizes bounded ProgramCache occupancy and cumulative
+// hit/miss/eviction counters.
+type ProgramCacheStats struct {
+	Capacity      int
+	Len           int
+	Hits          uint64
+	Misses        uint64
+	Evictions     uint64
+	CompileErrors uint64
+	Inflight      int
+}
+
 // ProgramCache is a bounded, thread-safe LRU cache for compiled Arbiter scripts
 // with per-key singleflight coalescing for cold compilations.
 type ProgramCache struct {
-	mu         sync.Mutex
-	capacity   int
-	generation uint64
-	items      map[programCacheKey]*list.Element
-	order      *list.List
-	inflight   map[programCacheKey]*inflightCompile
+	mu            sync.Mutex
+	capacity      int
+	generation    uint64
+	hits          uint64
+	misses        uint64
+	evictions     uint64
+	compileErrors uint64
+	items         map[programCacheKey]*list.Element
+	order         *list.List
+	inflight      map[programCacheKey]*inflightCompile
 }
 
 // DefaultProgramCache is used by arbiter.Run unless overridden via WithProgramCache.
@@ -131,11 +147,13 @@ func (c *ProgramCache) getOrCompile(name, script string, fns map[string]*runtime
 
 	c.mu.Lock()
 	if elem, ok := c.items[key]; ok {
+		c.hits++
 		c.order.MoveToFront(elem)
 		compiled := elem.Value.(*programCacheEntry).script
 		c.mu.Unlock()
 		return compiled, nil
 	}
+	c.misses++
 	if c.inflight == nil {
 		c.inflight = make(map[programCacheKey]*inflightCompile)
 	}
@@ -160,6 +178,7 @@ func (c *ProgramCache) getOrCompile(name, script string, fns map[string]*runtime
 		if !done {
 			r := recover()
 			c.mu.Lock()
+			c.compileErrors++
 			if c.inflight[key] == call {
 				delete(c.inflight, key)
 			}
@@ -184,6 +203,9 @@ func (c *ProgramCache) getOrCompile(name, script string, fns map[string]*runtime
 	if c.inflight[key] == call {
 		delete(c.inflight, key)
 	}
+	if err != nil {
+		c.compileErrors++
+	}
 	if err == nil && c.generation == gen {
 		if elem, ok := c.items[key]; ok {
 			c.order.MoveToFront(elem)
@@ -193,6 +215,7 @@ func (c *ProgramCache) getOrCompile(name, script string, fns map[string]*runtime
 				if back := c.order.Back(); back != nil {
 					c.order.Remove(back)
 					delete(c.items, back.Value.(*programCacheEntry).key)
+					c.evictions++
 				}
 			}
 			elem := c.order.PushFront(&programCacheEntry{key: key, script: compiled})
@@ -216,6 +239,24 @@ func (c *ProgramCache) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.items)
+}
+
+// Stats returns a point-in-time snapshot of cache occupancy and counters.
+func (c *ProgramCache) Stats() ProgramCacheStats {
+	if c == nil {
+		return ProgramCacheStats{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return ProgramCacheStats{
+		Capacity:      c.capacity,
+		Len:           len(c.items),
+		Hits:          c.hits,
+		Misses:        c.misses,
+		Evictions:     c.evictions,
+		CompileErrors: c.compileErrors,
+		Inflight:      len(c.inflight),
+	}
 }
 
 // Clear removes all cached programs.

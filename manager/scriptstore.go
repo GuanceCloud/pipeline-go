@@ -112,6 +112,9 @@ func (store *ScriptStore) publishIndexLocked() {
 func (store *ScriptStore) SetDefaultScript(name string) {
 	store.indexLock.Lock()
 	defer store.indexLock.Unlock()
+	if store.defultScript == name && store.indexSnap.Load() != nil {
+		return
+	}
 	store.defultScript = name
 	store.publishIndexLocked()
 }
@@ -202,6 +205,23 @@ func (store *ScriptStore) Count() int {
 		len(store.storage.scripts[constants.NSConfd]) +
 		len(store.storage.scripts[constants.NSGitRepo]) +
 		len(store.storage.scripts[constants.NSDefault])
+}
+
+// VisibleCount returns the number of active scripts visible in the resolved
+// index snapshot (after namespace precedence), lock-free.
+func (store *ScriptStore) VisibleCount() int {
+	if snap := store.indexSnap.Load(); snap != nil {
+		return len(snap.scripts)
+	}
+	store.indexLock.RLock()
+	defer store.indexLock.RUnlock()
+	return len(store.index)
+}
+
+// HasScripts reports whether the resolved index snapshot contains at least
+// one active script, lock-free.
+func (store *ScriptStore) HasScripts() bool {
+	return store.VisibleCount() > 0
 }
 
 func (store *ScriptStore) GetWithNs(name, ns string) (*platypus.PlScript, bool) {
@@ -384,6 +404,9 @@ func (store *ScriptStore) UpdateScriptsWithNS(ns string,
 
 		if _, ok := store.storage.scripts[ns]; !ok {
 			store.storage.scripts[ns] = map[string]*platypus.PlScript{}
+		}
+		if len(namedScript) == 0 && len(store.storage.scripts[ns]) == 0 && store.indexSnap.Load() != nil {
+			return
 		}
 
 		var retScripts map[string]*platypus.PlScript

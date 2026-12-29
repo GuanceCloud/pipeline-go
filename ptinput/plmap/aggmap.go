@@ -65,6 +65,7 @@ type AggBuckets struct {
 	maxBuckets     int
 	maxTagGroups   int
 	maxCardinality int
+	closed         bool
 
 	sync.RWMutex
 }
@@ -107,6 +108,10 @@ func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time
 	count int, keepValue bool, constTags map[string]string,
 ) {
 	a.RLock()
+	if a.closed {
+		a.RUnlock()
+		return
+	}
 	var buk *bucket
 	if catBuk, ok := a.data[cat]; ok {
 		buk = catBuk[name]
@@ -122,6 +127,10 @@ func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time
 	}
 
 	a.Lock()
+	if a.closed {
+		a.Unlock()
+		return
+	}
 	if a.data == nil {
 		a.data = map[point.Category]map[string]*bucket{}
 	}
@@ -167,8 +176,11 @@ func (a *AggBuckets) SetUploadFunc(fn UploadFunc) {
 	a.uploadDataFn = fn
 }
 
-func (a *AggBuckets) StopAllBukScanner() {
+func (a *AggBuckets) stopAllBuckets(markClosed bool) {
 	a.Lock()
+	if markClosed {
+		a.closed = true
+	}
 	var buckets []*bucket
 	for _, catBuk := range a.data {
 		for name, b := range catBuk {
@@ -181,6 +193,16 @@ func (a *AggBuckets) StopAllBukScanner() {
 	for _, b := range buckets {
 		b.stopScan()
 	}
+}
+
+func (a *AggBuckets) StopAllBukScanner() {
+	a.stopAllBuckets(false)
+}
+
+// Close permanently retires this AggBuckets instance, stopping all active
+// bucket scanners and rejecting any subsequent CreateBucket calls.
+func (a *AggBuckets) Close() {
+	a.stopAllBuckets(true)
 }
 
 func (a *AggBuckets) GetBucket(cat point.Category, name string) (*bucket, bool) {

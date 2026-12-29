@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +34,10 @@ import (
 	"github.com/GuanceCloud/pipeline-go/ptinput/refertable"
 	"github.com/GuanceCloud/pipeline-go/stats"
 )
+
+// ErrScriptRetired is returned when Run or RunWithRuntimeOpts is invoked on a
+// PlScript whose Cleanup() has already drained all active references.
+var ErrScriptRetired = errors.New("pipeline script retired")
 
 type Opt struct {
 	Meta      map[string]string
@@ -448,6 +453,83 @@ func (script *PlScript) Engine() *plruntime.Script {
 	return script.ensureLegacyProc()
 }
 
+// HasLegacyEngine reports whether the Legacy AST engine is currently
+// materialized on this script without triggering lazy materialization.
+func (script *PlScript) HasLegacyEngine() bool {
+	return script != nil && script.proc.Load() != nil
+}
+
+// RefScriptNames returns the sorted, deduplicated names of sibling scripts
+// referenced by this script (via use() or create_point(..., after_use=...))
+// without materializing the lazy Legacy AST.
+func (script *PlScript) RefScriptNames() []string {
+	if script == nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	if len(script.refScripts) > 0 {
+		for name := range script.refScripts {
+			if name != "" {
+				seen[name] = struct{}{}
+			}
+		}
+	} else if script.vmProg != nil {
+		for _, name := range collectScriptRefNames(script.vmProg) {
+			if name != "" && name != script.name {
+				seen[name] = struct{}{}
+			}
+		}
+	} else if proc := script.proc.Load(); proc != nil {
+		for _, call := range proc.CallRef {
+			if call == nil {
+				continue
+			}
+			if target, ok := call.PrivateData.(*plruntime.Script); ok && target != nil && target.Name != "" {
+				seen[target.Name] = struct{}{}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// RelinkUnpublishedRef updates a dependency reference on an unpublished
+// candidate script so lazy Engine() materialization links to target instead of
+// a discarded duplicate. If Legacy AST is already materialized on script, its
+// matching CallRef entries are relinked as well. Callers must only invoke this
+// before publishing script to concurrent readers.
+func (script *PlScript) RelinkUnpublishedRef(name string, target *PlScript) {
+	if script == nil || target == nil || name == "" {
+		return
+	}
+	if script.refScripts != nil {
+		if _, ok := script.refScripts[name]; ok {
+			script.refScripts[name] = target
+		}
+	}
+	if proc := script.proc.Load(); proc != nil {
+		targetProc := target.Engine()
+		if targetProc == nil {
+			return
+		}
+		for _, call := range proc.CallRef {
+			if call == nil {
+				continue
+			}
+			if cur, ok := call.PrivateData.(*plruntime.Script); ok && cur != nil && cur.Name == name {
+				call.PrivateData = targetProc
+			}
+		}
+	}
+}
+
 // VMProgram returns the compiled Register Bytecode VM program, if available.
 func (script *PlScript) VMProgram() *vm.Program {
 	return script.vmProg
@@ -489,9 +571,10 @@ func (script *PlScript) RunWithRuntimeOpts(
 		return fmt.Errorf("no data")
 	}
 
-	if script.enterRun() {
-		defer script.leaveRun()
+	if !script.enterRun() {
+		return ErrScriptRetired
 	}
+	defer script.leaveRun()
 
 	plpt.SetAggBuckets(script.opt.Bucket)
 	plpt.SetCache(script.opt.Cache)
@@ -838,9 +921,13 @@ func (script *PlScript) RunBatchWithEnv(
 		return res
 	}
 
-	if script.enterRun() {
-		defer script.leaveRun()
+	if !script.enterRun() {
+		res.Processed = len(pts)
+		res.Errors = len(pts)
+		res.Kept = append(res.Kept, pts...)
+		return res
 	}
+	defer script.leaveRun()
 
 	if (script.backend == lang.BackendLegacy && proc != nil) || script.vmProg == nil {
 		return script.runBatchLegacy(pts, signal, opt, env, startTime, res)
@@ -1314,7 +1401,7 @@ func (script *PlScript) Cleanup() {
 func (script *PlScript) doCleanup() {
 	script.cleanupOnce.Do(func() {
 		if script.opt.Bucket != nil && script.ownsBucket {
-			script.opt.Bucket.StopAllBukScanner()
+			script.opt.Bucket.Close()
 		}
 		if script.opt.Cache != nil {
 			script.opt.Cache.Stop()
