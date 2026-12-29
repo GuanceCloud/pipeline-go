@@ -122,13 +122,19 @@ func isPureASCIIRunes(rs []rune) bool {
 	return true
 }
 
-func hasRuneError(rs []rune) bool {
+// byteSafeLiteral reports whether every rune in rs can be safely matched via
+// UTF-8 byte operations without diverging from Go regexp's rune-level semantics:
+//   - U+FFFD matches invalid UTF-8 bytes via DecodeRuneInString, which byte-level
+//     string searches do not match.
+//   - Escaped surrogates (0xD800..0xDFFF) become U+FFFD under string(rs), which
+//     would cause false positives on inputs containing U+FFFD.
+func byteSafeLiteral(rs []rune) bool {
 	for _, r := range rs {
-		if r == utf8.RuneError {
-			return true
+		if r == utf8.RuneError || !utf8.ValidRune(r) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func toLowerASCII(s string) (lower string, hasUnicodeFold bool) {
@@ -165,6 +171,10 @@ const (
 	matchLitExact
 	matchLitExactFoldASCII
 	matchLitPrefixFoldASCII
+	matchLinePrefix
+	matchLinePrefixFoldASCII
+	matchClassASCII
+	matchClassIncludingHigh
 	matchAltExact
 	matchAltPrefix
 	matchAltExactFoldASCII
@@ -193,7 +203,7 @@ type Matcher struct {
 	hasUnicodeFold bool
 
 	fixedSteps []asciiBitmap
-	tailMask   asciiBitmap
+	classMask  asciiBitmap
 	hasTail    bool
 	tailMin    int
 }
@@ -213,7 +223,13 @@ func NewMatcher(pattern string, re *regexp.Regexp) *Matcher {
 		return m
 	}
 
+	if m.tryCompileSingleCharClass(root) {
+		return m
+	}
 	if m.tryCompileLiteral(root) {
+		return m
+	}
+	if m.tryCompileLinePrefixLiteral(root) {
 		return m
 	}
 	if m.tryCompileAnchoredAlternation(root) {
@@ -251,6 +267,24 @@ func (m *Matcher) MatchString(s string) bool {
 		return matchExactFoldASCII(s, m.lit, m.hasUnicodeFold, m.re)
 	case matchLitPrefixFoldASCII:
 		return matchPrefixFoldASCII(s, m.lit, m.hasUnicodeFold, m.re)
+	case matchLinePrefix:
+		return strings.HasPrefix(s, m.lit) || strings.Contains(s, m.prefix)
+	case matchLinePrefixFoldASCII:
+		return m.matchLinePrefixFoldASCIIStr(s)
+	case matchClassASCII:
+		for i := 0; i < len(s); i++ {
+			if m.classMask.has(s[i]) {
+				return true
+			}
+		}
+		return false
+	case matchClassIncludingHigh:
+		for i := 0; i < len(s); i++ {
+			if s[i] >= utf8.RuneSelf || m.classMask.has(s[i]) {
+				return true
+			}
+		}
+		return false
 	case matchAltExact:
 		return m.matchAltExactStr(s)
 	case matchAltPrefix:
@@ -316,6 +350,54 @@ func matchPrefixFoldASCII(s, lowerLit string, hasUnicodeFold bool, fallback *reg
 		}
 	}
 	return true
+}
+
+type foldPrefixOutcome uint8
+
+const (
+	foldMismatch foldPrefixOutcome = iota
+	foldMatch
+	foldNeedFallback
+)
+
+func comparePrefixFoldASCII(s, lowerLit string, hasUnicodeFold bool) foldPrefixOutcome {
+	if len(s) < len(lowerLit) {
+		return foldMismatch
+	}
+	for i := 0; i < len(lowerLit); i++ {
+		ch := s[i]
+		if ch >= utf8.RuneSelf {
+			if hasUnicodeFold {
+				return foldNeedFallback
+			}
+			return foldMismatch
+		}
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		if ch != lowerLit[i] {
+			return foldMismatch
+		}
+	}
+	return foldMatch
+}
+
+func (m *Matcher) matchLinePrefixFoldASCIIStr(s string) bool {
+	for {
+		switch comparePrefixFoldASCII(s, m.lit, m.hasUnicodeFold) {
+		case foldMatch:
+			return true
+		case foldNeedFallback:
+			// Fallback at most once on the remaining line-start suffix to
+			// guarantee O(len(s)) worst-case time on repeated non-ASCII lines.
+			return m.re.MatchString(s)
+		}
+		nl := strings.IndexByte(s, '\n')
+		if nl < 0 {
+			return false
+		}
+		s = s[nl+1:]
+	}
 }
 
 func (m *Matcher) matchAltExactStr(s string) bool {
@@ -476,7 +558,7 @@ func (m *Matcher) matchASCIIClassSeqStr(s string) bool {
 	}
 	if m.hasTail {
 		for i := fixedLen; i < len(s); i++ {
-			if !m.tailMask.has(s[i]) {
+			if !m.classMask.has(s[i]) {
 				return false
 			}
 		}
@@ -498,6 +580,23 @@ func flattenConcat(re *syntax.Regexp) []*syntax.Regexp {
 		out = append(out, flattenConcat(sub)...)
 	}
 	return out
+}
+
+func (m *Matcher) tryCompileSingleCharClass(root *syntax.Regexp) bool {
+	if root.Op != syntax.OpCharClass {
+		return false
+	}
+	bm, mode, ok := asciiClassView(root.Rune)
+	if !ok || mode == nonASCIIMixed {
+		return false
+	}
+	m.classMask = bm
+	if mode == nonASCIIAll {
+		m.kind = matchClassIncludingHigh
+	} else {
+		m.kind = matchClassASCII
+	}
+	return true
 }
 
 func (m *Matcher) tryCompileLiteral(root *syntax.Regexp) bool {
@@ -531,9 +630,7 @@ func (m *Matcher) tryCompileLiteral(root *syntax.Regexp) bool {
 		if fold && !isPureASCIIRunes(p.Rune) {
 			return false
 		}
-		if hasRuneError(p.Rune) {
-			// U+FFFD in a regex literal matches invalid UTF-8 bytes via DecodeRuneInString,
-			// which byte-level string operations do not match.
+		if !byteSafeLiteral(p.Rune) {
 			return false
 		}
 		b.WriteString(string(p.Rune))
@@ -574,6 +671,56 @@ func (m *Matcher) tryCompileLiteral(root *syntax.Regexp) bool {
 	default:
 		return false
 	}
+}
+
+// tryCompileLinePrefixLiteral specializes strictly (?m)^lit (OpBeginLine
+// followed only by uniform-fold OpLiteral nodes, with no end anchor).
+func (m *Matcher) tryCompileLinePrefixLiteral(root *syntax.Regexp) bool {
+	parts := flattenConcat(root)
+	if len(parts) < 2 || parts[0].Op != syntax.OpBeginLine {
+		return false
+	}
+	parts = parts[1:]
+
+	fold := parts[0].Flags&syntax.FoldCase != 0
+	var b strings.Builder
+	for _, p := range parts {
+		if p.Op != syntax.OpLiteral {
+			return false
+		}
+		if (p.Flags&syntax.FoldCase != 0) != fold {
+			return false
+		}
+		if fold && !isPureASCIIRunes(p.Rune) {
+			return false
+		}
+		if !byteSafeLiteral(p.Rune) {
+			return false
+		}
+		b.WriteString(string(p.Rune))
+	}
+	lit := b.String()
+	if lit == "" {
+		return false
+	}
+
+	if !fold {
+		// Precompute "\n"+lit once and share backing storage with m.lit.
+		m.prefix = "\n" + lit
+		m.lit = m.prefix[1:]
+		m.kind = matchLinePrefix
+		return true
+	}
+	// Exclude embedded LF from folded line-prefix specialization to avoid
+	// repeated overlapping prefix scans across lines.
+	if strings.IndexByte(lit, '\n') >= 0 {
+		return false
+	}
+	lower, hasUniFold := toLowerASCII(lit)
+	m.lit = lower
+	m.hasUnicodeFold = hasUniFold
+	m.kind = matchLinePrefixFoldASCII
+	return true
 }
 
 func (m *Matcher) tryCompileAnchoredAlternation(root *syntax.Regexp) bool {
@@ -628,7 +775,7 @@ func (m *Matcher) tryCompileAnchoredAlternation(root *syntax.Regexp) bool {
 			if fold && !isPureASCIIRunes(n.Rune) {
 				return "", false
 			}
-			if hasRuneError(n.Rune) {
+			if !byteSafeLiteral(n.Rune) {
 				return "", false
 			}
 			b.WriteString(string(n.Rune))
@@ -761,7 +908,7 @@ func (m *Matcher) tryCompileASCIIClassSeq(root *syntax.Regexp) bool {
 	m.kind = matchASCIIClassSeq
 	m.fixedSteps = fixed
 	m.hasTail = hasTail
-	m.tailMask = tailMask
+	m.classMask = tailMask
 	m.tailMin = tailMin
 	return true
 }
@@ -823,7 +970,7 @@ func analyzeLiteralReplaceFast(pattern string) replaceFastSpec {
 
 	var b strings.Builder
 	for _, p := range parts {
-		if p.Op != syntax.OpLiteral || p.Flags&syntax.FoldCase != 0 || hasRuneError(p.Rune) {
+		if p.Op != syntax.OpLiteral || p.Flags&syntax.FoldCase != 0 || !byteSafeLiteral(p.Rune) {
 			return replaceFastSpec{}
 		}
 		b.WriteString(string(p.Rune))
