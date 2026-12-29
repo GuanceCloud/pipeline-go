@@ -114,6 +114,24 @@ func (m *Manager) ScriptCount(category point.Category) int {
 	return 0
 }
 
+// VisibleScriptCount returns the number of active scripts visible in the
+// resolved index for category, lock-free.
+func (m *Manager) VisibleScriptCount(category point.Category) int {
+	if v, ok := m.whichStore(category); ok {
+		return v.VisibleCount()
+	}
+	return 0
+}
+
+// HasScripts reports whether category has at least one active visible script,
+// lock-free.
+func (m *Manager) HasScripts(category point.Category) bool {
+	if v, ok := m.whichStore(category); ok {
+		return v.HasScripts()
+	}
+	return false
+}
+
 func (m *Manager) LoadScriptsFromWorkspace(ns, plPath string, tags map[string]string) {
 	if plPath == "" {
 		return
