@@ -176,13 +176,7 @@ type compiledCoverSite struct {
 }
 
 func vmArgPos(site *vm.CallSite, idx int) token.LnColPos {
-	if site != nil && site.RawExpr != nil && idx >= 0 && idx < len(site.RawExpr.Param) && site.RawExpr.Param[idx] != nil {
-		return site.RawExpr.Param[idx].StartPos()
-	}
-	if site != nil {
-		return site.Pos
-	}
-	return token.LnColPos{}
+	return site.ArgStartPos(idx)
 }
 
 func vmValueToConvInt64(v *vm.VM, val vm.Value) int64 {

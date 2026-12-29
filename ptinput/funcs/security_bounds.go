@@ -20,6 +20,7 @@ import (
 	"unsafe"
 
 	"github.com/GuanceCloud/pipeline-go/internal/grokpatterns"
+	"github.com/GuanceCloud/pipeline-go/ptinput"
 	"github.com/mssola/user_agent"
 	"github.com/tidwall/gjson"
 )
@@ -65,24 +66,31 @@ const (
 // container nesting ({ and [ outside string literals) never exceeds maxDepth,
 // returning the observed maximum depth and whether the input is within bounds.
 // This prevents fatal stack overflows in recursive validators/parsers (such as
-// tidwall/gjson.Valid and goccy/go-json) on deeply nested inputs.
+// tidwall/gjson.Valid and encoding/json) on deeply nested inputs.
 func jsonMaxDepth(s string, maxDepth int) (int, bool) {
 	depth := 0
 	maxSeen := 0
-	inStr := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if inStr {
-			if c == '\\' {
-				i++
-			} else if c == '"' {
-				inStr = false
-			}
-			continue
-		}
-		switch c {
+	n := len(s)
+	for i := 0; i < n; i++ {
+		switch s[i] {
 		case '"':
-			inStr = true
+			j := i + 1
+			for {
+				off := strings.IndexByte(s[j:], '"')
+				if off < 0 {
+					return maxSeen, true
+				}
+				q := j + off
+				bs := 0
+				for k := q - 1; k >= j && s[k] == '\\'; k-- {
+					bs++
+				}
+				if bs&1 == 0 {
+					i = q
+					break
+				}
+				j = q + 1
+			}
 		case '{', '[':
 			depth++
 			if depth > maxDepth {
@@ -460,6 +468,28 @@ func validateGJSONPath(cont string, jsonDepth int, jpath string) bool {
 // so deeply nested inputs cannot trigger an unrecoverable stack overflow.
 func safeJSONValid(s string) bool {
 	if len(s) > maxJSONInputBytes || !checkJSONDepth(s, maxJSONNestingDepth) {
+		return false
+	}
+	return gjson.Valid(s)
+}
+
+// safeJSONValidPV behaves identically to safeJSONValid while sharing the
+// per-point memoized jsonMaxDepth result on pv across valid_json/json/gjson.
+func safeJSONValidPV(pv *ptinput.PointView, s string) bool {
+	if len(s) > maxJSONInputBytes {
+		return false
+	}
+	if pv != nil {
+		_, depthOK, hit := pv.CachedJSONDepth(s)
+		if !hit {
+			depth, ok := jsonMaxDepth(s, maxJSONNestingDepth)
+			pv.CacheJSONDepth(s, depth, ok)
+			depthOK = ok
+		}
+		if !depthOK {
+			return false
+		}
+	} else if !checkJSONDepth(s, maxJSONNestingDepth) {
 		return false
 	}
 	return gjson.Valid(s)

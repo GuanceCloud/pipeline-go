@@ -45,7 +45,7 @@ func ReplaceChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlErro
 			funcExpr.Param[1].NodeType), funcExpr.Param[1].StartPos())
 	}
 
-	reg, err := regexp.Compile(pattern)
+	reg, err := _regexpCache.getOrCompile(pattern)
 	if err != nil {
 		return runtime.NewRunError(ctx, fmt.Sprintf("regular expression %s parse err: %s",
 			reflect.TypeOf(funcExpr.Param[1]).String(), err.Error()), funcExpr.Param[1].StartPos())
