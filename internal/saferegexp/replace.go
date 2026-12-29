@@ -58,6 +58,7 @@ type Replacer struct {
 	literalRepl string
 	emptyRepl   string
 	tmpl        parsedTemplate
+	fast        replaceFastSpec
 	maxRefCount int
 	isLiteral   bool
 	anchored    bool
@@ -73,6 +74,7 @@ func NewReplacer(re *regexp.Regexp, repl string) *Replacer {
 			re:          re,
 			repl:        repl,
 			literalRepl: repl,
+			fast:        analyzeLiteralReplaceFast(re.String()),
 			isLiteral:   true,
 		}
 	}
@@ -84,6 +86,7 @@ func NewReplacer(re *regexp.Regexp, repl string) *Replacer {
 			repl:        repl,
 			literalRepl: tmpl.concatLiterals(),
 			tmpl:        tmpl,
+			fast:        analyzeLiteralReplaceFast(re.String()),
 			isLiteral:   true,
 		}
 	}
@@ -118,6 +121,48 @@ func (r *Replacer) ReplaceAllString(src string, maxBytes int) (string, bool) {
 	}
 
 	if r.isLiteral {
+		switch r.fast.kind {
+		case replaceFastASCIIClass:
+			if out, ok, handled := replaceASCIIClass(src, r.fast.asciiMask, r.fast.nonASCII, r.literalRepl, maxBytes); handled {
+				return out, ok
+			}
+		case replaceFastPrefixLiteral:
+			if !strings.HasPrefix(src, r.fast.lit) {
+				if len(src) > maxBytes {
+					return "", false
+				}
+				return src, true
+			}
+			outLen := len(src) - len(r.fast.lit) + len(r.literalRepl)
+			if outLen > maxBytes {
+				return "", false
+			}
+			if r.literalRepl == "" {
+				return src[len(r.fast.lit):], true
+			}
+			return r.literalRepl + src[len(r.fast.lit):], true
+		case replaceFastLiteral:
+			if !strings.Contains(src, r.fast.lit) {
+				if len(src) > maxBytes {
+					return "", false
+				}
+				return src, true
+			}
+			if !withinOutputBound(len(src), len(r.literalRepl), 0, maxBytes) {
+				n := strings.Count(src, r.fast.lit)
+				delta := len(r.literalRepl) - len(r.fast.lit)
+				if delta > 0 {
+					if len(src) > maxBytes || n > (maxBytes-len(src))/delta {
+						return "", false
+					}
+				}
+				if len(src)+n*delta > maxBytes {
+					return "", false
+				}
+			}
+			return strings.ReplaceAll(src, r.fast.lit, r.literalRepl), true
+		}
+
 		if withinOutputBound(len(src), len(r.literalRepl), 0, maxBytes) {
 			if !r.re.MatchString(src) {
 				return src, true

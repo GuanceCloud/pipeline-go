@@ -142,7 +142,26 @@ type slotCell struct {
 	flags  uint8        // 1B  — cellFlagIsTag | cellFlagLoaded | cellFlagHasVMVal
 }
 
-const maxPooledViewSlots = 1024
+const (
+	maxPooledViewSlots    = 1024
+	maxPooledDynIdx       = 512
+	maxPooledKeyBuf       = 512
+	dynIdxMapThreshold    = 8
+	baseKVMapThreshold    = 16
+	maxDynSlabStringBytes = 256
+)
+
+// dynCell buffers mutations to non-schema (dynamic) keys until Commit,
+// eliminating O(N^2) linear KVs scans and per-delete compactions.
+type dynCell struct {
+	key    string
+	vmVal  vm.Value
+	val    any
+	kvIdx1 uint32 // 1-based index into pt.KVs() if originally present (0 if newly added)
+	dtype  uint8
+	state  slotState // slotDirty or slotDeleted
+	flags  uint8     // cellFlagIsTag | cellFlagLoaded | cellFlagHasVMVal
+}
 
 // pointViewSlotInput adapts *PointView to vm.SlotInput without altering the
 // existing PointView.GetSlot(FieldSlot) signature or allocating per execution.
@@ -164,10 +183,15 @@ type PointView struct {
 	category point.Category
 	schema   *FieldSchema
 
-	cells     []slotCell
-	dirtyList []FieldSlot
-	remapIdx  []uint32
-	dropped   bool
+	cells       []slotCell
+	dirtyList   []FieldSlot
+	dynCells    []dynCell
+	dynIdx      map[string]int
+	baseKVIdx   map[string]int
+	baseKVBuilt bool
+	keyBuf      []vm.Value
+	remapIdx    []uint32
+	dropped     bool
 	timeSet   bool
 	timeNano  int64
 
@@ -225,6 +249,15 @@ func (pv *PointView) Reset() {
 		clear(pv.cells)
 		pv.cells = pv.cells[:0]
 		pv.dirtyList = pv.dirtyList[:0]
+	}
+	pv.resetDynState(true)
+	if len(pv.keyBuf) > 0 {
+		clear(pv.keyBuf)
+		if cap(pv.keyBuf) > maxPooledKeyBuf {
+			pv.keyBuf = nil
+		} else {
+			pv.keyBuf = pv.keyBuf[:0]
+		}
 	}
 	if cap(pv.remapIdx) > maxPooledViewSlots {
 		pv.remapIdx = nil
@@ -468,6 +501,7 @@ func (pv *PointView) bindPoint(pt *point.Point, cat point.Category, schema *Fiel
 		pv.jsonIdx.Reset()
 	}
 	pv.dirtyList = pv.dirtyList[:0]
+	pv.resetDynState(false)
 	pv.slotAdapter.pv = pv
 
 	n := schema.Len()
@@ -733,8 +767,101 @@ func (pv *PointView) DeleteSlot(slot FieldSlot) {
 	c.state = slotDeleted
 }
 
+func (pv *PointView) resetDynState(checkCap bool) {
+	if len(pv.dynCells) > 0 {
+		clear(pv.dynCells)
+		if checkCap && cap(pv.dynCells) > maxPooledDynIdx {
+			pv.dynCells = nil
+		} else {
+			pv.dynCells = pv.dynCells[:0]
+		}
+	} else if checkCap && cap(pv.dynCells) > maxPooledDynIdx {
+		pv.dynCells = nil
+	}
+	if pv.dynIdx != nil {
+		if checkCap && len(pv.dynIdx) > maxPooledDynIdx {
+			pv.dynIdx = nil
+		} else if len(pv.dynIdx) > 0 {
+			clear(pv.dynIdx)
+		}
+	}
+	if pv.baseKVBuilt {
+		if checkCap && len(pv.baseKVIdx) > maxPooledDynIdx {
+			pv.baseKVIdx = nil
+		} else if len(pv.baseKVIdx) > 0 {
+			clear(pv.baseKVIdx)
+		}
+		pv.baseKVBuilt = false
+	}
+}
+
+func (pv *PointView) lookupDyn(key string) (int, bool) {
+	n := len(pv.dynCells)
+	if n == 0 {
+		return -1, false
+	}
+	if len(pv.dynIdx) > 0 {
+		idx, ok := pv.dynIdx[key]
+		return idx, ok
+	}
+	for i := 0; i < n; i++ {
+		if pv.dynCells[i].key == key {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func (pv *PointView) appendDynCell(dc dynCell) int {
+	idx := len(pv.dynCells)
+	pv.dynCells = append(pv.dynCells, dc)
+	if len(pv.dynIdx) > 0 {
+		pv.dynIdx[dc.key] = idx
+	} else if len(pv.dynCells) > dynIdxMapThreshold {
+		if pv.dynIdx == nil {
+			pv.dynIdx = make(map[string]int, len(pv.dynCells)*2)
+		}
+		for i := range pv.dynCells {
+			pv.dynIdx[pv.dynCells[i].key] = i
+		}
+	}
+	return idx
+}
+
+func (pv *PointView) lookupBaseKV(key string) int {
+	if pv.pt == nil {
+		return -1
+	}
+	kvs := pv.pt.KVs()
+	if len(kvs) <= baseKVMapThreshold && !pv.baseKVBuilt {
+		for i, kv := range kvs {
+			if kv != nil && kv.Key == key {
+				return i
+			}
+		}
+		return -1
+	}
+	if !pv.baseKVBuilt {
+		if pv.baseKVIdx == nil {
+			pv.baseKVIdx = make(map[string]int, len(kvs))
+		}
+		for i, kv := range kvs {
+			if kv != nil {
+				if _, exists := pv.baseKVIdx[kv.Key]; !exists {
+					pv.baseKVIdx[kv.Key] = i
+				}
+			}
+		}
+		pv.baseKVBuilt = true
+	}
+	if idx, ok := pv.baseKVIdx[key]; ok {
+		return idx
+	}
+	return -1
+}
+
 // GetVMValue reads key into a zero-boxing vm.Value using O(1) slot lookup
-// when key is in schema, falling back to underlying pt.KVs() for dynamic keys.
+// when key is in schema, or buffered O(1) dynamic cells / base KVs for dynamic keys.
 func (pv *PointView) GetVMValue(key string) (vm.Value, bool) {
 	if slot, ok := pv.schema.Lookup(key); ok {
 		return pv.GetSlotValue(slot)
@@ -742,15 +869,29 @@ func (pv *PointView) GetVMValue(key string) (vm.Value, bool) {
 	if pv.pt == nil {
 		return vm.Value{}, false
 	}
-	kv := pv.pt.KVs().Get(key)
-	if kv == nil {
-		return vm.Value{}, false
+	if idx, ok := pv.lookupDyn(key); ok {
+		dc := &pv.dynCells[idx]
+		if dc.state == slotDeleted {
+			return vm.Value{}, false
+		}
+		if dc.flags&cellFlagHasVMVal != 0 {
+			return dc.vmVal, true
+		}
+		if dc.flags&cellFlagLoaded != 0 {
+			dc.vmVal = anyToScalarVMValue(dc.val, ast.DType(dc.dtype))
+			dc.flags |= cellFlagHasVMVal
+			return dc.vmVal, true
+		}
+		return vm.NilValue(), true
 	}
-	return kvToVMValue(kv), true
+	if baseIdx := pv.lookupBaseKV(key); baseIdx >= 0 {
+		return kvToVMValue(pv.pt.KVs()[baseIdx]), true
+	}
+	return vm.Value{}, false
 }
 
 // SetVMValue writes a scalar vm.Value for key using O(1) slot access when key
-// is in schema, or updating underlying pt.KVs() directly for dynamic keys.
+// is in schema, or buffered O(1) dynamic cells flushed on Commit.
 func (pv *PointView) SetVMValue(key string, val vm.Value, asTag bool) bool {
 	if slot, ok := pv.schema.Lookup(key); ok {
 		pv.SetSlotValue(slot, val, asTag)
@@ -759,36 +900,52 @@ func (pv *PointView) SetVMValue(key string, val vm.Value, asTag bool) bool {
 	if pv.pt == nil {
 		return false
 	}
-	kvs := pv.pt.KVs()
-	idx := -1
-	existAsTag := false
-	for i, kv := range kvs {
-		if kv.Key == key {
-			idx = i
-			existAsTag = kv.IsTag
-			break
+	if idx, ok := pv.lookupDyn(key); ok {
+		dc := &pv.dynCells[idx]
+		if dc.state != slotDeleted && dc.flags&cellFlagIsTag != 0 {
+			asTag = true
 		}
+		if asTag && val.Kind != vm.KindString {
+			val = vm.StringValue(vmValueToTagString(val))
+		}
+		dc.vmVal = val
+		dc.val = nil
+		dc.dtype = uint8(val.Kind.DType())
+		flags := cellFlagHasVMVal
+		if asTag {
+			flags |= cellFlagIsTag
+		}
+		dc.flags = flags
+		dc.state = slotDirty
+		return true
 	}
-	if existAsTag {
-		asTag = true
+	var kvIdx1 uint32
+	if baseIdx := pv.lookupBaseKV(key); baseIdx >= 0 {
+		kvIdx1 = uint32(baseIdx + 1)
+		if pv.pt.KVs()[baseIdx].IsTag {
+			asTag = true
+		}
 	}
 	if asTag && val.Kind != vm.KindString {
 		val = vm.StringValue(vmValueToTagString(val))
 	}
-	if idx >= 0 {
-		if updatePointFieldVM(kvs[idx], val, asTag) {
-			return true
-		}
-		kvs[idx] = newPointFieldVM(key, val, asTag)
-		return true
+	flags := cellFlagHasVMVal
+	if asTag {
+		flags |= cellFlagIsTag
 	}
-	kvs = append(kvs, newPointFieldVM(key, val, asTag))
-	pv.pt.PBPoint().Fields = kvs
+	pv.appendDynCell(dynCell{
+		key:    key,
+		vmVal:  val,
+		kvIdx1: kvIdx1,
+		dtype:  uint8(val.Kind.DType()),
+		state:  slotDirty,
+		flags:  flags,
+	})
 	return true
 }
 
 // DeleteKey deletes key using O(1) slot access when key is in schema, or
-// compacting underlying pt.KVs() cleanly for dynamic keys.
+// O(1) dynamic tombstone flushed on Commit.
 func (pv *PointView) DeleteKey(key string) {
 	if slot, ok := pv.schema.Lookup(key); ok {
 		pv.DeleteSlot(slot)
@@ -797,19 +954,22 @@ func (pv *PointView) DeleteKey(key string) {
 	if pv.pt == nil {
 		return
 	}
-	kvs := pv.pt.KVs()
-	found := false
-	for i, kv := range kvs {
-		if kv != nil && kv.Key == key {
-			kvs[i] = nil
-			found = true
-			break
-		}
-	}
-	if !found {
+	if idx, ok := pv.lookupDyn(key); ok {
+		dc := &pv.dynCells[idx]
+		dc.val = nil
+		dc.vmVal = vm.Value{}
+		dc.dtype = uint8(ast.Nil)
+		dc.flags = 0
+		dc.state = slotDeleted
 		return
 	}
-	pv.compactKVsAndRemap(kvs)
+	if baseIdx := pv.lookupBaseKV(key); baseIdx >= 0 {
+		pv.appendDynCell(dynCell{
+			key:    key,
+			kvIdx1: uint32(baseIdx + 1),
+			state:  slotDeleted,
+		})
+	}
 }
 
 func (pv *PointView) compactKVsAndRemap(kvs point.KVs) {
@@ -877,12 +1037,30 @@ func (pv *PointView) Get(key string) (any, ast.DType, error) {
 	if pv.pt == nil {
 		return nil, ast.Nil, ErrKeyNotExist
 	}
-	kv := pv.pt.KVs().Get(key)
-	if kv == nil {
-		return nil, ast.Nil, ErrKeyNotExist
+	if idx, ok := pv.lookupDyn(key); ok {
+		dc := &pv.dynCells[idx]
+		if dc.state == slotDeleted {
+			return nil, ast.Nil, ErrKeyNotExist
+		}
+		if dc.flags&cellFlagLoaded == 0 && dc.flags&cellFlagHasVMVal != 0 {
+			var dt ast.DType
+			dc.val, dt = vmValueToAny(dc.vmVal)
+			dc.dtype = uint8(dt)
+			dc.flags |= cellFlagLoaded
+		}
+		dt := ast.DType(dc.dtype)
+		if dt == ast.Map || dt == ast.List {
+			if s, err := Conv2String(dc.val, dt); err == nil {
+				return s, ast.String, nil
+			}
+		}
+		return dc.val, dt, nil
 	}
-	v, dt := getVal(kv, false)
-	return v, dt, nil
+	if baseIdx := pv.lookupBaseKV(key); baseIdx >= 0 {
+		v, dt := getVal(pv.pt.KVs()[baseIdx], false)
+		return v, dt, nil
+	}
+	return nil, ast.Nil, ErrKeyNotExist
 }
 
 func (pv *PointView) GetRaw(key string) (any, ast.DType, error) {
@@ -907,12 +1085,25 @@ func (pv *PointView) GetRaw(key string) (any, ast.DType, error) {
 	if pv.pt == nil {
 		return nil, ast.Nil, ErrKeyNotExist
 	}
-	kv := pv.pt.KVs().Get(key)
-	if kv == nil {
-		return nil, ast.Nil, ErrKeyNotExist
+	if idx, ok := pv.lookupDyn(key); ok {
+		dc := &pv.dynCells[idx]
+		if dc.state == slotDeleted {
+			return nil, ast.Nil, ErrKeyNotExist
+		}
+		if dc.flags&cellFlagLoaded != 0 {
+			return dc.val, ast.DType(dc.dtype), nil
+		}
+		if dc.flags&cellFlagHasVMVal != 0 {
+			v, dt := vmValueToAny(dc.vmVal)
+			return v, dt, nil
+		}
+		return nil, ast.Nil, nil
 	}
-	v, dt := getVal(kv, true)
-	return v, dt, nil
+	if baseIdx := pv.lookupBaseKV(key); baseIdx >= 0 {
+		v, dt := getVal(pv.pt.KVs()[baseIdx], true)
+		return v, dt, nil
+	}
+	return nil, ast.Nil, ErrKeyNotExist
 }
 
 func (pv *PointView) Set(key string, value any, dtype ast.DType) bool {
@@ -920,7 +1111,7 @@ func (pv *PointView) Set(key string, value any, dtype ast.DType) bool {
 		pv.SetSlot(slot, value, dtype, false)
 		return true
 	}
-	pv.setNonSchema(key, value, false)
+	pv.setNonSchema(key, value, dtype, false)
 	return true
 }
 
@@ -929,85 +1120,63 @@ func (pv *PointView) SetTag(key string, value any, dtype ast.DType) bool {
 		pv.SetSlot(slot, value, dtype, true)
 		return true
 	}
-	pv.setNonSchema(key, value, true)
+	pv.setNonSchema(key, value, dtype, true)
 	return true
 }
 
-func (pv *PointView) setNonSchema(key string, v any, asTag bool) {
+func (pv *PointView) setNonSchema(key string, v any, dtype ast.DType, asTag bool) {
 	if pv.pt == nil {
 		return
 	}
-	kvs := pv.pt.KVs()
-	idx := -1
-	existAsTag := false
-	for i, kv := range kvs {
-		if kv.Key == key {
-			idx = i
-			existAsTag = kv.IsTag
-			break
+	if idx, ok := pv.lookupDyn(key); ok {
+		dc := &pv.dynCells[idx]
+		if dc.state != slotDeleted && dc.flags&cellFlagIsTag != 0 {
+			asTag = true
 		}
+		if asTag {
+			if _, ok := v.(string); !ok {
+				v, dtype = normalVal(v, true, false)
+			} else {
+				dtype = ast.String
+			}
+		}
+		dc.val = v
+		dc.vmVal = vm.Value{}
+		dc.dtype = uint8(dtype)
+		flags := cellFlagLoaded
+		if asTag {
+			flags |= cellFlagIsTag
+		}
+		dc.flags = flags
+		dc.state = slotDirty
+		return
 	}
-	if existAsTag {
-		asTag = true
+	var kvIdx1 uint32
+	if baseIdx := pv.lookupBaseKV(key); baseIdx >= 0 {
+		kvIdx1 = uint32(baseIdx + 1)
+		if pv.pt.KVs()[baseIdx].IsTag {
+			asTag = true
+		}
 	}
 	if asTag {
 		if _, ok := v.(string); !ok {
-			v, _ = normalVal(v, true, false)
-		}
-	} else {
-		switch v.(type) {
-		case string, int64, float64, bool:
-		default:
-			if normalized, ok := normalizePointFieldValue(v); ok {
-				v = normalized
-			} else {
-				v, _ = normalVal(v, false, false)
-			}
+			v, dtype = normalVal(v, true, false)
+		} else {
+			dtype = ast.String
 		}
 	}
-	if idx >= 0 {
-		existing := kvs[idx]
-		if existing.IsTag == asTag {
-			switch val := v.(type) {
-			case string:
-				if f, ok := existing.Val.(*point.Field_S); ok {
-					f.S = val
-					existing.Type = point.UNSPECIFIED
-					existing.Unit = ""
-					existing.Description = ""
-					return
-				}
-			case int64:
-				if f, ok := existing.Val.(*point.Field_I); ok {
-					f.I = val
-					existing.Type = point.UNSPECIFIED
-					existing.Unit = ""
-					existing.Description = ""
-					return
-				}
-			case float64:
-				if f, ok := existing.Val.(*point.Field_F); ok {
-					f.F = val
-					existing.Type = point.UNSPECIFIED
-					existing.Unit = ""
-					existing.Description = ""
-					return
-				}
-			case bool:
-				if f, ok := existing.Val.(*point.Field_B); ok {
-					f.B = val
-					existing.Type = point.UNSPECIFIED
-					existing.Unit = ""
-					existing.Description = ""
-					return
-				}
-			}
-		}
-		kvs[idx] = newPointField(key, v, asTag)
-		return
+	flags := cellFlagLoaded
+	if asTag {
+		flags |= cellFlagIsTag
 	}
-	kvs = append(kvs, newPointField(key, v, asTag))
-	pv.pt.PBPoint().Fields = kvs
+	pv.appendDynCell(dynCell{
+		key:    key,
+		val:    v,
+		kvIdx1: kvIdx1,
+		dtype:  uint8(dtype),
+		state:  slotDirty,
+		flags:  flags,
+	})
 }
 
 func (pv *PointView) Delete(key string) {
@@ -1141,11 +1310,9 @@ func (pv *PointView) KeyTime2Time() {
 	if pv.pt == nil {
 		return
 	}
-	if kv := pv.pt.KVs().Get("time"); kv != nil {
-		if v, _, err := pv.Get("time"); err == nil {
-			if nanots, ok := v.(int64); ok && nanots != 0 {
-				pv.SetTime(nanots)
-			}
+	if v, ok := pv.GetVMValue("time"); ok {
+		if v.Kind == vm.KindInt && v.Int() != 0 {
+			pv.SetTime(v.Int())
 		}
 		pv.DeleteKey("time")
 	}
@@ -1158,8 +1325,107 @@ func (pv *PointView) Category() point.Category {
 	return pv.category
 }
 
+// CollectKeys gathers all live tag/field keys into pv's pooled scratch slice
+// without forcing an intermediate Commit(). Callers must consume/copy the
+// returned slice before the next CollectKeys or Reset call.
+func (pv *PointView) CollectKeys(tags, fields bool) []vm.Value {
+	buf := pv.keyBuf[:0]
+	if pv.pt == nil || (!tags && !fields) {
+		pv.keyBuf = buf
+		return buf
+	}
+	kvs := pv.pt.KVs()
+	for i, kv := range kvs {
+		if kv == nil {
+			continue
+		}
+		idx1 := uint32(i + 1)
+		if slot, ok := pv.schema.Lookup(kv.Key); ok {
+			c := &pv.cells[slot]
+			if c.kvIdx1 == idx1 || (c.kvIdx1 == 0 && (c.state == slotDeleted || c.state == slotDirty)) {
+				if c.state == slotDeleted || c.state == slotMissing {
+					continue
+				}
+				if c.state == slotDirty {
+					isTag := c.flags&cellFlagIsTag != 0
+					if isTag {
+						if tags && (c.kv == nil || isPointFieldString(c.kv)) {
+							buf = append(buf, vm.StringValue(kv.Key))
+						}
+					} else if fields {
+						buf = append(buf, vm.StringValue(kv.Key))
+					}
+					continue
+				}
+			}
+		} else if dIdx, ok := pv.lookupDyn(kv.Key); ok {
+			dc := &pv.dynCells[dIdx]
+			if dc.kvIdx1 == idx1 {
+				if dc.state == slotDeleted {
+					continue
+				}
+				isTag := dc.flags&cellFlagIsTag != 0
+				if (isTag && tags) || (!isTag && fields) {
+					buf = append(buf, vm.StringValue(kv.Key))
+				}
+				continue
+			}
+		}
+		if kv.IsTag {
+			if tags && isPointFieldString(kv) {
+				buf = append(buf, vm.StringValue(kv.Key))
+			}
+		} else if fields {
+			buf = append(buf, vm.StringValue(kv.Key))
+		}
+	}
+	for _, slot := range pv.dirtyList {
+		c := &pv.cells[slot]
+		if c.state != slotDirty || c.kvIdx1 != 0 {
+			continue
+		}
+		isTag := c.flags&cellFlagIsTag != 0
+		if isTag {
+			if tags && (c.kv == nil || isPointFieldString(c.kv)) {
+				buf = append(buf, vm.StringValue(pv.schema.names[slot]))
+			}
+		} else if fields {
+			buf = append(buf, vm.StringValue(pv.schema.names[slot]))
+		}
+	}
+	for i := range pv.dynCells {
+		dc := &pv.dynCells[i]
+		if dc.state != slotDirty || dc.kvIdx1 != 0 {
+			continue
+		}
+		isTag := dc.flags&cellFlagIsTag != 0
+		if (isTag && tags) || (!isTag && fields) {
+			buf = append(buf, vm.StringValue(dc.key))
+		}
+	}
+	pv.keyBuf = buf
+	return buf
+}
+
+// ClearKeyBuf clears references in pv's CollectKeys scratch slice.
+func (pv *PointView) ClearKeyBuf() {
+	if len(pv.keyBuf) > 0 {
+		clear(pv.keyBuf)
+		if cap(pv.keyBuf) > maxPooledKeyBuf {
+			pv.keyBuf = nil
+		} else {
+			pv.keyBuf = pv.keyBuf[:0]
+		}
+	}
+}
+
+func isPointFieldString(kv *point.Field) bool {
+	_, ok := kv.Val.(*point.Field_S)
+	return ok
+}
+
 func (pv *PointView) Point() *point.Point {
-	if len(pv.dirtyList) > 0 || pv.timeSet {
+	if len(pv.dirtyList) > 0 || len(pv.dynCells) > 0 || pv.timeSet {
 		pv.Commit()
 	}
 	return pv.pt
@@ -1380,7 +1646,7 @@ func (pv *PointView) Commit() {
 		pv.pt.PBPoint().Time = pv.timeNano
 		pv.timeSet = false
 	}
-	if len(pv.dirtyList) == 0 {
+	if len(pv.dirtyList) == 0 && len(pv.dynCells) == 0 {
 		return
 	}
 
@@ -1412,6 +1678,43 @@ func (pv *PointView) Commit() {
 				switch c.vmVal.Kind {
 				case vm.KindString:
 					nS++
+				case vm.KindInt:
+					nI++
+				case vm.KindFloat:
+					nF++
+				case vm.KindBool:
+					nB++
+				}
+			}
+		}
+	}
+	for i := range pv.dynCells {
+		dc := &pv.dynCells[i]
+		if dc.state != slotDirty {
+			continue
+		}
+		isAppend := dc.kvIdx1 == 0 || int(dc.kvIdx1-1) >= origKVLen
+		if isAppend {
+			newAppends++
+		}
+		if !useSlab {
+			continue
+		}
+		if dc.flags&(cellFlagHasVMVal|cellFlagLoaded) == cellFlagHasVMVal {
+			asTag := dc.flags&cellFlagIsTag != 0
+			if !isAppend && canUpdatePointFieldVM(kvs[dc.kvIdx1-1], dc.vmVal, asTag) {
+				continue
+			}
+			if asTag {
+				if dc.vmVal.Kind != vm.KindString || len(dc.vmVal.Str) <= maxDynSlabStringBytes {
+					nS++
+				}
+			} else {
+				switch dc.vmVal.Kind {
+				case vm.KindString:
+					if len(dc.vmVal.Str) <= maxDynSlabStringBytes {
+						nS++
+					}
 				case vm.KindInt:
 					nI++
 				case vm.KindFloat:
@@ -1585,12 +1888,118 @@ func (pv *PointView) Commit() {
 		}
 	}
 
+	for i := range pv.dynCells {
+		dc := &pv.dynCells[i]
+		key := dc.key
+		switch dc.state {
+		case slotDirty:
+			asTag := dc.flags&cellFlagIsTag != 0
+			if dc.flags&(cellFlagHasVMVal|cellFlagLoaded) == cellFlagHasVMVal {
+				existingIdx := -1
+				if dc.kvIdx1 > 0 && int(dc.kvIdx1-1) < len(kvs) {
+					existingIdx = int(dc.kvIdx1 - 1)
+					if updatePointFieldVM(kvs[existingIdx], dc.vmVal, asTag) {
+						continue
+					}
+				}
+				var kv *point.Field
+				v := dc.vmVal
+				if useSlab && (!asTag && (v.Kind != vm.KindString || len(v.Str) <= maxDynSlabStringBytes) ||
+					asTag && (v.Kind != vm.KindString || len(v.Str) <= maxDynSlabStringBytes)) {
+					if asTag {
+						s := v.Str
+						if v.Kind != vm.KindString {
+							s = vmValueToTagString(v)
+						}
+						w := &slabS[idxS]
+						idxS++
+						w.f.Key = key
+						w.f.IsTag = true
+						w.v.S = s
+						w.f.Val = &w.v
+						kv = &w.f
+					} else {
+						switch v.Kind {
+						case vm.KindString:
+							w := &slabS[idxS]
+							idxS++
+							w.f.Key = key
+							w.v.S = v.Str
+							w.f.Val = &w.v
+							kv = &w.f
+						case vm.KindInt:
+							w := &slabI[idxI]
+							idxI++
+							w.f.Key = key
+							w.v.I = v.Int()
+							w.f.Val = &w.v
+							kv = &w.f
+						case vm.KindFloat:
+							w := &slabF[idxF]
+							idxF++
+							w.f.Key = key
+							w.v.F = v.Float()
+							w.f.Val = &w.v
+							kv = &w.f
+						case vm.KindBool:
+							w := &slabB[idxB]
+							idxB++
+							w.f.Key = key
+							w.v.B = v.Bool()
+							w.f.Val = &w.v
+							kv = &w.f
+						default:
+							kv = point.NewKV(key, nil)
+						}
+					}
+				} else {
+					kv = newPointFieldVM(key, v, asTag)
+				}
+				if existingIdx >= 0 {
+					kvs[existingIdx] = kv
+				} else {
+					kvs = append(kvs, kv)
+				}
+				continue
+			}
+
+			v := dc.val
+			if asTag {
+				if _, ok := v.(string); !ok {
+					v, _ = normalVal(v, true, false)
+				}
+			} else {
+				switch v.(type) {
+				case string, int64, float64, bool:
+				default:
+					if normalized, ok := normalizePointFieldValue(v); ok {
+						v = normalized
+					} else {
+						v, _ = normalVal(v, false, false)
+					}
+				}
+			}
+			kv := newPointField(key, v, asTag)
+			if dc.kvIdx1 > 0 && int(dc.kvIdx1-1) < len(kvs) {
+				kvs[dc.kvIdx1-1] = kv
+			} else {
+				kvs = append(kvs, kv)
+			}
+		case slotDeleted:
+			if dc.kvIdx1 > 0 && int(dc.kvIdx1-1) < len(kvs) {
+				kvs[dc.kvIdx1-1] = nil
+				hasDeletes = true
+			}
+		}
+	}
+
 	if hasDeletes {
 		pv.compactKVsAndRemap(kvs)
 	} else {
 		pv.pt.PBPoint().Fields = kvs
 	}
 	pv.dirtyList = pv.dirtyList[:0]
+	pv.resetDynState(false)
 }
 
 // BatchResult summarizes a RunBatch execution (suitable for batch-level counter aggregation).

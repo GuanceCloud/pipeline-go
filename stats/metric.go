@@ -16,17 +16,20 @@ var defaultLabelNames = []string{"category", "name", "namespace"}
 type RecMetric struct {
 	plPtsVec,
 	plDropVec,
-	plErrPtsVec *prometheus.CounterVec
+	plErrPtsVec,
+	plTimeoutVec *prometheus.CounterVec
 	plCostVec   *prometheus.SummaryVec
 	plUpdateVec *prometheus.GaugeVec
 	labeslNames []string
 }
 
 type MetricHandle struct {
-	pts  prometheus.Counter
-	drop prometheus.Counter
-	err  prometheus.Counter
-	cost prometheus.Observer
+	pts        prometheus.Counter
+	drop       prometheus.Counter
+	err        prometheus.Counter
+	cost       prometheus.Observer
+	timeoutVec *prometheus.CounterVec
+	lbVals     []string
 }
 
 func (h *MetricHandle) Write(pt, ptDrop, ptError float64, cost time.Duration) {
@@ -47,14 +50,30 @@ func (h *MetricHandle) Write(pt, ptDrop, ptError float64, cost time.Duration) {
 	}
 }
 
+func (h *MetricHandle) WriteTimeout(ptTimeout float64) {
+	if h == nil || ptTimeout <= 0 || h.timeoutVec == nil {
+		return
+	}
+	h.timeoutVec.WithLabelValues(h.lbVals...).Add(ptTimeout)
+}
+
 func (rec *RecMetric) BindMetric(tags map[string]string) *MetricHandle {
 	lbVals := selectLabels(tags, rec.labeslNames)
 	return &MetricHandle{
-		pts:  rec.plPtsVec.WithLabelValues(lbVals...),
-		drop: rec.plDropVec.WithLabelValues(lbVals...),
-		err:  rec.plErrPtsVec.WithLabelValues(lbVals...),
-		cost: rec.plCostVec.WithLabelValues(lbVals...),
+		pts:        rec.plPtsVec.WithLabelValues(lbVals...),
+		drop:       rec.plDropVec.WithLabelValues(lbVals...),
+		err:        rec.plErrPtsVec.WithLabelValues(lbVals...),
+		cost:       rec.plCostVec.WithLabelValues(lbVals...),
+		timeoutVec: rec.plTimeoutVec,
+		lbVals:     lbVals,
 	}
+}
+
+func (rec *RecMetric) WriteTimeout(tags map[string]string, ptTimeout float64) {
+	if ptTimeout <= 0 || rec == nil || rec.plTimeoutVec == nil {
+		return
+	}
+	rec.plTimeoutVec.WithLabelValues(selectLabels(tags, rec.labeslNames)...).Add(ptTimeout)
 }
 
 func (rec *RecMetric) WriteMetric(tags map[string]string, pt, ptDrop, ptError float64, cost time.Duration) {
@@ -87,6 +106,7 @@ func (rec *RecMetric) Metrics() []prometheus.Collector {
 		rec.plPtsVec,
 		rec.plDropVec,
 		rec.plErrPtsVec,
+		rec.plTimeoutVec,
 		rec.plCostVec,
 		rec.plUpdateVec,
 	}
@@ -124,6 +144,15 @@ func newRecMetric(namespace, subsystem string, labelNames []string) *RecMetric {
 		}, labelNames,
 	)
 
+	plTimeoutVec := prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: namespace,
+			Subsystem: subsystem,
+			Name:      "timeout_point_total",
+			Help:      "Pipeline processed total signal-timed-out points",
+		}, labelNames,
+	)
+
 	plCostVec := prometheus.NewSummaryVec(
 		prometheus.SummaryOpts{
 			Namespace: namespace,
@@ -143,12 +172,13 @@ func newRecMetric(namespace, subsystem string, labelNames []string) *RecMetric {
 	)
 
 	return &RecMetric{
-		plPtsVec:    plPtsVec,
-		plDropVec:   plDropVec,
-		plErrPtsVec: plErrPtsVec,
-		plCostVec:   plCostVec,
-		plUpdateVec: plUpdateVec,
-		labeslNames: labelNames,
+		plPtsVec:     plPtsVec,
+		plDropVec:    plDropVec,
+		plErrPtsVec:  plErrPtsVec,
+		plTimeoutVec: plTimeoutVec,
+		plCostVec:    plCostVec,
+		plUpdateVec:  plUpdateVec,
+		labeslNames:  labelNames,
 	}
 }
 

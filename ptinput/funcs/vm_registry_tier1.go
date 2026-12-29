@@ -2057,7 +2057,16 @@ func specPtKvsKeys() vm.FunctionSpec {
 			fields := slots[1].Bool()
 			pt, _ := vmHostPoint(v)
 			if pt == nil {
-				ref, _ := v.Objects.AllocList(0)
+				ref := v.Objects.PutListCopy(nil)
+				if len(dst) > 0 {
+					dst[0] = vm.ListRefValue(ref)
+				}
+				return 1, nil
+			}
+			if pv, ok := pt.(*ptinput.PointView); ok {
+				keys := pv.CollectKeys(tags, fields)
+				ref := v.Objects.PutListCopy(keys)
+				pv.ClearKeyBuf()
 				if len(dst) > 0 {
 					dst[0] = vm.ListRefValue(ref)
 				}
@@ -2065,20 +2074,21 @@ func specPtKvsKeys() vm.FunctionSpec {
 			}
 			rawPt := pt.Point()
 			if rawPt == nil {
-				ref, _ := v.Objects.AllocList(0)
+				ref := v.Objects.PutListCopy(nil)
 				if len(dst) > 0 {
 					dst[0] = vm.ListRefValue(ref)
 				}
 				return 1, nil
 			}
 			kvs := rawPt.KVs()
-			ref, list := v.Objects.AllocList(len(kvs))
+			var stackBuf [64]vm.Value
+			keys := stackBuf[:0]
 			for _, kv := range kvs {
 				if includePtKvsKey(kv, tags, fields) {
-					list = append(list, vm.StringValue(kv.Key))
+					keys = append(keys, vm.StringValue(kv.Key))
 				}
 			}
-			v.Objects.SetList(ref, list)
+			ref := v.Objects.PutListCopy(keys)
 			if len(dst) > 0 {
 				dst[0] = vm.ListRefValue(ref)
 			}
