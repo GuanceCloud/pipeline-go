@@ -13,7 +13,6 @@ import (
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/vm"
-	"github.com/goccy/go-json"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,6 +39,7 @@ func TestParseStrictJSONToVMParity(t *testing.T) {
 		`"\uDC00"`,
 		`"\uD800\u0041"`,
 		`"中文🚀"`,
+		"\"bad\xffutf8\"",
 		`{}`,
 		`[]`,
 		`{"a":1,"a":2}`,
@@ -60,14 +60,6 @@ func TestParseStrictJSONToVMParity(t *testing.T) {
 		require.NoError(t, stdjson.Unmarshal([]byte(tc), &wantAny), "input=%q", tc)
 		assert.Equal(t, wantAny, gotAny, "input=%q", tc)
 	}
-
-	// Raw non-UTF-8 byte inside unescaped JSON string preserves verbatim bytes
-	// (matching goccy/go-json.Unmarshal and previous parseValidJSONToVM behavior).
-	store.Reset()
-	valRaw, depthExceeded, ok := parseStrictJSONToVM(&store, "\"bad\xffutf8\"", maxJSONNestingDepth)
-	require.False(t, depthExceeded)
-	require.True(t, ok)
-	assert.Equal(t, "bad\xffutf8", valRaw.Str)
 
 	invalidCases := []string{
 		``,
@@ -160,8 +152,20 @@ func TestVMMarshalJSONParity(t *testing.T) {
 		require.NoError(t, err, "case %d", i)
 
 		goVal, _ := store.ToAny(v)
-		wantBytes, err := json.Marshal(goVal)
+		wantBytes, err := stdjson.Marshal(goVal)
 		require.NoError(t, err, "case %d", i)
+
+		if i == 3 {
+			// Verify canonical RFC-8259 encoding (stable across Go 1.26 encoding/json v1 and Go 1.27+ v2)
+			// plus semantic round-trip equivalence against stdlib encoding/json.
+			wantCanonical := `{"badutf8":"x\ufffdy","html":"\u003cscript\u003e\u0026\"'\\\n\r\t\u0008\u000c\u0000\u001f","sep":"a\u2028b\u2029c","unicode":"中文🚀"}`
+			assert.Equal(t, wantCanonical, got, "case %d canonical", i)
+			var gotDecoded, wantDecoded any
+			require.NoError(t, stdjson.Unmarshal([]byte(got), &gotDecoded))
+			require.NoError(t, stdjson.Unmarshal(wantBytes, &wantDecoded))
+			assert.Equal(t, wantDecoded, gotDecoded, "case %d semantic parity", i)
+			continue
+		}
 		assert.Equal(t, string(wantBytes), got, "case %d", i)
 	}
 
@@ -218,11 +222,54 @@ func BenchmarkVMMarshalJSONVsToAny(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
 			goVal, _ := store.ToAny(v)
-			bs, err := json.Marshal(goVal)
+			bs, err := stdjson.Marshal(goVal)
 			if err != nil || len(bs) == 0 {
 				b.Fatal(err)
 			}
 			_ = string(bs)
 		}
 	})
+}
+
+func TestLoadJSONLoneSurrogateRaceSafe(t *testing.T) {
+	// Regression test: both Legacy and VM load_json must handle lone UTF-16
+	// surrogates safely under -race without triggering goccy/go-json checkptr aborts.
+	for _, tc := range []string{`"\uD800"`, `"\uDC00"`, `"\uD800\u0041"`, `{"a":"\uD800"}`} {
+		legErr, vmErr, ptLeg, ptVM := runLegacyAndVM(t, `v = load_json(_); add_key(out, v)`, map[string]any{"message": tc}, nil)
+		require.NoError(t, legErr, "input=%q", tc)
+		require.NoError(t, vmErr, "input=%q", tc)
+		assert.Equal(t, ptLeg.Fields(), ptVM.Fields(), "input=%q", tc)
+	}
+}
+
+func TestGJSONAndJSONIndexedParityWithLegacy(t *testing.T) {
+	script := `
+gjson(_, "user.email", "email")
+gjson(_, "user.roles.1", "role1")
+gjson(_, "annotations.authorization\\.k8s\\.io/decision", "decision")
+gjson(_, "missing.a.b", "m1")
+gjson(_, "missing2", "m2")
+gjson(_, "meta", "meta_raw")
+gjson(_, "count", "cnt")
+gjson(_, "ok", "is_ok")
+gjson(_, "user.roles|@reverse", "rev_roles")
+json(_, user.email, "j_email")
+json(_, user.roles[0], "j_role0")
+`
+	msg := `{"user":{"email":"a@example.com","roles":["admin","viewer"]},"annotations":{"authorization.k8s.io/decision":"allow"},"meta":{"env":"prod","tier":2},"count":42,"ok":true,"k01":1,"k02":2,"k03":3,"k04":4,"k05":5,"k06":6,"k07":7,"k08":8,"k09":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k16":16,"k17":17,"k18":18,"k19":19,"k20":20}`
+	legErr, vmErr, ptLeg, ptVM := runLegacyAndVM(t, script, map[string]any{"message": msg}, nil)
+	require.NoError(t, legErr)
+	require.NoError(t, vmErr)
+	assert.Equal(t, ptLeg.Fields(), ptVM.Fields())
+	assert.Equal(t, ptLeg.Tags(), ptVM.Tags())
+	fields := ptVM.Fields()
+	assert.Equal(t, "a@example.com", fields["email"])
+	assert.Equal(t, "viewer", fields["role1"])
+	assert.Equal(t, "allow", fields["decision"])
+	assert.Equal(t, float64(42), fields["cnt"])
+	assert.Equal(t, true, fields["is_ok"])
+	assert.Equal(t, "a@example.com", fields["j_email"])
+	assert.Equal(t, "admin", fields["j_role0"])
+	assert.NotContains(t, fields, "m1")
+	assert.NotContains(t, fields, "m2")
 }

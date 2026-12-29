@@ -3,6 +3,7 @@ package funcs
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"github.com/GuanceCloud/pipeline-go/internal/arbiterhttp/testserver"
-	"github.com/goccy/go-json"
 
 	"github.com/GuanceCloud/cliutils/point"
 	"github.com/GuanceCloud/pipeline-go/ptinput"

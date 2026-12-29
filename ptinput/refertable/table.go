@@ -8,12 +8,11 @@ package refertable
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
-
-	"github.com/goccy/go-json"
 
 	"github.com/spf13/cast"
 )

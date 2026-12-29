@@ -6,6 +6,7 @@
 package ptinput
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -20,7 +21,6 @@ import (
 	"github.com/GuanceCloud/pipeline-go/ptinput/utils"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/vm"
-	"github.com/goccy/go-json"
 	"github.com/spf13/cast"
 )
 

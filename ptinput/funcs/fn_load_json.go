@@ -6,11 +6,9 @@
 package funcs
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
-
-	"github.com/goccy/go-json"
-	"github.com/tidwall/gjson"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
@@ -58,24 +56,6 @@ func LoadJSON(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if !checkJSONDepth(jsonStr, maxJSONNestingDepth) {
 		return runtime.NewRunError(ctx, fmt.Sprintf(
 			"load_json input exceeds max nesting depth %d", maxJSONNestingDepth), funcExpr.NamePos)
-	}
-
-	if jsonStr[0] != '{' && jsonStr[0] != '[' && json.Valid([]byte(jsonStr)) {
-		res := gjson.Parse(jsonStr)
-		switch res.Type {
-		case gjson.Number:
-			ctx.Regs.ReturnAppend(res.Float(), ast.Float)
-			return nil
-		case gjson.True, gjson.False:
-			ctx.Regs.ReturnAppend(res.Bool(), ast.Bool)
-			return nil
-		case gjson.String:
-			ctx.Regs.ReturnAppend(res.String(), ast.String)
-			return nil
-		case gjson.Null:
-			ctx.Regs.ReturnAppend(nil, ast.Nil)
-			return nil
-		}
 	}
 
 	var m any
