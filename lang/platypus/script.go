@@ -73,6 +73,7 @@ type PlScript struct {
 	legacyOnce    sync.Once
 	customFnCall  map[string]plruntime.FuncCall
 	customFnCheck map[string]plruntime.FuncCheck
+	refScripts    map[string]*PlScript
 
 	vmProg              *vm.Program
 	schema              *ptinput.FieldSchema
@@ -278,7 +279,51 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 		}
 	}
 
+	// Wire linked script dependencies so lazy Engine() / ensureLegacyProc()
+	// can reconstruct the full use()/after_use CallRef graph without eagerly
+	// retaining Legacy ASTs for VM-only scripts.
+	for _, s := range retScript {
+		if s == nil || s.vmProg == nil {
+			continue
+		}
+		refNames := collectScriptRefNames(s.vmProg)
+		if len(refNames) == 0 {
+			continue
+		}
+		deps := make(map[string]*PlScript, len(refNames))
+		for _, refName := range refNames {
+			if dep := retScript[refName]; dep != nil && dep != s {
+				deps[refName] = dep
+			}
+		}
+		if len(deps) > 0 {
+			s.refScripts = deps
+		}
+	}
+
 	return retScript, retErr
+}
+
+func collectScriptRefNames(prog *vm.Program) []string {
+	if prog == nil {
+		return nil
+	}
+	var names []string
+	if len(prog.RefNames) > 0 {
+		names = append(names, prog.RefNames...)
+	}
+	for i := range prog.CallSites {
+		raw := prog.CallSites[i].RawExpr
+		if raw == nil {
+			continue
+		}
+		if refCall, ok := raw.PrivateData.(*ast.CallExpr); ok && refCall != nil &&
+			len(refCall.Param) == 1 && refCall.Param[0] != nil &&
+			refCall.Param[0].NodeType == ast.TypeStringLiteral {
+			names = append(names, refCall.Param[0].StringLiteral().Val)
+		}
+	}
+	return names
 }
 
 func buildScriptSchema(prog *vm.Program, cat point.Category) *ptinput.FieldSchema {
@@ -339,9 +384,61 @@ func (script *PlScript) ensureLegacyProc() *plruntime.Script {
 			fnCall = funcs.FuncsMap
 			fnCheck = funcs.FuncsCheckMap
 		}
-		ret, _ := plengine.ParseScript(map[string]string{script.name: script.content}, fnCall, fnCheck)
-		if proc := ret[script.name]; proc != nil {
-			script.proc.Store(proc)
+		if len(script.refScripts) == 0 {
+			ret, _ := plengine.ParseScript(map[string]string{script.name: script.content}, fnCall, fnCheck)
+			if proc := ret[script.name]; proc != nil {
+				script.proc.CompareAndSwap(nil, proc)
+			}
+			return
+		}
+
+		// Collect the transitive dependency closure in topological post-order
+		// (leaves first, callers after) so each dependency can be canonically
+		// published before any caller relinks CallRef.PrivateData to it.
+		sources := make(map[string]string, len(script.refScripts)+1)
+		postOrder := make([]*PlScript, 0, len(script.refScripts)+1)
+		visited := make(map[string]bool, len(script.refScripts)+1)
+		var visit func(cur *PlScript)
+		visit = func(cur *PlScript) {
+			if cur == nil || visited[cur.name] {
+				return
+			}
+			visited[cur.name] = true
+			sources[cur.name] = cur.content
+			for _, dep := range cur.refScripts {
+				visit(dep)
+			}
+			postOrder = append(postOrder, cur)
+		}
+		visit(script)
+
+		ret, _ := plengine.ParseScript(sources, fnCall, fnCheck)
+		if ret[script.name] == nil {
+			return
+		}
+
+		canonical := make(map[string]*plruntime.Script, len(postOrder))
+		for _, cur := range postOrder {
+			if existing := cur.proc.Load(); existing != nil {
+				canonical[cur.name] = existing
+				continue
+			}
+			parsed := ret[cur.name]
+			if parsed == nil {
+				continue
+			}
+			for _, call := range parsed.CallRef {
+				if target, ok := call.PrivateData.(*plruntime.Script); ok && target != nil {
+					if canon := canonical[target.Name]; canon != nil {
+						call.PrivateData = canon
+					}
+				}
+			}
+			if cur.proc.CompareAndSwap(nil, parsed) {
+				canonical[cur.name] = parsed
+			} else if winner := cur.proc.Load(); winner != nil {
+				canonical[cur.name] = winner
+			}
 		}
 	})
 	return script.proc.Load()
