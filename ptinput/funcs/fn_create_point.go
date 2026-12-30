@@ -17,6 +17,7 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
+	"github.com/GuanceCloud/platypus/pkg/token"
 	"github.com/GuanceCloud/platypus/pkg/vm"
 	"github.com/spf13/cast"
 )
@@ -237,11 +238,21 @@ func runAfterUseVM(
 	if len(refCall.Param) != 1 || refCall.Param[0] == nil || refCall.Param[0].NodeType != ast.TypeStringLiteral {
 		return false, nil
 	}
+	return runRefScriptVM(ctx, v, funcExpr.NamePos, refCall.Param[0].StringLiteral().Val, plpt, plpt)
+}
+
+func runRefScriptVM(
+	ctx *runtime.Task,
+	v *vm.VM,
+	callPos token.LnColPos,
+	refName string,
+	input runtime.Input,
+	hostPoint any,
+) (bool, *errchain.PlError) {
 	prog := v.Program()
 	if prog == nil {
 		return false, nil
 	}
-	refName := refCall.Param[0].StringLiteral().Val
 	refID, ok := prog.RefIndex[refName]
 	if !ok || int(refID) >= len(prog.Refs) || prog.Refs[refID] == nil {
 		return false, nil
@@ -249,8 +260,8 @@ func runAfterUseVM(
 	childProg := prog.Refs[refID]
 
 	execOpts := vm.ExecOptions{
-		Input:     plpt,
-		HostPoint: plpt,
+		Input:     input,
+		HostPoint: hostPoint,
 		Signal:    ctx.Signal(),
 	}
 	if rawCfg, ok := ctx.PValue(AfterUseVMConfigKey); ok {
@@ -270,13 +281,14 @@ func runAfterUseVM(
 	if err := subVM.Execute(childProg, execOpts); err != nil {
 		var plErr *errchain.PlError
 		if errors.As(err, &plErr) {
-			return false, plErr.Copy().ChainAppend(ctx.Name(), funcExpr.NamePos)
+			return false, plErr.Copy().ChainAppend(ctx.Name(), callPos)
 		}
-		plErr = runtime.NewRunError(ctx, err.Error(), funcExpr.NamePos)
+		plErr = runtime.NewRunError(ctx, err.Error(), callPos)
 		plErr.Cause = err
 		return false, plErr
 	}
 	if subVM.ExitedBySignal() {
+		v.MarkExitedBySignal()
 		return true, nil
 	}
 	return false, nil

@@ -258,7 +258,7 @@ func NewScripts(scripts map[string]string, opts ...lang.Option) (
 		if opt.Cache != nil && (scriptUsesCache(ng) || (prog != nil && prog.Effects&vm.EffectCache != 0)) {
 			s.opt.Cache = opt.Cache()
 		}
-		if prog != nil && prog.Effects&vm.EffectCreatePoint != 0 {
+		if prog != nil && (prog.Effects&vm.EffectCreatePoint != 0 || len(prog.Refs) > 0) {
 			s.vmPrivate = buildAfterUseVMPrivate(
 				s.vmFuel,
 				s.vmMaxCallDepth,
@@ -1032,6 +1032,9 @@ func (script *PlScript) runBatchLegacy(
 				res.SubPoints = append(res.SubPoints, sp)
 			}
 		}
+		if ctxPts := plpt.CallbackPtWinMove(); len(ctxPts) > 0 {
+			res.Kept = append(res.Kept, ctxPts...)
+		}
 		if plpt.Dropped() {
 			res.Dropped++
 			continue
@@ -1247,7 +1250,7 @@ func (script *PlScript) runBatchVM(
 		effFuel = env.Fuel
 	}
 	vmPrivate := script.vmPrivate
-	if env.Fuel > 0 && env.Fuel != script.vmFuel && script.vmProg.Effects&vm.EffectCreatePoint != 0 {
+	if env.Fuel > 0 && env.Fuel != script.vmFuel && (script.vmProg.Effects&vm.EffectCreatePoint != 0 || len(script.vmProg.Refs) > 0) {
 		vmPrivate = buildAfterUseVMPrivate(
 			effFuel,
 			script.vmMaxCallDepth,
@@ -1328,6 +1331,9 @@ func (script *PlScript) runBatchVM(
 					res.SubPoints = append(res.SubPoints, sp)
 				}
 			}
+		}
+		if ctxPts := pv.CallbackPtWinMove(); len(ctxPts) > 0 {
+			res.Kept = append(res.Kept, ctxPts...)
 		}
 		if observe != nil {
 			observe(i, nil, dropped, subs, false)

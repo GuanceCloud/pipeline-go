@@ -8,6 +8,7 @@ package funcs
 import (
 	"container/list"
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -108,8 +109,9 @@ func (c *shardedLRU[V]) Set(key string, val V) {
 		}
 	}
 
-	elem := sh.order.PushFront(&lruEntry[V]{key: key, val: val})
-	sh.items[key] = elem
+	clonedKey := strings.Clone(key)
+	elem := sh.order.PushFront(&lruEntry[V]{key: clonedKey, val: val})
+	sh.items[clonedKey] = elem
 }
 
 // GetOrLoad returns the cached value for key or coalesces concurrent misses
@@ -186,8 +188,9 @@ func (c *shardedLRU[V]) GetOrLoad(key string, load func() (V, error)) (V, error)
 					delete(sh.items, back.Value.(*lruEntry[V]).key)
 				}
 			}
-			elem := sh.order.PushFront(&lruEntry[V]{key: key, val: val})
-			sh.items[key] = elem
+			clonedKey := strings.Clone(key)
+			elem := sh.order.PushFront(&lruEntry[V]{key: clonedKey, val: val})
+			sh.items[clonedKey] = elem
 		}
 	}
 	call.val = val

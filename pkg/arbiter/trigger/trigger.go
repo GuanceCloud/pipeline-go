@@ -5,10 +5,95 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"strconv"
 	"sync"
 )
+
+const maxTriggerCloneDepth = 64
+
+type triggerCloneKey struct {
+	ptr    uintptr
+	length int
+	kind   uint8 // 1=map[string]any, 2=[]any, 3=map[string]string
+}
+
+func cloneTriggerMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out, _ := cloneTriggerValue(m, 0, nil).(map[string]any)
+	return out
+}
+
+func cloneTriggerValue(v any, depth int, seen map[triggerCloneKey]any) any {
+	switch c := v.(type) {
+	case map[string]any:
+		if c == nil {
+			return map[string]any(nil)
+		}
+		if depth >= maxTriggerCloneDepth {
+			return nil
+		}
+		var key triggerCloneKey
+		if ptr := reflect.ValueOf(c).Pointer(); ptr != 0 {
+			key = triggerCloneKey{ptr: ptr, kind: 1}
+			if seen != nil {
+				if existing, ok := seen[key]; ok {
+					return existing
+				}
+			}
+		}
+		out := make(map[string]any, len(c))
+		if key.ptr != 0 {
+			if seen == nil {
+				seen = make(map[triggerCloneKey]any, 4)
+			}
+			seen[key] = out
+		}
+		for k, elem := range c {
+			out[k] = cloneTriggerValue(elem, depth+1, seen)
+		}
+		return out
+	case []any:
+		if c == nil {
+			return []any(nil)
+		}
+		if depth >= maxTriggerCloneDepth {
+			return nil
+		}
+		var key triggerCloneKey
+		if len(c) > 0 {
+			if ptr := reflect.ValueOf(c).Pointer(); ptr != 0 {
+				key = triggerCloneKey{ptr: ptr, length: len(c), kind: 2}
+				if seen != nil {
+					if existing, ok := seen[key]; ok {
+						return existing
+					}
+				}
+			}
+		}
+		out := make([]any, len(c))
+		if key.ptr != 0 {
+			if seen == nil {
+				seen = make(map[triggerCloneKey]any, 4)
+			}
+			seen[key] = out
+		}
+		for i, elem := range c {
+			out[i] = cloneTriggerValue(elem, depth+1, seen)
+		}
+		return out
+	case map[string]string:
+		if c == nil {
+			return map[string]string(nil)
+		}
+		return maps.Clone(c)
+	default:
+		return v
+	}
+}
 
 type Data struct {
 	Result             any               `json:"result"`
@@ -38,10 +123,10 @@ func (tr *Trigger) Trigger(result any, status string, dimTags, relatedData map[s
 	}
 
 	data := Data{
-		Result:        result,
+		Result:        cloneTriggerValue(result, 0, nil),
 		Status:        status,
 		DimensionTags: tags,
-		RelatedData:   maps.Clone(relatedData),
+		RelatedData:   cloneTriggerMap(relatedData),
 	}
 	if check_workspace_uuid != "" {
 		data.CheckWorkspaceUUID = check_workspace_uuid
@@ -88,7 +173,8 @@ func (tr *Trigger) Result() []Data {
 
 	result := slices.Clone(tr.vals)
 	for i := range result {
-		result[i].RelatedData = maps.Clone(result[i].RelatedData)
+		result[i].Result = cloneTriggerValue(result[i].Result, 0, nil)
+		result[i].RelatedData = cloneTriggerMap(result[i].RelatedData)
 		result[i].DimensionTags = maps.Clone(result[i].DimensionTags)
 	}
 	return result

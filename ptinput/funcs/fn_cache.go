@@ -3,6 +3,7 @@ package funcs
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -24,11 +25,31 @@ func cloneCacheValue(v any, dtype ast.DType) any {
 	if dtype != ast.Map && dtype != ast.List {
 		return v
 	}
-	return cloneCacheValueRec(v, 0, nil)
+	return cloneCacheValueRec(v, 0, nil, false)
 }
 
-func cloneCacheValueRec(v any, depth int, seen map[cacheCloneKey]any) any {
+// cloneCacheValueForStore deep-copies containers AND detaches strings/map keys
+// via strings.Clone so cached entries never pin large transient log buffers.
+func cloneCacheValueForStore(v any, dtype ast.DType) any {
+	if dtype == ast.String {
+		if s, ok := v.(string); ok {
+			return strings.Clone(s)
+		}
+		return v
+	}
+	if dtype != ast.Map && dtype != ast.List {
+		return v
+	}
+	return cloneCacheValueRec(v, 0, nil, true)
+}
+
+func cloneCacheValueRec(v any, depth int, seen map[cacheCloneKey]any, detachStrings bool) any {
 	switch c := v.(type) {
+	case string:
+		if detachStrings {
+			return strings.Clone(c)
+		}
+		return c
 	case map[string]any:
 		if depth >= maxCacheCloneDepth {
 			return nil
@@ -50,7 +71,10 @@ func cloneCacheValueRec(v any, depth int, seen map[cacheCloneKey]any) any {
 			seen[key] = out
 		}
 		for k, elem := range c {
-			out[k] = cloneCacheValueRec(elem, depth+1, seen)
+			if detachStrings {
+				k = strings.Clone(k)
+			}
+			out[k] = cloneCacheValueRec(elem, depth+1, seen, detachStrings)
 		}
 		return out
 	case []any:
@@ -76,7 +100,7 @@ func cloneCacheValueRec(v any, depth int, seen map[cacheCloneKey]any) any {
 			seen[key] = out
 		}
 		for i, elem := range c {
-			out[i] = cloneCacheValueRec(elem, depth+1, seen)
+			out[i] = cloneCacheValueRec(elem, depth+1, seen, detachStrings)
 		}
 		return out
 	default:
@@ -220,7 +244,7 @@ func CacheSet(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 	if c == nil {
 		return nil
 	}
-	_ = c.Set(keyStr, cachedValue{val: cloneCacheValue(value, valType), dtype: valType}, time.Second*time.Duration(expiration))
+	_ = c.Set(strings.Clone(keyStr), cachedValue{val: cloneCacheValueForStore(value, valType), dtype: valType}, time.Second*time.Duration(expiration))
 
 	return nil
 }

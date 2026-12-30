@@ -113,7 +113,7 @@ func BuildPipelineLegacyV1Dispatch(
 					dispatch[name] = makePipelineTier1ToV1Adapter(spec)
 					continue
 				}
-				if spec.RawInvoke != nil && name != "get_key" && name != "grok" && name != "use" && name != "exit" {
+				if spec.RawInvoke != nil && !spec.IsLegacy() && name != "get_key" && name != "grok" && name != "use" && name != "exit" {
 					dispatch[name] = makePipelineTier1RawVoidToV1Adapter(spec)
 					continue
 				}
@@ -1079,6 +1079,8 @@ func tier1PipelineSpecs() map[string]vm.FunctionSpec {
 		"slice_string":    specSliceString(),
 		"sample":          specSample(),
 		"value_type":      specValueType(),
+		"cache_get":       specCacheGet(),
+		"cache_set":       specCacheSet(),
 		// "use" uses NewLegacyV1FunctionSpec so platypus compiler emits native OpCallRef!
 		"use": vm.NewLegacyV1FunctionSpec("use", UseChecking, Use, vm.EffectReadPoint|vm.EffectWritePoint),
 	}

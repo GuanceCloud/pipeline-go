@@ -167,6 +167,7 @@ type Pt struct {
 	ptWindowPool       *ptwindow.WindowPool
 	winKeyVal          [2][]string
 	ptWindowRegistered bool
+	ptWinHit           bool
 
 	disableStatusMapping bool
 

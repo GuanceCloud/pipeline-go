@@ -224,6 +224,7 @@ type PlPoint struct {
 	ptWindowPool       *ptwindow.WindowPool
 	winKeyVal          [2][]string
 	ptWindowRegistered bool
+	ptWinHit           bool
 
 	setDisableStatusProc bool
 
@@ -465,22 +466,19 @@ func (pt *PlPoint) PtWinHit() {
 		if len(pt.winKeyVal[0]) != len(pt.winKeyVal[1]) || len(pt.winKeyVal[0]) == 0 {
 			return
 		}
-
-		// 不校验 pipeline 中 point_window 函数执行后的 tag 的值的变化
-		//
-		if v, ok := pt.ptWindowPool.Get(pt.winKeyVal[0], pt.winKeyVal[1]); ok {
-			v.Hit()
-		}
+		pt.ptWinHit = true
 	}
 }
 
 func (pt *PlPoint) CallbackPtWinMove() (result []*point.Point) {
 	if pt.ptWindowPool != nil && pt.ptWindowRegistered {
+		hit := pt.ptWinHit
+		pt.ptWinHit = false
 		if v, ok := pt.ptWindowPool.Get(pt.winKeyVal[0], pt.winKeyVal[1]); ok {
 			if pt.Dropped() {
-				result = v.Move(pt.Point())
+				result = v.MoveWithHit(pt.Point(), hit)
 			} else {
-				result = v.Move(nil)
+				result = v.MoveWithHit(nil, hit)
 			}
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtime"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
+	"github.com/GuanceCloud/platypus/pkg/vm"
 )
 
 func UseChecking(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
@@ -46,6 +47,20 @@ func Use(ctx *runtime.Task, funcExpr *ast.CallExpr) *errchain.PlError {
 				l.Debugf("unknown error: %s", funcExpr.Param[0].StringLiteral().Val)
 				return nil
 			}
+		} else if v, ok := ctx.Host().(*vm.VM); ok && v != nil {
+			inData := ctx.InData()
+			input, _ := inData.(runtime.Input)
+			if input == nil {
+				input = v.Input()
+			}
+			hostPt := v.HostPoint()
+			if ptIn, errP := getPoint(inData); errP == nil && ptIn != nil {
+				hostPt = ptIn
+			}
+			if _, err := runRefScriptVM(ctx, v, funcExpr.NamePos, funcExpr.Param[0].StringLiteral().Val, input, hostPt); err != nil {
+				return err
+			}
+			return nil
 		} else {
 			l.Debugf("script not found: %s", funcExpr.Param[0].StringLiteral().Val)
 			return nil

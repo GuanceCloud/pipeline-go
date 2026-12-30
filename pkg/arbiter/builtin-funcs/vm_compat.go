@@ -96,7 +96,7 @@ func (s *hostShapes) restoreAt(v *vm.VM, x vm.Value, raw any, depth int) (any, b
 		// Copy only the paths containing nils. Otherwise the bridge would
 		// overwrite the original tracked slice during write-back.
 		var out []any
-		elems, _ := v.Objects.ListSlice(x)
+		elems, _ := v.Objects.ListReadOnly(x)
 		for i, elem := range elems {
 			if i >= len(data) || (elem.Kind != vm.KindList && elem.Kind != vm.KindMap) {
 				continue
@@ -214,12 +214,12 @@ func toDQLVMValue(host *vm.VM, result map[string]any) vm.Value {
 			}
 			s.nilSeries[value.Ref] = true
 		}
-		groups, _ := host.Objects.ListSlice(list)
+		groups, _ := host.Objects.ListReadOnly(list)
 		for i, group := range series {
 			if i >= len(groups) {
 				break
 			}
-			points, _ := host.Objects.ListSlice(groups[i])
+			points, _ := host.Objects.ListReadOnly(groups[i])
 			for j, point := range getList(group) {
 				if j >= len(points) {
 					break

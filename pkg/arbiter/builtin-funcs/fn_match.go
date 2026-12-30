@@ -8,6 +8,7 @@ package funcs
 import (
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
@@ -116,7 +117,7 @@ type RegexpCache struct {
 func (rc *RegexpCache) Get(pattern string) (*regexp.Regexp, error) {
 	if rc != nil && rc.c != nil {
 		return rc.c.GetOrLoad(pattern, func() (*regexp.Regexp, error) {
-			return regexp.Compile(pattern)
+			return regexp.Compile(strings.Clone(pattern))
 		})
 	}
 	return regexp.Compile(pattern)

@@ -103,6 +103,23 @@ func (w *PtWindow) Move(pt *point.Point) []*point.Point {
 	w.Lock()
 	defer w.Unlock()
 
+	return w.moveLocked(pt)
+}
+
+// MoveWithHit atomically applies a point's hit flag (if any) and advances the
+// window under a single lock acquisition so concurrent goroutines cannot steal
+// another point's window_hit() before its own Move() runs.
+func (w *PtWindow) MoveWithHit(pt *point.Point, hit bool) []*point.Point {
+	w.Lock()
+	defer w.Unlock()
+
+	if hit {
+		w.hit = w.after
+	}
+	return w.moveLocked(pt)
+}
+
+func (w *PtWindow) moveLocked(pt *point.Point) []*point.Point {
 	if w.hit > 0 {
 		w.hit--
 		var rst []*point.Point
