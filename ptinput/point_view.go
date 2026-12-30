@@ -192,8 +192,8 @@ type PointView struct {
 	keyBuf      []vm.Value
 	remapIdx    []uint32
 	dropped     bool
-	timeSet   bool
-	timeNano  int64
+	timeSet     bool
+	timeNano    int64
 
 	lastValidJSON   string // memoizes last gjson.Valid-verified string during one point execution
 	lastDepthJSON   string // memoizes last jsonMaxDepth-scanned string during one point execution
@@ -211,6 +211,7 @@ type PointView struct {
 	ptWindowPool         *ptwindow.WindowPool
 	winKeyVal            [2][]string
 	ptWindowRegistered   bool
+	ptWinHit             bool
 	envMutated           bool
 
 	slotAdapter pointViewSlotInput
@@ -288,6 +289,7 @@ func (pv *PointView) Reset() {
 		pv.winKeyVal = [2][]string{}
 		pv.ptWindowRegistered = false
 	}
+	pv.ptWinHit = false
 	pv.envMutated = false
 	if len(pv.subPlpt) > 0 {
 		clear(pv.subPlpt)
@@ -360,6 +362,7 @@ func (pv *PointView) RebindBatchPoint(pt *point.Point) {
 		pv.winKeyVal = [2][]string{}
 		pv.ptWindowRegistered = false
 	}
+	pv.ptWinHit = false
 	if len(pv.subPlpt) > 0 {
 		clear(pv.subPlpt)
 		if cap(pv.subPlpt) > 64 {
@@ -407,6 +410,7 @@ func (pv *PointView) BindPt(owner *Pt, schema *FieldSchema) {
 		pv.winKeyVal = [2][]string{}
 		pv.ptWindowRegistered = false
 	}
+	pv.ptWinHit = false
 	pv.bindPoint(owner.pt, owner.category, schema)
 	pv.dropped = owner.drop
 }
@@ -1548,9 +1552,7 @@ func (pv *PointView) PtWinHit() {
 		if len(pv.winKeyVal[0]) != len(pv.winKeyVal[1]) || len(pv.winKeyVal[0]) == 0 {
 			return
 		}
-		if v, ok := pv.ptWindowPool.Get(pv.winKeyVal[0], pv.winKeyVal[1]); ok {
-			v.Hit()
-		}
+		pv.ptWinHit = true
 	}
 }
 
@@ -1560,11 +1562,13 @@ func (pv *PointView) CallbackPtWinMove() (result []*point.Point) {
 		return pv.owner.CallbackPtWinMove()
 	}
 	if pv.ptWindowPool != nil && pv.ptWindowRegistered {
+		hit := pv.ptWinHit
+		pv.ptWinHit = false
 		if v, ok := pv.ptWindowPool.Get(pv.winKeyVal[0], pv.winKeyVal[1]); ok {
 			if pv.Dropped() {
-				result = v.Move(pv.Point())
+				result = v.MoveWithHit(pv.Point(), hit)
 			} else {
-				result = v.Move(nil)
+				result = v.MoveWithHit(nil, hit)
 			}
 		}
 	}

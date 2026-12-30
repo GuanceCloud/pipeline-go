@@ -2343,3 +2343,144 @@ func specValueType() vm.FunctionSpec {
 		},
 	}
 }
+
+type compiledCacheSetSite struct {
+	keyIdx int
+	valIdx int
+	expIdx int
+}
+
+func specCacheGet() vm.FunctionSpec {
+	return vm.FunctionSpec{
+		Name:    "cache_get",
+		MinArgs: 1,
+		MaxArgs: 1,
+		Effects: vm.EffectCache,
+		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
+			if len(expr.Param) != 1 {
+				return nil, errchain.NewErr(ctx.ScriptName(), expr.NamePos,
+					fmt.Sprintf("func %s expects 1 arg", expr.Name))
+			}
+			return nil, nil
+		},
+		Invoke: func(v *vm.VM, site *vm.CallSite, args []vm.Value, dst []vm.Value) (int, error) {
+			if site.ArgNames != nil && len(site.ArgNames) > 0 && site.ArgNames[0] != "" {
+				v.SetLocal(site.ArgNames[0], args[0])
+			}
+			if args[0].Kind != vm.KindString {
+				return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, 0), "param data type expect string")
+			}
+			pt, _ := vmHostPoint(v)
+			if pt == nil {
+				if len(dst) > 0 {
+					dst[0].SetNil()
+				}
+				return 1, nil
+			}
+			c := pt.GetCache()
+			if c == nil {
+				if len(dst) > 0 {
+					dst[0].SetNil()
+				}
+				return 1, nil
+			}
+			val, exist, errG := c.Get(args[0].Str)
+			if !exist || errG != nil {
+				if len(dst) > 0 {
+					dst[0].SetNil()
+				}
+				return 1, nil
+			}
+			if cv, ok := val.(cachedValue); ok {
+				if len(dst) > 0 {
+					dst[0] = v.Objects.FromAny(cv.val, cv.dtype)
+				}
+				return 1, nil
+			}
+			vtype := getValDtype(val)
+			if vtype == ast.Invalid {
+				if len(dst) > 0 {
+					dst[0].SetNil()
+				}
+				return 1, nil
+			}
+			if len(dst) > 0 {
+				dst[0] = v.Objects.FromAny(val, vtype)
+			}
+			return 1, nil
+		},
+	}
+}
+
+func specCacheSet() vm.FunctionSpec {
+	return vm.FunctionSpec{
+		Name:    "cache_set",
+		MinArgs: 2,
+		MaxArgs: 3,
+		Effects: vm.EffectCache,
+		Check: func(ctx *vm.CompileContext, expr *ast.CallExpr) (any, error) {
+			_, srcIdx, err := normalizeDeprecatedArgsCopy(expr.Param, []string{"key", "value", "exp"}, 2)
+			if err != nil {
+				return nil, errchain.NewErr(ctx.ScriptName(), expr.NamePos, err.Error())
+			}
+			cd := &compiledCacheSetSite{
+				keyIdx: srcIdx[0],
+				valIdx: srcIdx[1],
+				expIdx: srcIdx[2],
+			}
+			expr.PrivateData = cd
+			return cd, nil
+		},
+		Invoke: func(v *vm.VM, site *vm.CallSite, args []vm.Value, _ []vm.Value) (int, error) {
+			cd := site.ConstData.(*compiledCacheSetSite)
+			if site.ArgNames != nil {
+				for i, arg := range args {
+					if i < len(site.ArgNames) && site.ArgNames[i] != "" {
+						v.SetLocal(site.ArgNames[i], arg)
+					}
+				}
+			}
+			keyVal := args[cd.keyIdx]
+			if keyVal.Kind != vm.KindString {
+				return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, cd.keyIdx), "param data type expect string")
+			}
+			if len(keyVal.Str) > maxCacheStringBytes {
+				return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, cd.keyIdx),
+					fmt.Sprintf("cache_set key exceeds max size %d bytes", maxCacheStringBytes))
+			}
+
+			valVal := args[cd.valIdx]
+			goVal, valType := v.Objects.ToAny(valVal)
+			if errB := checkCompositeBounds(goVal, maxCacheCloneDepth, maxCacheCloneNodes, maxCacheStringBytes); errB != nil {
+				return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, cd.valIdx),
+					fmt.Sprintf("cache_set value invalid: %s", errB.Error()))
+			}
+
+			var expiration int64 = 100
+			if cd.expIdx >= 0 {
+				expVal := args[cd.expIdx]
+				if expVal.Kind != vm.KindInt {
+					return 0, errchain.NewErr(v.Program().Name, vmArgPos(site, cd.expIdx), "param data type expect int or nil")
+				}
+				expiration = expVal.Int()
+			}
+			if expiration > maxCacheExpirationSeconds {
+				expiration = maxCacheExpirationSeconds
+			}
+
+			pt, _ := vmHostPoint(v)
+			if pt == nil {
+				return 0, nil
+			}
+			c := pt.GetCache()
+			if c == nil {
+				return 0, nil
+			}
+			_ = c.Set(strings.Clone(keyVal.Str), cachedValue{
+				val:   cloneCacheValueForStore(goVal, valType),
+				dtype: valType,
+			}, time.Second*time.Duration(expiration))
+			return 0, nil
+		},
+	}
+}

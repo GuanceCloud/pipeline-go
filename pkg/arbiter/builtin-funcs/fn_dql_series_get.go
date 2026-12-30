@@ -319,11 +319,11 @@ func vmSeries(v *vm.VM, input vm.Value, name string, first bool) vm.Value {
 			}
 			return vm.ListRefValue(v.Objects.PutList(nil))
 		}
-		series, _ := v.Objects.ListSlice(seriesVal)
+		series, _ := v.Objects.ListReadOnly(seriesVal)
 		for _, s := range series {
 			var rows []vm.Value
 			if s.Kind == vm.KindList {
-				rows, _ = v.Objects.ListSlice(s)
+				rows, _ = v.Objects.ListReadOnly(s)
 			}
 			var values []vm.Value
 			if !first {

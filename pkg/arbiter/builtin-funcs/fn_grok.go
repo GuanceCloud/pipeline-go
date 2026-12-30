@@ -295,7 +295,7 @@ func lookupGrok(pattern string, extra map[string]string) (*grok.GrokRegexp, erro
 		// cold misses via per-shard singleflight.
 		return grokCache.GetOrLoad(pattern, func() (*grok.GrokRegexp, error) {
 			norP := PatternStorages{defaultPatterns}
-			p, err := grok.DenormalizePattern(pattern, norP)
+			p, err := grok.DenormalizePattern(strings.Clone(pattern), norP)
 			if err != nil {
 				return nil, err
 			}

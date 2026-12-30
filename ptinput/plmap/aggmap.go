@@ -141,6 +141,7 @@ func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time
 		a.data[cat] = catBuk
 	}
 
+	var created bool
 	buk, ok = catBuk[name]
 	if !ok {
 		maxBkt := a.maxBuckets
@@ -161,13 +162,17 @@ func (a *AggBuckets) CreateBucket(cat point.Category, name string, interval time
 		}
 		buk = newBucket(cat, name, interval, count,
 			keepValue, a.uploadDataFn, a.gTags, maxTG, maxCard)
+		buk.setExtraTag(constTags)
 		catBuk[name] = buk
 
 		buk.startScan()
+		created = true
 	}
 	a.Unlock()
 
-	buk.setExtraTag(constTags)
+	if !created {
+		buk.setExtraTag(constTags)
+	}
 }
 
 func (a *AggBuckets) SetUploadFunc(fn UploadFunc) {

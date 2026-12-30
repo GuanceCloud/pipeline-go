@@ -1,32 +1,87 @@
 package ptwindow
 
 import (
+	"slices"
+	"strings"
 	"sync"
-
-	"github.com/GuanceCloud/cliutils/pkg/hash"
 )
 
 const DefaultMaxWindowEntries = 10000
 
+// hashStringTuple computes an allocation-free length-delimited FNV-1a 64-bit
+// hash so tuples like ["1", "23"] and ["12", "3"] never share a hash encoding.
+func hashStringTuple(elems []string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, s := range elems {
+		n := uint64(len(s))
+		for shift := 0; shift < 64; shift += 8 {
+			h ^= (n >> shift) & 0xff
+			h *= prime64
+		}
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= prime64
+		}
+		h ^= 0xff
+		h *= prime64
+	}
+	return h
+}
+
+func cloneStrings(src []string) []string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]string, len(src))
+	for i, s := range src {
+		dst[i] = strings.Clone(s)
+	}
+	return dst
+}
+
+type windowEntry struct {
+	keys []string
+	vals []string
+	win  *PtWindow
+}
+
 type WindowPool struct {
 	sync.RWMutex
-	pool       map[[3]uint64]*PtWindow
+	pool       map[[3]uint64][]*windowEntry
+	entryCount int
 	deprecated bool
 	maxEntries int
 }
 
-func (m *WindowPool) Register(before, after int, k, v []string) {
-	key := [3]uint64{
-		hash.Fnv1aHash(k),
-		hash.Fnv1aHash(v),
+func windowPoolKey(k, v []string) [3]uint64 {
+	return [3]uint64{
+		hashStringTuple(k),
+		hashStringTuple(v),
 		uint64(len(k)),
 	}
+}
+
+func findWindowEntry(entries []*windowEntry, k, v []string) *PtWindow {
+	for _, e := range entries {
+		if slices.Equal(e.keys, k) && slices.Equal(e.vals, v) {
+			return e.win
+		}
+	}
+	return nil
+}
+
+func (m *WindowPool) Register(before, after int, k, v []string) {
+	key := windowPoolKey(k, v)
 
 	m.RLock()
-	_, ok := m.pool[key]
+	found := findWindowEntry(m.pool[key], k, v) != nil
 	deprecated := m.deprecated
 	m.RUnlock()
-	if deprecated || ok {
+	if deprecated || found {
 		return
 	}
 
@@ -37,10 +92,10 @@ func (m *WindowPool) Register(before, after int, k, v []string) {
 		return
 	}
 	if m.pool == nil {
-		m.pool = make(map[[3]uint64]*PtWindow)
+		m.pool = make(map[[3]uint64][]*windowEntry)
 	}
 
-	if _, ok := m.pool[key]; ok {
+	if findWindowEntry(m.pool[key], k, v) != nil {
 		return
 	}
 
@@ -48,19 +103,20 @@ func (m *WindowPool) Register(before, after int, k, v []string) {
 	if limit <= 0 {
 		limit = DefaultMaxWindowEntries
 	}
-	if len(m.pool) >= limit {
+	if m.entryCount >= limit {
 		return
 	}
 
-	m.pool[key] = NewWindow(before, after)
+	m.pool[key] = append(m.pool[key], &windowEntry{
+		keys: cloneStrings(k),
+		vals: cloneStrings(v),
+		win:  NewWindow(before, after),
+	})
+	m.entryCount++
 }
 
 func (m *WindowPool) Get(k, v []string) (*PtWindow, bool) {
-	key := [3]uint64{
-		hash.Fnv1aHash(k),
-		hash.Fnv1aHash(v),
-		uint64(len(k)),
-	}
+	key := windowPoolKey(k, v)
 
 	m.RLock()
 	defer m.RUnlock()
@@ -68,8 +124,8 @@ func (m *WindowPool) Get(k, v []string) (*PtWindow, bool) {
 	if m.deprecated {
 		return nil, false
 	}
-	w, ok := m.pool[key]
-	return w, ok
+	w := findWindowEntry(m.pool[key], k, v)
+	return w, w != nil
 }
 
 func (m *WindowPool) Deprecated() {
@@ -77,10 +133,13 @@ func (m *WindowPool) Deprecated() {
 	defer m.Unlock()
 
 	m.deprecated = true
-	for _, v := range m.pool {
-		v.deprecated()
+	for _, entries := range m.pool {
+		for _, e := range entries {
+			e.win.deprecated()
+		}
 	}
 	m.pool = nil
+	m.entryCount = 0
 }
 
 func NewManager() *WindowPool {
@@ -92,7 +151,7 @@ func NewManagerWithMaxEntries(maxEntries int) *WindowPool {
 		maxEntries = DefaultMaxWindowEntries
 	}
 	return &WindowPool{
-		pool:       make(map[[3]uint64]*PtWindow),
+		pool:       make(map[[3]uint64][]*windowEntry),
 		maxEntries: maxEntries,
 	}
 }

@@ -6,7 +6,7 @@ require (
 	github.com/DataDog/datadog-agent/pkg/obfuscate v0.47.1
 	github.com/GuanceCloud/cliutils v1.1.22-0.20260326081525-39733a0223bf
 	github.com/GuanceCloud/grok v1.2.2
-	github.com/GuanceCloud/platypus v0.3.5-0.20261229124445-4f68e2ee0683
+	github.com/GuanceCloud/platypus v0.3.5-0.20261230043626-0d0c67143125
 	github.com/antchfx/xmlquery v1.3.18
 	github.com/araddon/dateparse v0.0.0-20201001162425-8aadafed4dc4
 	github.com/avast/retry-go v3.0.0+incompatible

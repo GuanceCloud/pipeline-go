@@ -33,6 +33,7 @@ func TestTier1PromotedRegistryCoverage(t *testing.T) {
 		"format_int", "datetime", "timestamp", "adjust_timezone",
 		"set_measurement", "pt_name", "pt_kvs_set_map", "pt_kvs_keys",
 		"cover", "sql_cover", "slice_string", "sample", "value_type",
+		"cache_get", "cache_set",
 	}
 	for _, name := range promoted {
 		spec, ok := specs[name]
@@ -43,8 +44,8 @@ func TestTier1PromotedRegistryCoverage(t *testing.T) {
 		assert.Equal(t, name, regSpec.Name)
 	}
 
-	// 34 original Tier 1 + 2 valid_json/vaild_json + 26 newly promoted = 62 Tier 1 (61 native + use)
-	assert.Equal(t, 62, len(specs), "expected 62 Tier 1 specs (61 native + use)")
+	// 34 original Tier 1 + 2 valid_json/vaild_json + 28 newly promoted = 64 Tier 1 (63 native + use)
+	assert.Equal(t, 64, len(specs), "expected 64 Tier 1 specs (63 native + use)")
 }
 
 func runParityCaseWithSchemaBind(t *testing.T, script string, tags map[string]string, fields map[string]any) {
