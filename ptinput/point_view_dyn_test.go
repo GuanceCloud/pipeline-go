@@ -174,3 +174,99 @@ func TestPointViewDynamicRenameAndKeyTime(t *testing.T) {
 	assert.Nil(t, pt.KVs().Get("time"))
 	assert.Equal(t, int64(1792582819099000000), pt.Time().UnixNano())
 }
+
+func TestPointViewRenameKeyInvalidatesBaseKVIdx(t *testing.T) {
+	makeWidePt := func() *point.Point {
+		kvs := make(point.KVs, 0, 20)
+		for i := 0; i < 20; i++ {
+			kvs = kvs.Add(fmt.Sprintf("f%02d", i), fmt.Sprintf("val%02d", i))
+		}
+		return point.NewPoint("svc", kvs, point.DefaultLoggingOptions()...)
+	}
+	schema := NewFieldSchema("unrelated_schema_key")
+
+	t.Run("overwrite_existing_target_compacts_without_panic", func(t *testing.T) {
+		pt := makeWidePt()
+		pv := AcquirePointView()
+		defer ReleasePointView(pv)
+		pv.Bind(pt, point.Logging, schema)
+
+		// Read-only access builds baseKVIdx (> baseKVMapThreshold=16 fields).
+		v0, ok := pv.GetVMValue("f00")
+		require.True(t, ok)
+		assert.Equal(t, "val00", v0.Str)
+		require.True(t, pv.baseKVBuilt)
+
+		// Rename over an existing key triggers compactKVsAndRemap when Commit() is a no-op.
+		require.NoError(t, pv.RenameKey("f00", "f01"))
+		assert.False(t, pv.baseKVBuilt)
+
+		_, okOld := pv.GetVMValue("f00")
+		assert.False(t, okOld, "renamed source key must not remain visible via stale baseKVIdx")
+
+		vNew, okNew := pv.GetVMValue("f01")
+		require.True(t, okNew)
+		assert.Equal(t, "val00", vNew.Str)
+
+		// Reading the former highest-index key must not panic out of range.
+		for i := 2; i < 20; i++ {
+			k := fmt.Sprintf("f%02d", i)
+			v, ok := pv.GetVMValue(k)
+			require.True(t, ok, "key %s should exist", k)
+			assert.Equal(t, fmt.Sprintf("val%02d", i), v.Str)
+		}
+	})
+
+	t.Run("rename_to_new_key_updates_lookup", func(t *testing.T) {
+		pt := makeWidePt()
+		pv := AcquirePointView()
+		defer ReleasePointView(pv)
+		pv.Bind(pt, point.Logging, schema)
+
+		_, ok := pv.GetVMValue("f02")
+		require.True(t, ok)
+		require.True(t, pv.baseKVBuilt)
+
+		require.NoError(t, pv.RenameKey("f02", "brand_new"))
+		assert.False(t, pv.baseKVBuilt)
+
+		_, okOld := pv.GetVMValue("f02")
+		assert.False(t, okOld)
+
+		vNew, okNew := pv.GetVMValue("brand_new")
+		require.True(t, okNew)
+		assert.Equal(t, "val02", vNew.Str)
+	})
+}
+
+func TestPointViewOversizedDynMapsEvictedOnCommitAndReset(t *testing.T) {
+	const wideFields = maxPooledDynIdx + 88 // 600 > maxPooledDynIdx (512)
+	kvs := make(point.KVs, 0, wideFields)
+	for i := 0; i < wideFields; i++ {
+		kvs = kvs.Add(fmt.Sprintf("k%04d", i), int64(i))
+	}
+	pt := point.NewPoint("svc", kvs, point.DefaultLoggingOptions()...)
+	schema := NewFieldSchema("unrelated")
+
+	pv := AcquirePointView()
+	defer ReleasePointView(pv)
+	pv.Bind(pt, point.Logging, schema)
+
+	for i := 0; i < wideFields; i++ {
+		_, ok := pv.GetVMValue(fmt.Sprintf("k%04d", i))
+		require.True(t, ok)
+		pv.SetVMValue(fmt.Sprintf("d%04d", i), vm.IntValue(int64(i)), false)
+	}
+	require.Greater(t, len(pv.baseKVIdx), maxPooledDynIdx)
+	require.Greater(t, len(pv.dynIdx), maxPooledDynIdx)
+
+	pv.Commit()
+	assert.Nil(t, pv.baseKVIdx, "oversized baseKVIdx must be released instead of retained after Commit")
+	assert.Nil(t, pv.dynIdx, "oversized dynIdx must be released instead of retained after Commit")
+	assert.False(t, pv.baseKVBuilt)
+
+	pv.Reset()
+	assert.Nil(t, pv.baseKVIdx)
+	assert.Nil(t, pv.dynIdx)
+	assert.Zero(t, cap(pv.dynCells))
+}

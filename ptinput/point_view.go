@@ -767,6 +767,18 @@ func (pv *PointView) DeleteSlot(slot FieldSlot) {
 	c.state = slotDeleted
 }
 
+func (pv *PointView) invalidateBaseKVIdx() {
+	if !pv.baseKVBuilt {
+		return
+	}
+	if len(pv.baseKVIdx) > maxPooledDynIdx {
+		pv.baseKVIdx = nil
+	} else if len(pv.baseKVIdx) > 0 {
+		clear(pv.baseKVIdx)
+	}
+	pv.baseKVBuilt = false
+}
+
 func (pv *PointView) resetDynState(checkCap bool) {
 	if len(pv.dynCells) > 0 {
 		clear(pv.dynCells)
@@ -779,20 +791,13 @@ func (pv *PointView) resetDynState(checkCap bool) {
 		pv.dynCells = nil
 	}
 	if pv.dynIdx != nil {
-		if checkCap && len(pv.dynIdx) > maxPooledDynIdx {
+		if len(pv.dynIdx) > maxPooledDynIdx {
 			pv.dynIdx = nil
 		} else if len(pv.dynIdx) > 0 {
 			clear(pv.dynIdx)
 		}
 	}
-	if pv.baseKVBuilt {
-		if checkCap && len(pv.baseKVIdx) > maxPooledDynIdx {
-			pv.baseKVIdx = nil
-		} else if len(pv.baseKVIdx) > 0 {
-			clear(pv.baseKVIdx)
-		}
-		pv.baseKVBuilt = false
-	}
+	pv.invalidateBaseKVIdx()
 }
 
 func (pv *PointView) lookupDyn(key string) (int, bool) {
@@ -1009,6 +1014,7 @@ func (pv *PointView) compactKVsAndRemap(kvs point.KVs) {
 		}
 	}
 	pv.pt.PBPoint().Fields = kvs
+	pv.invalidateBaseKVIdx()
 }
 
 // PlInputPt implementation on *PointView:
@@ -1262,6 +1268,7 @@ func (pv *PointView) RenameKey(from, to string) error {
 	}
 	movedKV := kvs[idxFrom]
 	movedKV.Key = to
+	pv.invalidateBaseKVIdx()
 	if fromInSchema {
 		pv.cells[fromSlot] = slotCell{}
 	}
