@@ -209,7 +209,7 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 	case "trim":
 		return one(dst, vm.StringValue(trimString(x.Str, y.Str, a[2].Int())))
 	case "str_join":
-		list, _ := v.Objects.ListSlice(x)
+		list, _ := v.Objects.ListReadOnly(x)
 		r, err := joinVMStringsBounded(list, y.Str)
 		if err != nil {
 			return 0, err
@@ -476,16 +476,27 @@ func fastAppend(v *vm.VM, args, dst []vm.Value) (int, error) {
 	if len(args) == 0 || args[0].Kind != vm.KindList {
 		return 0, errors.New("param li with unsupported value type")
 	}
-	src, _ := v.Objects.ListSlice(args[0])
-	if len(args) == 1 && len(src) == 0 {
-		if s := shapes(v, false); s != nil && s.nilContainers[args[0]] {
-			return one(dst, typedNil(v, vm.ListRefValue(v.Objects.PutList(nil))))
+	if len(args) == 1 {
+		src, ok := v.Objects.ListReadOnly(args[0])
+		if !ok {
+			return 0, errors.New("param li with unsupported value type")
 		}
+		if len(src) == 0 {
+			if s := shapes(v, false); s != nil && s.nilContainers[args[0]] {
+				return one(dst, typedNil(v, vm.ListRefValue(v.Objects.PutList(nil))))
+			}
+		}
+		return one(dst, vm.ListRefValue(v.Objects.PutListCopy(src)))
 	}
-	out := make([]vm.Value, len(src)+len(args)-1)
-	copy(out, src)
-	copy(out[len(src):], args[1:])
-	return one(dst, vm.ListRefValue(v.Objects.PutList(out)))
+	cur := args[0]
+	for _, elem := range args[1:] {
+		next, ok := v.Objects.AppendList(cur, elem)
+		if !ok {
+			return 0, errors.New("param li with unsupported value type")
+		}
+		cur = next
+	}
+	return one(dst, cur)
 }
 
 func fastGeoIP(v *vm.VM, ipStr string, dst []vm.Value) (int, error) {
