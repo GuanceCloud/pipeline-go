@@ -605,7 +605,7 @@ func fastAppend(v *vm.VM, args, dst []vm.Value) (int, error) {
 		}
 		return one(dst, vm.ListRefValue(v.Objects.PutListCopy(src)))
 	}
-	if err := chargeVMMemory(v, int64(len(args)-1)*32); err != nil {
+	if err := chargeVMMemory(v, int64(len(args)-1)*128); err != nil {
 		return 0, err
 	}
 	cur := args[0]
