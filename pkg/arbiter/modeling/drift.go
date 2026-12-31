@@ -497,6 +497,227 @@ func computePairDrift(fname string, left, right FeatureState) *FeatureDrift {
 			},
 		}
 
+	case *EmaState:
+		r := right.(*EmaState)
+		pooled := pooledStdDev(l.StdDev, r.StdDev)
+		gap := math.Abs((r.Value - l.Value) + (r.MeanResidual - l.MeanResidual))
+		shift := normalizedShift(gap, pooled)
+		score := ClampF64(1.0-math.Exp(-shift*0.35), 0.0, 1.0)
+		return &FeatureDrift{
+			FeatureName:   fname,
+			PrimitiveType: string(PrimitiveEMA),
+			DriftScore:    score,
+			Status:        DriftStatus(score),
+			Metrics: map[string]any{
+				"mean_shift_sigma": shift,
+				"left_value":       l.Value,
+				"right_value":      r.Value,
+			},
+		}
+
+	case *HyperLogLogState:
+		r := right.(*HyperLogLogState)
+		precision := l.Precision
+		if r.Precision < precision {
+			precision = r.Precision
+		}
+		leftCard, okL := l.CardinalityAtPrecision(precision)
+		rightCard, okR := r.CardinalityAtPrecision(precision)
+		if !okL || !okR {
+			return &FeatureDrift{
+				FeatureName:   fname,
+				PrimitiveType: string(PrimitiveHyperLogLog),
+				DriftScore:    1.0,
+				Status:        "incompatible",
+				Metrics:       map[string]any{"invalid_registers": true},
+			}
+		}
+		maxC := leftCard
+		if rightCard > maxC {
+			maxC = rightCard
+		}
+		if maxC < 1 {
+			maxC = 1
+		}
+		var diff uint64
+		if leftCard >= rightCard {
+			diff = leftCard - rightCard
+		} else {
+			diff = rightCard - leftCard
+		}
+		rel := float64(diff) / float64(maxC)
+		score := ClampF64(rel, 0.0, 1.0)
+		return &FeatureDrift{
+			FeatureName:   fname,
+			PrimitiveType: string(PrimitiveHyperLogLog),
+			DriftScore:    score,
+			Status:        DriftStatus(score),
+			Metrics: map[string]any{
+				"left_cardinality":  leftCard,
+				"right_cardinality": rightCard,
+				"precision":         int(precision),
+				"relative_diff":     rel,
+			},
+		}
+
+	case *ContextualNumericState:
+		r := right.(*ContextualNumericState)
+		maxCtxDrift := 0.0
+		commonContexts := 0
+		perCtx := make(map[string]any)
+		lKeys := make([]string, 0, len(l.Contexts))
+		for ctx := range l.Contexts {
+			lKeys = append(lKeys, ctx)
+		}
+		sort.Strings(lKeys)
+		for _, ctx := range lKeys {
+			lSt := l.Contexts[ctx]
+			rSt, ok := r.Contexts[ctx]
+			if !ok || lSt == nil || rSt == nil {
+				continue
+			}
+			commonContexts++
+			s1 := lSt.ScoringStdDev()
+			s2 := rSt.ScoringStdDev()
+			dm := math.Abs((rSt.Mean - lSt.Mean) + (rSt.MeanResidual - lSt.MeanResidual))
+			psi := symmetricGaussianPSI(dm, s1, s2)
+			ctxScore := ClampF64(1.0-math.Exp(-psi*0.8), 0.0, 1.0)
+			if ctxScore > maxCtxDrift {
+				maxCtxDrift = ctxScore
+			}
+			perCtx[ctx] = map[string]any{
+				"drift_score": ctxScore,
+				"psi":         psi,
+				"left_mean":   lSt.Mean,
+				"right_mean":  rSt.Mean,
+			}
+		}
+		unionSet := make(map[string]struct{}, len(l.Contexts)+len(r.Contexts))
+		for k := range l.Contexts {
+			unionSet[k] = struct{}{}
+		}
+		for k := range r.Contexts {
+			unionSet[k] = struct{}{}
+		}
+		contextJaccardDrift := 0.0
+		if len(unionSet) > 0 {
+			contextJaccardDrift = 1.0 - float64(commonContexts)/float64(len(unionSet))
+		}
+		shareJSD := jsdMaps(contextualShareMap(l), contextualShareMap(r))
+		globalS1 := l.Global.ScoringStdDev()
+		globalS2 := r.Global.ScoringStdDev()
+		globalDM := math.Abs((r.Global.Mean - l.Global.Mean) + (r.Global.MeanResidual - l.Global.MeanResidual))
+		globalPSI := symmetricGaussianPSI(globalDM, globalS1, globalS2)
+		globalScore := ClampF64(1.0-math.Exp(-globalPSI*0.8), 0.0, 1.0)
+		var score float64
+		if commonContexts > 0 {
+			score = ClampF64(math.Max(math.Max(maxCtxDrift, shareJSD), math.Max(contextJaccardDrift*0.5, globalScore*0.5)), 0.0, 1.0)
+		} else {
+			score = ClampF64(math.Max(math.Max(contextJaccardDrift, shareJSD), globalScore), 0.0, 1.0)
+		}
+		return &FeatureDrift{
+			FeatureName:   fname,
+			PrimitiveType: string(PrimitiveContextualNumeric),
+			DriftScore:    score,
+			Status:        DriftStatus(score),
+			PSI:           Float64Ptr(globalPSI),
+			JSD:           Float64Ptr(shareJSD),
+			Metrics: map[string]any{
+				"common_contexts":       commonContexts,
+				"left_contexts":         len(l.Contexts),
+				"right_contexts":        len(r.Contexts),
+				"context_jaccard_drift": contextJaccardDrift,
+				"context_share_jsd":     shareJSD,
+				"global_drift_score":    globalScore,
+				"per_context":           perCtx,
+			},
+		}
+
+	case *QuantileState:
+		r := right.(*QuantileState)
+		// Symmetric decile bin edges (union of left and right deciles) so drift(A, B) == drift(B, A).
+		edges := make([]float64, 0, 18)
+		if l.Max > l.Min {
+			for i := 1; i < 10; i++ {
+				edges = append(edges, l.Quantile(float64(i)/10.0))
+			}
+		}
+		if r.Max > r.Min {
+			for i := 1; i < 10; i++ {
+				edges = append(edges, r.Quantile(float64(i)/10.0))
+			}
+		}
+		if len(edges) == 0 {
+			lo := math.Min(l.Min, r.Min)
+			hi := math.Max(l.Max, r.Max)
+			if hi > lo {
+				for i := 1; i < 10; i++ {
+					edges = append(edges, lo+(hi-lo)*(float64(i)/10.0))
+				}
+			} else {
+				edges = append(edges, lo)
+			}
+		}
+		sort.Slice(edges, func(i, j int) bool { return totalCmpF64(edges[i], edges[j]) < 0 })
+		deduped := edges[:0]
+		for _, e := range edges {
+			if len(deduped) > 0 {
+				prev := deduped[len(deduped)-1]
+				if math.Abs(e-prev) <= 1e-12*math.Max(math.Abs(e), math.Abs(prev)) {
+					continue
+				}
+			}
+			deduped = append(deduped, e)
+		}
+		edges = deduped
+
+		lProbs := make([]float64, 0, len(edges)+1)
+		rProbs := make([]float64, 0, len(edges)+1)
+		prevL := 0.0
+		prevR := 0.0
+		for _, e := range edges {
+			cl := l.CDF(e)
+			cr := r.CDF(e)
+			lProbs = append(lProbs, math.Max(cl-prevL, 0.0))
+			rProbs = append(rProbs, math.Max(cr-prevR, 0.0))
+			prevL = cl
+			prevR = cr
+		}
+		lProbs = append(lProbs, math.Max(1.0-prevL, 0.0))
+		rProbs = append(rProbs, math.Max(1.0-prevR, 0.0))
+
+		psi := psiVecs(lProbs, rProbs)
+		w1 := 0.0
+		const steps = 20
+		for i := 0; i < steps; i++ {
+			q := (float64(i) + 0.5) / float64(steps)
+			w1 += math.Abs(l.Quantile(q) - r.Quantile(q))
+		}
+		w1 /= float64(steps)
+
+		lIQR := math.Max(math.Abs(l.Quantile(0.75)-l.Quantile(0.25)), math.Abs(l.Max-l.Min)*0.1)
+		rIQR := math.Max(math.Abs(r.Quantile(0.75)-r.Quantile(0.25)), math.Abs(r.Max-r.Min)*0.1)
+		iqrScale := 0.5 * (lIQR + rIQR)
+		relW1 := normalizedShift(w1, iqrScale)
+		score := ClampF64(math.Max(psi, relW1*0.25), 0.0, 1.0)
+		return &FeatureDrift{
+			FeatureName:   fname,
+			PrimitiveType: string(PrimitiveQuantile),
+			DriftScore:    score,
+			Status:        DriftStatus(math.Max(score, psi)),
+			PSI:           Float64Ptr(psi),
+			Wasserstein1:  Float64Ptr(w1),
+			Metrics: map[string]any{
+				"psi":                   psi,
+				"wasserstein_1":         w1,
+				"relative_wasserstein_1": relW1,
+				"left_p50":              l.P50,
+				"right_p50":             r.P50,
+				"left_p95":              l.P95,
+				"right_p95":             r.P95,
+			},
+		}
+
 	default:
 		return &FeatureDrift{
 			FeatureName:   fname,
@@ -505,6 +726,51 @@ func computePairDrift(fname string, left, right FeatureState) *FeatureDrift {
 			Status:        "incompatible",
 		}
 	}
+}
+
+func contextualShareMap(cn *ContextualNumericState) map[string]float64 {
+	m := make(map[string]float64, len(cn.Contexts))
+	if len(cn.Contexts) == 0 {
+		return m
+	}
+	keys := make([]string, 0, len(cn.Contexts))
+	for k := range cn.Contexts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if cn.DecayHalfLifeSecs != nil {
+		hl := *cn.DecayHalfLifeSecs
+		refTS := cn.Global.LastTSMS
+		sumW := 0.0
+		for _, k := range keys {
+			if st := cn.Contexts[k]; st != nil {
+				sumW += contextDecayedMass(st, refTS, hl)
+			}
+		}
+		if sumW > 0.0 && IsFinite(sumW) {
+			for _, k := range keys {
+				if st := cn.Contexts[k]; st != nil {
+					w := contextDecayedMass(st, refTS, hl)
+					m[k] = ClampF64(w/sumW, 0.0, 1.0)
+				}
+			}
+			return m
+		}
+	}
+	var sumC float64
+	for _, k := range keys {
+		if st := cn.Contexts[k]; st != nil {
+			sumC += float64(st.Count)
+		}
+	}
+	if sumC > 0.0 {
+		for _, k := range keys {
+			if st := cn.Contexts[k]; st != nil {
+				m[k] = float64(st.Count) / sumC
+			}
+		}
+	}
+	return m
 }
 
 func symmetricGaussianPSI(dm, s1, s2 float64) float64 {

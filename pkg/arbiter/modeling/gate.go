@@ -115,6 +115,16 @@ func resolvePeerKeys(spec ModelSpec, entityKey string, reqFallbacks []string) []
 	return out
 }
 
+func isScorableForObs(st FeatureState, obs Observation, evalTSMS int64) bool {
+	if st == nil {
+		return false
+	}
+	if cn, ok := st.(*ContextualNumericState); ok && obs.Kind == ObsContextual {
+		return cn.IsScorableForContext(obs.Context)
+	}
+	return st.IsScorable(evalTSMS)
+}
+
 func peerFeatureCompatible(primary FeatureState, spec *FeatureSpec, peer FeatureState) bool {
 	if primary != nil {
 		if primary.Type() != peer.Type() {
@@ -524,17 +534,19 @@ func (eng *Engine) Evaluate(spec ModelSpec, primary *EntityState, req EvalReques
 			}
 		}
 
-		evaluatePeer := func() (string, *FeatureEval, error) {
+		evaluatePeer := func() (string, *FeatureEval, bool, error) {
 			if peers == nil || len(fallbackKeys) == 0 {
-				return "", nil, nil
+				return "", nil, false, nil
 			}
+			var globalKey string
+			var globalFE *FeatureEval
 			for _, fk := range fallbackKeys {
 				peerEnt := peers(fk)
 				if peerEnt == nil {
 					continue
 				}
 				if peerEnt.isManifestUnloaded(fname) {
-					return "", nil, fmt.Errorf("evaluate peer %q feature %q: %w", fk, fname, ErrUnloadedFeature)
+					return "", nil, false, fmt.Errorf("evaluate peer %q feature %q: %w", fk, fname, ErrUnloadedFeature)
 				}
 				if peerEnt.Features == nil {
 					continue
@@ -546,7 +558,9 @@ func (eng *Engine) Evaluate(spec ModelSpec, primary *EntityState, req EvalReques
 				if !peerFeatureCompatible(primarySt, fspecPtr, peerSt) {
 					continue
 				}
-				if !peerSt.IsScorable(req.EventTSMS) {
+				obsScorable := isScorableForObs(peerSt, obs, req.EventTSMS)
+				generalScorable := obsScorable || peerSt.IsScorable(req.EventTSMS)
+				if !generalScorable {
 					continue
 				}
 				if minPeerSamples > 0 && peerSt.SampleCount() < minPeerSamples {
@@ -565,13 +579,13 @@ func (eng *Engine) Evaluate(spec ModelSpec, primary *EntityState, req EvalReques
 					if peerRD, okR := peerSt.(*RollingDistinctState); okR && obs.Kind == ObsCategory {
 						proj, perr := primaryRD.ProjectItemBucketDistinct(obs.Category, req.EventTSMS)
 						if perr != nil {
-							return "", nil, perr
+							return "", nil, false, perr
 						}
 						peerFE, err = peerRD.EvaluateCount(fname, float64(proj), req.EventTSMS, minSamples, peerDir)
 					} else if peerRD, okR := peerSt.(*RollingDistinctState); okR && obs.Kind == ObsCategoryBatch {
 						proj, perr := primaryRD.ProjectBatchDistinct(obs.BatchItems, req.EventTSMS)
 						if perr != nil {
-							return "", nil, perr
+							return "", nil, false, perr
 						}
 						peerFE, err = peerRD.EvaluateCount(fname, float64(proj), req.EventTSMS, minSamples, peerDir)
 					} else {
@@ -584,11 +598,20 @@ func (eng *Engine) Evaluate(spec ModelSpec, primary *EntityState, req EvalReques
 					if errors.Is(err, ErrFeatureTypeMismatch) {
 						continue
 					}
-					return "", nil, fmt.Errorf("evaluate peer %q feature %q: %w", fk, fname, err)
+					return "", nil, false, fmt.Errorf("evaluate peer %q feature %q: %w", fk, fname, err)
 				}
-				return fk, peerFE, nil
+				if obsScorable {
+					return fk, peerFE, true, nil
+				}
+				if globalFE == nil {
+					globalKey = fk
+					globalFE = peerFE
+				}
 			}
-			return "", nil, nil
+			if globalFE != nil {
+				return globalKey, globalFE, false, nil
+			}
+			return "", nil, false, nil
 		}
 
 		if primaryFE != nil {
@@ -600,7 +623,8 @@ func (eng *Engine) Evaluate(spec ModelSpec, primary *EntityState, req EvalReques
 				bestPrimaryMaturity = primaryFE.Maturity
 			}
 			minScorable := primarySt.MinScorableSamples()
-			primaryUnscorable := !primarySt.IsScorable(req.EventTSMS)
+			primaryGloballyScorable := primarySt.IsScorable(req.EventTSMS)
+			primaryUnscorable := !isScorableForObs(primarySt, obs, req.EventTSMS)
 			primaryFE.Unscorable = primaryUnscorable
 			n := float64(primaryFE.EffectiveSamples)
 
@@ -626,72 +650,86 @@ func (eng *Engine) Evaluate(spec ModelSpec, primary *EntityState, req EvalReques
 			shouldEvalPeer := len(fallbackKeys) > 0 && (isColdOrWarming || peerMode != PeerColdOnly)
 
 			if shouldEvalPeer {
-				fk, peerFE, err := evaluatePeer()
+				fk, peerFE, peerObsScorable, err := evaluatePeer()
 				if err != nil {
 					return nil, err
 				}
 				if peerFE != nil {
-					if !IsFinite(peerFE.Score) {
-						peerFE.Score = 1.0
-					}
-					selfScore := primaryFE.Score
-					peerScore := peerFE.Score
-					var w, blended float64
-					switch peerMode {
-					case PeerColdOnly:
-						if primaryUnscorable {
-							w = 0.0
-						} else {
-							w = n / (n + effShrinkK)
+					// When a peer also lacks context-specific stats (!peerObsScorable) and the primary
+					// entity is already globally mature, do NOT override primary's global score with peer's global.
+					primaryMatureGlobal := primaryGloballyScorable &&
+						primaryFE.Maturity.Rank() >= MaturityMature.Rank() &&
+						n >= effShrinkK
+					skipGlobalPeerOverride := !peerObsScorable &&
+						primaryMatureGlobal &&
+						peerMode == PeerColdOnly
+					if !skipGlobalPeerOverride {
+						if !IsFinite(peerFE.Score) {
+							peerFE.Score = 1.0
 						}
-						blended = ClampF64(w*selfScore+(1.0-w)*peerScore, 0.0, 1.0)
-					case PeerAlwaysBlend:
-						if primaryUnscorable {
-							w = 0.0
-						} else {
-							w = math.Min(n/(n+effShrinkK), 1.0-peerBlendWeight)
-						}
-						blended = ClampF64(w*selfScore+(1.0-w)*peerScore, 0.0, 1.0)
-					case PeerDualMax:
-						if isColdOrWarming {
-							if primaryUnscorable {
+						effPrimaryUnscorable := primaryUnscorable && (peerObsScorable || !primaryGloballyScorable)
+						effColdOrWarming := effPrimaryUnscorable ||
+							primaryFE.Maturity == MaturityCold ||
+							(primaryFE.Maturity.Rank() < MaturityMature.Rank() && n < effShrinkK)
+						selfScore := primaryFE.Score
+						peerScore := peerFE.Score
+						var w, blended float64
+						switch peerMode {
+						case PeerColdOnly:
+							if effPrimaryUnscorable {
 								w = 0.0
 							} else {
 								w = n / (n + effShrinkK)
 							}
 							blended = ClampF64(w*selfScore+(1.0-w)*peerScore, 0.0, 1.0)
-						} else {
-							w = 1.0
-							scaledPeer := ClampF64(peerBlendWeight*peerScore, 0.0, 1.0)
-							blended = ClampF64(math.Max(selfScore, scaledPeer), 0.0, 1.0)
+						case PeerAlwaysBlend:
+							if effPrimaryUnscorable {
+								w = 0.0
+							} else {
+								w = math.Min(n/(n+effShrinkK), 1.0-peerBlendWeight)
+							}
+							blended = ClampF64(w*selfScore+(1.0-w)*peerScore, 0.0, 1.0)
+						case PeerDualMax:
+							if effColdOrWarming {
+								if effPrimaryUnscorable {
+									w = 0.0
+								} else {
+									w = n / (n + effShrinkK)
+								}
+								blended = ClampF64(w*selfScore+(1.0-w)*peerScore, 0.0, 1.0)
+							} else {
+								w = 1.0
+								scaledPeer := ClampF64(peerBlendWeight*peerScore, 0.0, 1.0)
+								blended = ClampF64(math.Max(selfScore, scaledPeer), 0.0, 1.0)
+							}
 						}
-					}
-					if !IsFinite(blended) {
-						blended = 1.0
-					}
-					if fallbackKeyUsed == "" {
-						fallbackKeyUsed = fk
-					}
-					if primaryFE.Metrics == nil {
-						primaryFE.Metrics = make(map[string]any)
-					}
-					primaryFE.Metrics["fallback_used"] = true
-					primaryFE.Metrics["fallback_key"] = fk
-					primaryFE.Metrics["peer_mode"] = string(peerMode)
-					primaryFE.Metrics["entity_weight"] = w
-					primaryFE.Metrics["self_score"] = selfScore
-					primaryFE.Metrics["peer_score"] = peerScore
-					if w == 0.0 {
-						primaryFE.Reasons = nil
-						primaryFE.Unscorable = false
-					}
-					if peerScore >= elevThresh {
-						for _, pr := range peerFE.Reasons {
-							primaryFE.Reasons = append(primaryFE.Reasons, fmt.Sprintf("peer_fallback(%s): %s", fk, pr))
+						if !IsFinite(blended) {
+							blended = 1.0
 						}
+						if fallbackKeyUsed == "" {
+							fallbackKeyUsed = fk
+						}
+						if primaryFE.Metrics == nil {
+							primaryFE.Metrics = make(map[string]any)
+						}
+						primaryFE.Metrics["fallback_used"] = true
+						primaryFE.Metrics["fallback_key"] = fk
+						primaryFE.Metrics["peer_mode"] = string(peerMode)
+						primaryFE.Metrics["entity_weight"] = w
+						primaryFE.Metrics["self_score"] = selfScore
+						primaryFE.Metrics["peer_score"] = peerScore
+						if w == 0.0 {
+							primaryFE.Reasons = nil
+							primaryFE.Unscorable = false
+						}
+						if peerScore >= elevThresh {
+							for _, pr := range peerFE.Reasons {
+								primaryFE.Reasons = append(primaryFE.Reasons, fmt.Sprintf("peer_fallback(%s): %s", fk, pr))
+							}
+						}
+						primaryFE.Score = blended
+						primaryFE.Status = "ok"
 					}
-					primaryFE.Score = blended
-					primaryFE.Status = "ok"
 				}
 			}
 
@@ -707,7 +745,7 @@ func (eng *Engine) Evaluate(spec ModelSpec, primary *EntityState, req EvalReques
 			}
 			featuresOut[fname] = primaryFE
 		} else {
-			fk, peerFE, err := evaluatePeer()
+			fk, peerFE, _, err := evaluatePeer()
 			if err != nil {
 				return nil, err
 			}
@@ -1078,6 +1116,147 @@ func applySingleOp(entity *EntityState, fname string, op FeatureOp, eventTSMS in
 		}
 		if err := s.ObserveBatch(op.BatchCount, op.BatchMean, op.BatchM2, op.BatchMin, op.BatchMax, op.BatchLast, eventTSMS); err != nil {
 			return err
+		}
+		entity.Features[fname] = s
+		return nil
+
+	case OpUpdateEMA:
+		if existing != nil {
+			s, ok := existing.(*EmaState)
+			if !ok {
+				return fmt.Errorf("%w: expected %s, got %s", ErrFeatureTypeMismatch, existing.Type(), PrimitiveEMA)
+			}
+			return s.Update(op.Value, op.HalfLifeSecs, eventTSMS)
+		}
+		effHL := DefaultEMAHalfLifeSecs
+		if op.HalfLifeSecs != nil {
+			effHL = *op.HalfLifeSecs
+		} else if fspec.HalfLifeSecs != nil {
+			effHL = *fspec.HalfLifeSecs
+		} else if fspec.DecayHalfLifeSecs != nil {
+			effHL = *fspec.DecayHalfLifeSecs
+		}
+		s, err := NewEmaState(op.Value, effHL, eventTSMS)
+		if err != nil {
+			return err
+		}
+		entity.Features[fname] = s
+		return nil
+
+	case OpObserveHLL, OpObserveHLLBatch:
+		if existing != nil {
+			s, ok := existing.(*HyperLogLogState)
+			if !ok {
+				return fmt.Errorf("%w: expected %s, got %s", ErrFeatureTypeMismatch, existing.Type(), PrimitiveHyperLogLog)
+			}
+			if op.Kind == OpObserveHLLBatch {
+				if len(op.Items) == 0 {
+					return nil
+				}
+				return s.ObserveBatch(op.Items)
+			}
+			_, err := s.Observe(op.Item)
+			return err
+		}
+		if op.Kind == OpObserveHLLBatch && len(op.Items) == 0 {
+			return nil
+		}
+		p := DefaultHLLPrecision
+		if op.Precision != nil {
+			p = *op.Precision
+		} else if fspec.Precision != nil {
+			p = *fspec.Precision
+		}
+		s, err := NewHyperLogLogState(p)
+		if err != nil {
+			return err
+		}
+		if op.Kind == OpObserveHLLBatch {
+			if err := s.ObserveBatch(op.Items); err != nil {
+				return err
+			}
+		} else {
+			if _, err := s.Observe(op.Item); err != nil {
+				return err
+			}
+		}
+		entity.Features[fname] = s
+		return nil
+
+	case OpObserveContextualNumeric:
+		effMax := DefaultMaxContexts
+		if op.MaxContexts != nil {
+			effMax = *op.MaxContexts
+		} else if fspec.MaxContexts != nil {
+			effMax = *fspec.MaxContexts
+		}
+		effClamp := op.ClampSigma
+		if effClamp == nil {
+			effClamp = fspec.ClampSigma
+		}
+		effDecay := op.DecayHalfLifeSecs
+		if effDecay == nil {
+			effDecay = fspec.DecayHalfLifeSecs
+		}
+		if existing != nil {
+			s, ok := existing.(*ContextualNumericState)
+			if !ok {
+				return fmt.Errorf("%w: expected %s, got %s", ErrFeatureTypeMismatch, existing.Type(), PrimitiveContextualNumeric)
+			}
+			if op.MaxContexts != nil {
+				if err := validateContextualParams(*op.MaxContexts, nil, nil); err != nil {
+					return err
+				}
+			}
+			return s.Observe(op.Context, op.Value, eventTSMS, effClamp, effDecay)
+		}
+		s, err := NewContextualNumericState(effMax, effClamp, effDecay)
+		if err != nil {
+			return err
+		}
+		if err := s.Observe(op.Context, op.Value, eventTSMS, effClamp, effDecay); err != nil {
+			return err
+		}
+		entity.Features[fname] = s
+		return nil
+
+	case OpObserveQuantile, OpObserveQuantileBatch:
+		if existing != nil {
+			s, ok := existing.(*QuantileState)
+			if !ok {
+				return fmt.Errorf("%w: expected %s, got %s", ErrFeatureTypeMismatch, existing.Type(), PrimitiveQuantile)
+			}
+			if op.MaxCentroids != nil {
+				if err := s.SetMaxCentroids(*op.MaxCentroids); err != nil {
+					return err
+				}
+			}
+			if op.Kind == OpObserveQuantileBatch {
+				return s.ObserveBatch(op.Values)
+			}
+			return s.Observe(op.Value)
+		}
+		if op.Kind == OpObserveQuantileBatch && len(op.Values) == 0 {
+			return nil
+		}
+		effMC := DefaultMaxCentroids
+		if op.MaxCentroids != nil {
+			effMC = *op.MaxCentroids
+		} else if fspec.MaxCentroids != nil {
+			effMC = *fspec.MaxCentroids
+		}
+		s, err := NewQuantileState(effMC)
+		if err != nil {
+			return err
+		}
+		if op.Kind == OpObserveQuantileBatch {
+			if err := s.ObserveBatch(op.Values); err != nil {
+				return err
+			}
+		} else {
+			if err := s.Observe(op.Value); err != nil {
+				return err
+			}
 		}
 		entity.Features[fname] = s
 		return nil
@@ -1636,31 +1815,59 @@ func (eng *Engine) ComputePeerRollup(spec ModelSpec, targetKey string, members [
 				if len(rollup.Features) >= MaxFeaturesPerEntity {
 					return nil, report, fmt.Errorf("rollup entity exceeds maximum of %d features", MaxFeaturesPerEntity)
 				}
-				if rd, ok := cleaned.(*RollingDistinctState); ok {
-					seeded, err := rd.IntoPeerSummary()
+				switch seededSrc := cleaned.(type) {
+				case *RollingDistinctState:
+					seeded, err := seededSrc.IntoPeerSummary()
 					if err != nil {
 						return nil, report, fmt.Errorf("rollup feature %q: %w", fname, err)
 					}
 					rollup.Features[fname] = seeded
-				} else {
+				case *ContextualNumericState:
+					seededSrc.MaxContexts = MaxAllowedContexts
+					rollup.Features[fname] = seededSrc
+				default:
 					rollup.Features[fname] = cleaned
 				}
 				continue
 			}
 
-			if dstRD, ok := existing.(*RollingDistinctState); ok {
+			switch dst := existing.(type) {
+			case *RollingDistinctState:
 				srcRD, ok2 := cleaned.(*RollingDistinctState)
 				if !ok2 {
 					return nil, report, fmt.Errorf("rollup feature %q: %w", fname, ErrFeatureTypeMismatch)
 				}
-				if err := dstRD.MergeForPeerRollup(srcRD); err != nil {
+				if err := dst.MergeForPeerRollup(srcRD); err != nil {
 					return nil, report, fmt.Errorf("rollup feature %q: %w", fname, err)
 				}
-			} else {
+			case *HyperLogLogState:
+				srcHLL, ok2 := cleaned.(*HyperLogLogState)
+				if !ok2 {
+					return nil, report, fmt.Errorf("rollup feature %q: %w", fname, ErrFeatureTypeMismatch)
+				}
+				if err := dst.MergeUnionBuffered(srcHLL); err != nil {
+					return nil, report, fmt.Errorf("rollup feature %q: %w", fname, err)
+				}
+			case *QuantileState:
+				srcQ, ok2 := cleaned.(*QuantileState)
+				if !ok2 {
+					return nil, report, fmt.Errorf("rollup feature %q: %w", fname, ErrFeatureTypeMismatch)
+				}
+				dst.MergeBuffered(srcQ)
+			default:
 				if err := existing.Merge(cleaned); err != nil {
 					return nil, report, fmt.Errorf("rollup feature %q: %w", fname, err)
 				}
 			}
+		}
+	}
+
+	for _, st := range rollup.Features {
+		switch s := st.(type) {
+		case *HyperLogLogState:
+			s.FinalizeMerge()
+		case *QuantileState:
+			s.FinalizeMerge()
 		}
 	}
 

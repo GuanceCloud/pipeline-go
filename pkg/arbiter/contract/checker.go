@@ -24,6 +24,12 @@ const (
 	MaxCategoryFreqCategories = 256
 	MaxRollingWindowBuckets   = 288
 	MaxRollingDistinctProduct = 24576
+	MinHLLPrecision           = 8
+	MaxHLLPrecision           = 14
+	MinContextualMaxContexts  = 2
+	MaxContextualMaxContexts  = 64
+	MinQuantileCentroids      = 8
+	MaxQuantileCentroids      = 512
 	MaxSignalHops             = 2
 	MaxASTNodes               = 50000
 	MaxASTDepth               = 128
@@ -262,6 +268,40 @@ func validateModels(c *Contract, report *CheckReport) {
 		featureNames := sortedKeys(m.Features)
 		for _, featName := range featureNames {
 			f := m.Features[featName]
+			if f.Type != "" && !isSupportedFeatureType(f.Type) {
+				report.addError(LayerContract, "INVALID_FEATURE_TYPE",
+					"model %q feature %q has unsupported type %q",
+					modelName, featName, f.Type)
+			}
+			if f.Direction != "" {
+				switch f.Direction {
+				case "both", "upper", "lower":
+					if f.Direction != "both" && f.Type != "" && !featureTypeSupportsDirection(f.Type) {
+						report.addError(LayerContract, "INVALID_FEATURE_DIRECTION",
+							"model %q feature %q direction %q is not supported for type %q",
+							modelName, featName, f.Direction, f.Type)
+					}
+				default:
+					report.addError(LayerContract, "INVALID_FEATURE_DIRECTION",
+						"model %q feature %q has invalid direction %q (expected both|upper|lower)",
+						modelName, featName, f.Direction)
+				}
+			}
+			if f.GateBehavior != "" {
+				switch f.GateBehavior {
+				case "normal", "block":
+				case "window_only":
+					if f.Type != "" && f.Type != "rolling_window" && f.Type != "rolling_distinct" {
+						report.addError(LayerContract, "INVALID_FEATURE_GATE_BEHAVIOR",
+							"model %q feature %q gate_behavior 'window_only' is only valid for rolling_window and rolling_distinct (got %q)",
+							modelName, featName, f.Type)
+					}
+				default:
+					report.addError(LayerContract, "INVALID_FEATURE_GATE_BEHAVIOR",
+						"model %q feature %q has invalid gate_behavior %q",
+						modelName, featName, f.GateBehavior)
+				}
+			}
 			if f.Weight != nil {
 				w := *f.Weight
 				if math.IsNaN(w) || math.IsInf(w, 0) || w < 0.0 || w > 1.0 {
@@ -270,11 +310,70 @@ func validateModels(c *Contract, report *CheckReport) {
 						modelName, featName, w)
 				}
 			}
+			if f.ClampSigma != 0 {
+				if math.IsNaN(f.ClampSigma) || math.IsInf(f.ClampSigma, 0) || f.ClampSigma < 1.0 {
+					report.addError(LayerContract, "INVALID_FEATURE_CLAMP_SIGMA",
+						"model %q feature %q clamp_sigma (%v) must be finite and >= 1.0",
+						modelName, featName, f.ClampSigma)
+				}
+			}
+			maxHalfLifeSecs := float64(MaxDurationMS) / 1000.0
+			var parsedHalfLifeSecs *float64
 			if f.HalfLife != "" {
 				if ms, err := ParseDurationMS(f.HalfLife); err != nil || ms <= 0 {
 					report.addError(LayerContract, "INVALID_FEATURE_HALFLIFE",
 						"model %q feature %q half_life %q must be a positive duration",
 						modelName, featName, f.HalfLife)
+				} else {
+					secs := float64(ms) / 1000.0
+					parsedHalfLifeSecs = &secs
+				}
+			}
+			if f.HalfLifeSecs != nil {
+				hl := *f.HalfLifeSecs
+				if math.IsNaN(hl) || math.IsInf(hl, 0) || hl <= 0.0 || hl > maxHalfLifeSecs {
+					report.addError(LayerContract, "INVALID_FEATURE_HALFLIFE",
+						"model %q feature %q half_life_secs (%v) must be finite and in (0, %v]",
+						modelName, featName, hl, maxHalfLifeSecs)
+				}
+			}
+			if f.DecayHalfLifeSecs != nil {
+				hl := *f.DecayHalfLifeSecs
+				if math.IsNaN(hl) || math.IsInf(hl, 0) || hl <= 0.0 || hl > maxHalfLifeSecs {
+					report.addError(LayerContract, "INVALID_FEATURE_HALFLIFE",
+						"model %q feature %q decay_half_life_secs (%v) must be finite and in (0, %v]",
+						modelName, featName, hl, maxHalfLifeSecs)
+				}
+			}
+			if parsedHalfLifeSecs != nil && f.HalfLifeSecs != nil && math.Abs(*parsedHalfLifeSecs-*f.HalfLifeSecs) > 1e-6 {
+				report.addError(LayerContract, "MODEL_FEATURE_ALIAS_CONFLICT",
+					"model %q feature %q specifies conflicting half_life (%s) and half_life_secs (%v)",
+					modelName, featName, f.HalfLife, *f.HalfLifeSecs)
+			}
+			if parsedHalfLifeSecs != nil && f.DecayHalfLifeSecs != nil && math.Abs(*parsedHalfLifeSecs-*f.DecayHalfLifeSecs) > 1e-6 {
+				report.addError(LayerContract, "MODEL_FEATURE_ALIAS_CONFLICT",
+					"model %q feature %q specifies conflicting half_life (%s) and decay_half_life_secs (%v)",
+					modelName, featName, f.HalfLife, *f.DecayHalfLifeSecs)
+			}
+			if f.HalfLifeSecs != nil && f.DecayHalfLifeSecs != nil && math.Abs(*f.HalfLifeSecs-*f.DecayHalfLifeSecs) > 1e-6 {
+				report.addError(LayerContract, "MODEL_FEATURE_ALIAS_CONFLICT",
+					"model %q feature %q specifies conflicting half_life_secs (%v) and decay_half_life_secs (%v)",
+					modelName, featName, *f.HalfLifeSecs, *f.DecayHalfLifeSecs)
+			}
+			if f.MaxContexts != nil {
+				mc := *f.MaxContexts
+				if mc < MinContextualMaxContexts || mc > MaxContextualMaxContexts {
+					report.addError(LayerContract, "MODEL_CONTEXTUAL_MAX_CONTEXTS_INVALID",
+						"model %q feature %q max_contexts (%d) must be in [%d, %d]",
+						modelName, featName, mc, MinContextualMaxContexts, MaxContextualMaxContexts)
+				}
+			}
+			if f.MaxCentroids != nil {
+				mc := *f.MaxCentroids
+				if mc < MinQuantileCentroids || mc > MaxQuantileCentroids {
+					report.addError(LayerContract, "MODEL_QUANTILE_MAX_CENTROIDS_INVALID",
+						"model %q feature %q max_centroids (%d) must be in [%d, %d]",
+						modelName, featName, mc, MinQuantileCentroids, MaxQuantileCentroids)
 				}
 			}
 			if f.Buckets > 0 && f.NumBuckets > 0 && f.Buckets != f.NumBuckets {
@@ -299,6 +398,17 @@ func validateModels(c *Contract, report *CheckReport) {
 			}
 
 			switch f.Type {
+			case "hyperloglog":
+				p := f.P
+				if p == 0 {
+					p = f.Precision
+				}
+				if p > 0 && (p < MinHLLPrecision || p > MaxHLLPrecision) {
+					report.addError(LayerContract, "MODEL_HLL_PRECISION_INVALID",
+						"model %q feature %q hyperloglog precision (%d) must be in [%d, %d]",
+						modelName, featName, p, MinHLLPrecision, MaxHLLPrecision)
+				}
+
 			case "category_freq":
 				maxCat := f.MaxCategories
 				if f.MaxEntries < 0 || f.MaxEntries > maxCat {
@@ -361,6 +471,42 @@ func validateModels(c *Contract, report *CheckReport) {
 				}
 			}
 		}
+	}
+}
+
+func isSupportedFeatureType(ft string) bool {
+	switch ft {
+	case "numeric_stats",
+		"rate_stats",
+		"change_point",
+		"rolling_window",
+		"rolling_distinct",
+		"periodic_profile",
+		"category_freq",
+		"ema",
+		"hyperloglog",
+		"contextual_numeric",
+		"quantile":
+		return true
+	default:
+		return false
+	}
+}
+
+func featureTypeSupportsDirection(ft string) bool {
+	switch ft {
+	case "numeric_stats",
+		"rate_stats",
+		"change_point",
+		"rolling_window",
+		"rolling_distinct",
+		"periodic_profile",
+		"ema",
+		"contextual_numeric",
+		"quantile":
+		return true
+	default:
+		return false
 	}
 }
 

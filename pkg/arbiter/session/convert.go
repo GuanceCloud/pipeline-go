@@ -98,15 +98,48 @@ func convertFeatureSpec(cf contract.FeatureSpec, refTimeMS int64) (modeling.Feat
 		w := *cf.Weight
 		fs.Weight = &w
 	}
-	if cf.ClampSigma > 0 {
+	if cf.ClampSigma != 0 {
 		fs.ClampSigma = modeling.Float64Ptr(cf.ClampSigma)
 	}
+	var parsedHalfLifeSecs *float64
 	if cf.HalfLife != "" {
 		ms, err := contract.ParseDurationMS(cf.HalfLife)
 		if err != nil {
 			return fs, err
 		}
-		fs.DecayHalfLifeSecs = modeling.Float64Ptr(float64(ms) / 1000.0)
+		secs := float64(ms) / 1000.0
+		parsedHalfLifeSecs = &secs
+	}
+	if parsedHalfLifeSecs != nil && cf.HalfLifeSecs != nil && math.Abs(*parsedHalfLifeSecs-*cf.HalfLifeSecs) > 1e-6 {
+		return modeling.FeatureSpec{}, fmt.Errorf("conflicting half_life (%s) and half_life_secs (%v)", cf.HalfLife, *cf.HalfLifeSecs)
+	}
+	if parsedHalfLifeSecs != nil && cf.DecayHalfLifeSecs != nil && math.Abs(*parsedHalfLifeSecs-*cf.DecayHalfLifeSecs) > 1e-6 {
+		return modeling.FeatureSpec{}, fmt.Errorf("conflicting half_life (%s) and decay_half_life_secs (%v)", cf.HalfLife, *cf.DecayHalfLifeSecs)
+	}
+	if cf.HalfLifeSecs != nil && cf.DecayHalfLifeSecs != nil && math.Abs(*cf.HalfLifeSecs-*cf.DecayHalfLifeSecs) > 1e-6 {
+		return modeling.FeatureSpec{}, fmt.Errorf("conflicting half_life_secs (%v) and decay_half_life_secs (%v)", *cf.HalfLifeSecs, *cf.DecayHalfLifeSecs)
+	}
+	var effHalfLife *float64
+	switch {
+	case cf.HalfLifeSecs != nil:
+		effHalfLife = modeling.Float64Ptr(*cf.HalfLifeSecs)
+	case cf.DecayHalfLifeSecs != nil:
+		effHalfLife = modeling.Float64Ptr(*cf.DecayHalfLifeSecs)
+	case parsedHalfLifeSecs != nil:
+		effHalfLife = modeling.Float64Ptr(*parsedHalfLifeSecs)
+	}
+	if effHalfLife != nil {
+		if fs.Type == modeling.PrimitiveEMA {
+			fs.HalfLifeSecs = effHalfLife
+		} else {
+			fs.DecayHalfLifeSecs = effHalfLife
+		}
+	}
+	if cf.MaxContexts != nil {
+		fs.MaxContexts = modeling.IntPtr(*cf.MaxContexts)
+	}
+	if cf.MaxCentroids != nil {
+		fs.MaxCentroids = modeling.IntPtr(*cf.MaxCentroids)
 	}
 	if cf.PriorAlpha > 0 {
 		fs.PriorAlpha = modeling.Float64Ptr(cf.PriorAlpha)
@@ -223,11 +256,15 @@ func ConvertObservations(spec modeling.ModelSpec, raw map[string]any) (map[strin
 				return nil, nil, fmt.Errorf("feature %q is undeclared in strict_schema model %q", fname, spec.Name)
 			}
 			// Infer primitive type for ad-hoc schemas when strict_schema is false.
-			switch val.(type) {
+			switch tv := val.(type) {
 			case string:
 				pt = modeling.PrimitiveCategoryFreq
 			case map[string]any:
-				pt = modeling.PrimitiveRateStats
+				if _, hasCtx := tv["context"]; hasCtx {
+					pt = modeling.PrimitiveContextualNumeric
+				} else {
+					pt = modeling.PrimitiveRateStats
+				}
 			default:
 				pt = modeling.PrimitiveNumericStats
 			}
@@ -244,6 +281,158 @@ func ConvertObservations(spec modeling.ModelSpec, raw map[string]any) (map[strin
 			op.ClampSigma = fspec.ClampSigma
 			op.DecayHalfLifeSecs = fspec.DecayHalfLifeSecs
 			opMap[fname] = op
+
+		case modeling.PrimitiveEMA:
+			v, err := toFloat64(val)
+			if err != nil {
+				return nil, nil, fmt.Errorf("feature %q expects numeric value: %w", fname, err)
+			}
+			obsMap[fname] = modeling.NumericObs(v)
+			op := modeling.UpdateEMAOp(v)
+			if fspec.HalfLifeSecs != nil {
+				op.HalfLifeSecs = fspec.HalfLifeSecs
+			} else if fspec.DecayHalfLifeSecs != nil {
+				op.HalfLifeSecs = fspec.DecayHalfLifeSecs
+			}
+			opMap[fname] = op
+
+		case modeling.PrimitiveHyperLogLog:
+			switch tv := val.(type) {
+			case string:
+				obsMap[fname] = modeling.CategoryObs(tv)
+				op := modeling.ObserveHLLOp(tv)
+				op.Precision = fspec.Precision
+				opMap[fname] = op
+			case []string:
+				if len(tv) > modeling.MaxBatchObservations {
+					return nil, nil, fmt.Errorf("feature %q batch length (%d) exceeds maximum %d", fname, len(tv), modeling.MaxBatchObservations)
+				}
+				if len(tv) > 0 {
+					items := append([]string(nil), tv...)
+					obsMap[fname] = modeling.CategoryBatchObs(items)
+					op := modeling.ObserveHLLBatchOp(items)
+					op.Precision = fspec.Precision
+					opMap[fname] = op
+				}
+			case []any:
+				if len(tv) > modeling.MaxBatchObservations {
+					return nil, nil, fmt.Errorf("feature %q batch length (%d) exceeds maximum %d", fname, len(tv), modeling.MaxBatchObservations)
+				}
+				items := make([]string, len(tv))
+				for i, elem := range tv {
+					s, ok := elem.(string)
+					if !ok {
+						return nil, nil, fmt.Errorf("feature %q list element %d expects string, got %T", fname, i, elem)
+					}
+					items[i] = s
+				}
+				if len(items) > 0 {
+					obsMap[fname] = modeling.CategoryBatchObs(items)
+					op := modeling.ObserveHLLBatchOp(items)
+					op.Precision = fspec.Precision
+					opMap[fname] = op
+				}
+			default:
+				return nil, nil, fmt.Errorf("feature %q expects string or string list, got %T", fname, val)
+			}
+
+		case modeling.PrimitiveContextualNumeric:
+			m, ok := val.(map[string]any)
+			if !ok {
+				return nil, nil, fmt.Errorf("feature %q expects map {context, value}, got %T", fname, val)
+			}
+			rawCtx, hasCtx := m["context"]
+			if !hasCtx {
+				return nil, nil, fmt.Errorf("feature %q missing required key \"context\"", fname)
+			}
+			ctxKey, ok := rawCtx.(string)
+			if !ok || ctxKey == "" {
+				return nil, nil, fmt.Errorf("feature %q context expects non-empty string, got %T", fname, rawCtx)
+			}
+			rawVal, hasVal := m["value"]
+			if !hasVal {
+				return nil, nil, fmt.Errorf("feature %q missing required key \"value\"", fname)
+			}
+			v, err := toFloat64(rawVal)
+			if err != nil {
+				return nil, nil, fmt.Errorf("feature %q value: %w", fname, err)
+			}
+			obsMap[fname] = modeling.ContextualObs(ctxKey, v)
+			op := modeling.ObserveContextualNumericOp(ctxKey, v)
+			op.MaxContexts = fspec.MaxContexts
+			op.ClampSigma = fspec.ClampSigma
+			op.DecayHalfLifeSecs = fspec.DecayHalfLifeSecs
+			opMap[fname] = op
+
+		case modeling.PrimitiveQuantile:
+			switch tv := val.(type) {
+			case []any:
+				if len(tv) > modeling.MaxBatchObservations {
+					return nil, nil, fmt.Errorf("feature %q batch length (%d) exceeds maximum %d", fname, len(tv), modeling.MaxBatchObservations)
+				}
+				vals := make([]float64, len(tv))
+				for i, elem := range tv {
+					fv, err := toFloat64(elem)
+					if err != nil {
+						return nil, nil, fmt.Errorf("feature %q list element %d expects number: %w", fname, i, err)
+					}
+					vals[i] = fv
+				}
+				if len(vals) > 0 {
+					obsMap[fname] = modeling.NumericBatchObs(vals)
+					op := modeling.ObserveQuantileBatchOp(vals)
+					op.MaxCentroids = fspec.MaxCentroids
+					opMap[fname] = op
+				}
+			case []float64:
+				if len(tv) > modeling.MaxBatchObservations {
+					return nil, nil, fmt.Errorf("feature %q batch length (%d) exceeds maximum %d", fname, len(tv), modeling.MaxBatchObservations)
+				}
+				if len(tv) > 0 {
+					vals := append([]float64(nil), tv...)
+					obsMap[fname] = modeling.NumericBatchObs(vals)
+					op := modeling.ObserveQuantileBatchOp(vals)
+					op.MaxCentroids = fspec.MaxCentroids
+					opMap[fname] = op
+				}
+			case []int64:
+				if len(tv) > modeling.MaxBatchObservations {
+					return nil, nil, fmt.Errorf("feature %q batch length (%d) exceeds maximum %d", fname, len(tv), modeling.MaxBatchObservations)
+				}
+				if len(tv) > 0 {
+					vals := make([]float64, len(tv))
+					for i, iv := range tv {
+						vals[i] = float64(iv)
+					}
+					obsMap[fname] = modeling.NumericBatchObs(vals)
+					op := modeling.ObserveQuantileBatchOp(vals)
+					op.MaxCentroids = fspec.MaxCentroids
+					opMap[fname] = op
+				}
+			case []int:
+				if len(tv) > modeling.MaxBatchObservations {
+					return nil, nil, fmt.Errorf("feature %q batch length (%d) exceeds maximum %d", fname, len(tv), modeling.MaxBatchObservations)
+				}
+				if len(tv) > 0 {
+					vals := make([]float64, len(tv))
+					for i, iv := range tv {
+						vals[i] = float64(iv)
+					}
+					obsMap[fname] = modeling.NumericBatchObs(vals)
+					op := modeling.ObserveQuantileBatchOp(vals)
+					op.MaxCentroids = fspec.MaxCentroids
+					opMap[fname] = op
+				}
+			default:
+				v, err := toFloat64(val)
+				if err != nil {
+					return nil, nil, fmt.Errorf("feature %q expects numeric value or number list: %w", fname, err)
+				}
+				obsMap[fname] = modeling.NumericObs(v)
+				op := modeling.ObserveQuantileOp(v)
+				op.MaxCentroids = fspec.MaxCentroids
+				opMap[fname] = op
+			}
 
 		case modeling.PrimitiveChangePoint:
 			v, err := toFloat64(val)
@@ -495,9 +684,17 @@ func normalizePlatypusValue(v any) any {
 		return s
 	case int:
 		return int64(tv)
+	case int8:
+		return int64(tv)
+	case int16:
+		return int64(tv)
 	case int32:
 		return int64(tv)
 	case uint:
+		return int64(tv)
+	case uint8:
+		return int64(tv)
+	case uint16:
 		return int64(tv)
 	case uint32:
 		return int64(tv)

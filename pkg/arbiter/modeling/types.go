@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 )
 
@@ -117,20 +118,24 @@ func validateFallbackKeys(keys []string) error {
 	return nil
 }
 
-// PrimitiveType identifies one of the 7 Wave-1 ModelKV statistical primitives.
+// PrimitiveType identifies one of the 11 ModelKV statistical primitives (7 Wave-1 + 4 Wave-2).
 type PrimitiveType string
 
 const (
-	PrimitiveNumericStats    PrimitiveType = "numeric_stats"
-	PrimitiveRateStats       PrimitiveType = "rate_stats"
-	PrimitiveChangePoint     PrimitiveType = "change_point"
-	PrimitiveRollingWindow   PrimitiveType = "rolling_window"
-	PrimitiveRollingDistinct PrimitiveType = "rolling_distinct"
-	PrimitivePeriodicProfile PrimitiveType = "periodic_profile"
-	PrimitiveCategoryFreq    PrimitiveType = "category_freq"
+	PrimitiveNumericStats      PrimitiveType = "numeric_stats"
+	PrimitiveRateStats         PrimitiveType = "rate_stats"
+	PrimitiveChangePoint       PrimitiveType = "change_point"
+	PrimitiveRollingWindow     PrimitiveType = "rolling_window"
+	PrimitiveRollingDistinct   PrimitiveType = "rolling_distinct"
+	PrimitivePeriodicProfile   PrimitiveType = "periodic_profile"
+	PrimitiveCategoryFreq      PrimitiveType = "category_freq"
+	PrimitiveEMA               PrimitiveType = "ema"
+	PrimitiveHyperLogLog       PrimitiveType = "hyperloglog"
+	PrimitiveContextualNumeric PrimitiveType = "contextual_numeric"
+	PrimitiveQuantile          PrimitiveType = "quantile"
 )
 
-// Valid reports whether pt is one of the 7 supported Wave-1 primitive types.
+// Valid reports whether pt is one of the 11 supported ModelKV primitive types.
 func (pt PrimitiveType) Valid() bool {
 	switch pt {
 	case PrimitiveNumericStats,
@@ -139,7 +144,11 @@ func (pt PrimitiveType) Valid() bool {
 		PrimitiveRollingWindow,
 		PrimitiveRollingDistinct,
 		PrimitivePeriodicProfile,
-		PrimitiveCategoryFreq:
+		PrimitiveCategoryFreq,
+		PrimitiveEMA,
+		PrimitiveHyperLogLog,
+		PrimitiveContextualNumeric,
+		PrimitiveQuantile:
 		return true
 	default:
 		return false
@@ -154,7 +163,10 @@ func (pt PrimitiveType) SupportsDirection() bool {
 		PrimitiveChangePoint,
 		PrimitiveRollingWindow,
 		PrimitiveRollingDistinct,
-		PrimitivePeriodicProfile:
+		PrimitivePeriodicProfile,
+		PrimitiveEMA,
+		PrimitiveContextualNumeric,
+		PrimitiveQuantile:
 		return true
 	default:
 		return false
@@ -284,9 +296,18 @@ type FeatureSpec struct {
 	ElevatedThreshold *float64       `json:"elevated_threshold,omitempty"`
 	GateBehavior      GateBehavior   `json:"gate_behavior,omitempty"`
 
-	// NumericStats / RateStats / PeriodicProfile / CategoryFreq
+	// NumericStats / RateStats / PeriodicProfile / CategoryFreq / ContextualNumeric
 	ClampSigma        *float64 `json:"clamp_sigma,omitempty"`
 	DecayHalfLifeSecs *float64 `json:"decay_half_life_secs,omitempty"`
+
+	// EMA
+	HalfLifeSecs *float64 `json:"half_life_secs,omitempty"`
+
+	// ContextualNumeric
+	MaxContexts *int `json:"max_contexts,omitempty"`
+
+	// Quantile
+	MaxCentroids *int `json:"max_centroids,omitempty"`
 
 	// RateStats
 	PriorAlpha *float64 `json:"prior_alpha,omitempty"`
@@ -373,6 +394,18 @@ func (fs FeatureSpec) Validate(name string) error {
 			return fmt.Errorf("feature %q: decay_half_life_secs must be finite and in (0, %d]", name, MaxTTLSecs)
 		}
 	}
+	if fs.HalfLifeSecs != nil {
+		hl := *fs.HalfLifeSecs
+		if !IsFinite(hl) || hl <= 0.0 || hl > float64(MaxTTLSecs) {
+			return fmt.Errorf("feature %q: half_life_secs must be finite and in (0, %d]", name, MaxTTLSecs)
+		}
+	}
+	if fs.MaxContexts != nil && (*fs.MaxContexts < MinMaxContexts || *fs.MaxContexts > MaxAllowedContexts) {
+		return fmt.Errorf("feature %q: contextual_numeric max_contexts must be in %d..=%d", name, MinMaxContexts, MaxAllowedContexts)
+	}
+	if fs.MaxCentroids != nil && (*fs.MaxCentroids < MinAllowedCentroids || *fs.MaxCentroids > MaxAllowedCentroids) {
+		return fmt.Errorf("feature %q: max_centroids must be in %d..=%d", name, MinAllowedCentroids, MaxAllowedCentroids)
+	}
 	if fs.PriorAlpha != nil || fs.PriorBeta != nil {
 		a := DefaultPriorAlpha
 		b := DefaultPriorBeta
@@ -408,12 +441,19 @@ func (fs FeatureSpec) Validate(name string) error {
 		return fmt.Errorf("feature %q: exact_threshold must be in %d..=%d", name, MinDistinctExactThreshold, MaxDistinctExactThreshold)
 	}
 	if fs.Precision != nil {
-		if fs.Type == PrimitiveRollingDistinct {
+		switch fs.Type {
+		case PrimitiveRollingDistinct:
 			if *fs.Precision < MinDistinctPrecision || *fs.Precision > MaxDistinctPrecision {
 				return fmt.Errorf("feature %q: rolling_distinct precision must be in %d..=%d", name, MinDistinctPrecision, MaxDistinctPrecision)
 			}
-		} else if *fs.Precision < MinDistinctPrecision || *fs.Precision > 14 {
-			return fmt.Errorf("feature %q: precision must be in %d..=14", name, MinDistinctPrecision)
+		case PrimitiveHyperLogLog:
+			if *fs.Precision < MinHLLPrecision || *fs.Precision > MaxHLLPrecision {
+				return fmt.Errorf("feature %q: HLL precision must be in %d..=%d", name, MinHLLPrecision, MaxHLLPrecision)
+			}
+		default:
+			if *fs.Precision < MinDistinctPrecision || *fs.Precision > MaxHLLPrecision {
+				return fmt.Errorf("feature %q: precision must be in %d..=%d", name, MinDistinctPrecision, MaxHLLPrecision)
+			}
 		}
 	}
 	if fs.HistoryClampSigma != nil && (!IsFinite(*fs.HistoryClampSigma) || *fs.HistoryClampSigma < 1.0) {
@@ -976,25 +1016,35 @@ type ObservationKind string
 
 const (
 	ObsNumeric       ObservationKind = "numeric"
+	ObsNumericBatch  ObservationKind = "numeric_batch"
 	ObsCategory      ObservationKind = "category"
 	ObsCategoryBatch ObservationKind = "category_batch"
+	ObsContextual    ObservationKind = "contextual"
 	ObsRate          ObservationKind = "rate"
 )
 
 // Observation is a typed feature observation for evaluation.
 type Observation struct {
-	Kind       ObservationKind `json:"kind"`
-	Value      float64         `json:"value,omitempty"`
-	Category   string          `json:"category,omitempty"`
-	BatchItems []string        `json:"batch_items,omitempty"`
-	Successes  uint64          `json:"successes,omitempty"`
-	Trials     uint64          `json:"trials,omitempty"`
+	Kind        ObservationKind `json:"kind"`
+	Value       float64         `json:"value,omitempty"`
+	BatchValues []float64       `json:"batch_values,omitempty"`
+	Category    string          `json:"category,omitempty"`
+	BatchItems  []string        `json:"batch_items,omitempty"`
+	Context     string          `json:"context,omitempty"`
+	Successes   uint64          `json:"successes,omitempty"`
+	Trials      uint64          `json:"trials,omitempty"`
 }
 
 func NumericObs(v float64) Observation { return Observation{Kind: ObsNumeric, Value: v} }
+func NumericBatchObs(values []float64) Observation {
+	return Observation{Kind: ObsNumericBatch, BatchValues: values}
+}
 func CategoryObs(s string) Observation { return Observation{Kind: ObsCategory, Category: s} }
 func CategoryBatchObs(items []string) Observation {
 	return Observation{Kind: ObsCategoryBatch, BatchItems: items}
+}
+func ContextualObs(context string, value float64) Observation {
+	return Observation{Kind: ObsContextual, Context: context, Value: value}
 }
 func RateObs(successes, trials uint64) Observation {
 	return Observation{Kind: ObsRate, Successes: successes, Trials: trials}
@@ -1006,6 +1056,19 @@ func (o Observation) Validate() error {
 	case ObsNumeric:
 		if !IsFinite(o.Value) {
 			return fmt.Errorf("numeric observation must be finite")
+		}
+		return nil
+	case ObsNumericBatch:
+		if len(o.BatchValues) == 0 {
+			return fmt.Errorf("numeric_batch observation requires at least 1 value")
+		}
+		if len(o.BatchValues) > MaxBatchObservations {
+			return fmt.Errorf("numeric_batch observation length (%d) exceeds maximum %d", len(o.BatchValues), MaxBatchObservations)
+		}
+		for _, v := range o.BatchValues {
+			if !IsFinite(v) {
+				return fmt.Errorf("numeric_batch observation values must be finite")
+			}
 		}
 		return nil
 	case ObsCategory:
@@ -1026,6 +1089,14 @@ func (o Observation) Validate() error {
 			}
 		}
 		return nil
+	case ObsContextual:
+		if len(o.Context) == 0 || len(o.Context) > MaxContextKeyLen {
+			return fmt.Errorf("contextual observation context length (%d) must be in 1..=%d", len(o.Context), MaxContextKeyLen)
+		}
+		if !IsFinite(o.Value) {
+			return fmt.Errorf("contextual observation value must be finite")
+		}
+		return nil
 	case ObsRate:
 		if o.Trials == 0 || o.Successes > o.Trials {
 			return fmt.Errorf("rate observation requires trials >= 1 and successes <= trials")
@@ -1042,13 +1113,19 @@ type FeatureOpKind string
 const (
 	OpObserveNumeric              FeatureOpKind = "observe_numeric"
 	OpObserveNumericBatch         FeatureOpKind = "observe_numeric_batch"
+	OpUpdateEMA                   FeatureOpKind = "update_ema"
 	OpObserveRate                 FeatureOpKind = "observe_rate"
 	OpObserveChangePoint          FeatureOpKind = "observe_change_point"
 	OpObserveWindow               FeatureOpKind = "observe_window"
 	OpObserveRollingDistinct      FeatureOpKind = "observe_rolling_distinct"
 	OpObserveRollingDistinctBatch FeatureOpKind = "observe_rolling_distinct_batch"
+	OpObserveHLL                  FeatureOpKind = "observe_hll"
+	OpObserveHLLBatch             FeatureOpKind = "observe_hll_batch"
 	OpObservePeriodic             FeatureOpKind = "observe_periodic"
 	OpObserveCategory             FeatureOpKind = "observe_category"
+	OpObserveContextualNumeric    FeatureOpKind = "observe_contextual_numeric"
+	OpObserveQuantile             FeatureOpKind = "observe_quantile"
+	OpObserveQuantileBatch        FeatureOpKind = "observe_quantile_batch"
 	OpMergeState                  FeatureOpKind = "merge_state"
 	OpReset                       FeatureOpKind = "reset"
 )
@@ -1057,9 +1134,11 @@ const (
 type FeatureOp struct {
 	Kind FeatureOpKind `json:"op"`
 
-	Value             float64  `json:"value,omitempty"`
-	ClampSigma        *float64 `json:"clamp_sigma,omitempty"`
-	DecayHalfLifeSecs *float64 `json:"decay_half_life_secs,omitempty"`
+	Value             float64   `json:"value,omitempty"`
+	Values            []float64 `json:"values,omitempty"`
+	ClampSigma        *float64  `json:"clamp_sigma,omitempty"`
+	DecayHalfLifeSecs *float64  `json:"decay_half_life_secs,omitempty"`
+	HalfLifeSecs      *float64  `json:"half_life_secs,omitempty"`
 
 	BatchCount uint64  `json:"batch_count,omitempty"`
 	BatchMean  float64 `json:"batch_mean,omitempty"`
@@ -1093,11 +1172,19 @@ type FeatureOp struct {
 	MaxEntries    *int    `json:"max_entries,omitempty"`
 	SubkeyTTLSecs *uint64 `json:"subkey_ttl_secs,omitempty"`
 
+	Context      string `json:"context,omitempty"`
+	MaxContexts  *int   `json:"max_contexts,omitempty"`
+	MaxCentroids *int   `json:"max_centroids,omitempty"`
+
 	State FeatureState `json:"-"`
 }
 
 func ObserveNumericOp(v float64) FeatureOp {
 	return FeatureOp{Kind: OpObserveNumeric, Value: v}
+}
+
+func UpdateEMAOp(v float64) FeatureOp {
+	return FeatureOp{Kind: OpUpdateEMA, Value: v}
 }
 
 func ObserveRateOp(successes, trials uint64) FeatureOp {
@@ -1120,12 +1207,32 @@ func ObserveRollingDistinctBatchOp(items []string) FeatureOp {
 	return FeatureOp{Kind: OpObserveRollingDistinctBatch, Items: items}
 }
 
+func ObserveHLLOp(item string) FeatureOp {
+	return FeatureOp{Kind: OpObserveHLL, Item: item}
+}
+
+func ObserveHLLBatchOp(items []string) FeatureOp {
+	return FeatureOp{Kind: OpObserveHLLBatch, Items: items}
+}
+
 func ObservePeriodicOp(v float64) FeatureOp {
 	return FeatureOp{Kind: OpObservePeriodic, Value: v}
 }
 
 func ObserveCategoryOp(key string, count uint64) FeatureOp {
 	return FeatureOp{Kind: OpObserveCategory, Key: key, Count: &count}
+}
+
+func ObserveContextualNumericOp(context string, value float64) FeatureOp {
+	return FeatureOp{Kind: OpObserveContextualNumeric, Context: context, Value: value}
+}
+
+func ObserveQuantileOp(v float64) FeatureOp {
+	return FeatureOp{Kind: OpObserveQuantile, Value: v}
+}
+
+func ObserveQuantileBatchOp(values []float64) FeatureOp {
+	return FeatureOp{Kind: OpObserveQuantileBatch, Values: values}
 }
 
 func MergeStateOp(st FeatureState) FeatureOp {
@@ -1141,6 +1248,8 @@ func (op FeatureOp) TargetType() (PrimitiveType, bool) {
 	switch op.Kind {
 	case OpObserveNumeric, OpObserveNumericBatch:
 		return PrimitiveNumericStats, true
+	case OpUpdateEMA:
+		return PrimitiveEMA, true
 	case OpObserveRate:
 		return PrimitiveRateStats, true
 	case OpObserveChangePoint:
@@ -1149,10 +1258,16 @@ func (op FeatureOp) TargetType() (PrimitiveType, bool) {
 		return PrimitiveRollingWindow, true
 	case OpObserveRollingDistinct, OpObserveRollingDistinctBatch:
 		return PrimitiveRollingDistinct, true
+	case OpObserveHLL, OpObserveHLLBatch:
+		return PrimitiveHyperLogLog, true
 	case OpObservePeriodic:
 		return PrimitivePeriodicProfile, true
 	case OpObserveCategory:
 		return PrimitiveCategoryFreq, true
+	case OpObserveContextualNumeric:
+		return PrimitiveContextualNumeric, true
+	case OpObserveQuantile, OpObserveQuantileBatch:
+		return PrimitiveQuantile, true
 	case OpMergeState:
 		if op.State != nil {
 			return op.State.Type(), true
@@ -1160,6 +1275,110 @@ func (op FeatureOp) TargetType() (PrimitiveType, bool) {
 		return "", false
 	default:
 		return "", false
+	}
+}
+
+// NewStateForSpec constructs a fresh empty validated FeatureState matching fs.
+func NewStateForSpec(fs FeatureSpec) (FeatureState, error) {
+	if err := fs.Validate(string(fs.Type)); err != nil {
+		return nil, err
+	}
+	switch fs.Type {
+	case PrimitiveNumericStats:
+		return NewNumericStatsState(fs.DecayHalfLifeSecs)
+	case PrimitiveEMA:
+		hl := DefaultEMAHalfLifeSecs
+		if fs.HalfLifeSecs != nil {
+			hl = *fs.HalfLifeSecs
+		} else if fs.DecayHalfLifeSecs != nil {
+			hl = *fs.DecayHalfLifeSecs
+		}
+		return NewEmptyEmaState(hl)
+	case PrimitiveRateStats:
+		return NewRateStatsState(fs.PriorAlpha, fs.PriorBeta, fs.DecayHalfLifeSecs)
+	case PrimitiveChangePoint:
+		dk := DefaultCusumDriftK
+		if fs.DriftK != nil {
+			dk = *fs.DriftK
+		}
+		th := DefaultCusumThresholdH
+		if fs.ThresholdH != nil {
+			th = *fs.ThresholdH
+		}
+		ar := false
+		if fs.AutoReset != nil {
+			ar = *fs.AutoReset
+		}
+		return NewChangePointState(dk, th, ar)
+	case PrimitiveRollingWindow:
+		bs := DefaultWindowBucketSecs
+		if fs.BucketSecs != nil {
+			bs = *fs.BucketSecs
+		}
+		nb := DefaultWindowNumBuckets
+		if fs.NumBuckets != nil {
+			nb = *fs.NumBuckets
+		}
+		return NewRollingWindowState(bs, nb)
+	case PrimitiveRollingDistinct:
+		bs := DefaultDistinctBucketSecs
+		if fs.BucketSecs != nil {
+			bs = *fs.BucketSecs
+		}
+		nb := DefaultDistinctNumBuckets
+		if fs.NumBuckets != nil {
+			nb = *fs.NumBuckets
+		}
+		et := DefaultDistinctExactThreshold
+		if fs.ExactThreshold != nil {
+			et = *fs.ExactThreshold
+		}
+		p := DefaultDistinctPrecision
+		if fs.Precision != nil {
+			p = *fs.Precision
+		}
+		cs := fs.HistoryClampSigma
+		if cs == nil {
+			d := DefaultHistoryClampSigma
+			cs = &d
+		}
+		return NewRollingDistinctState(bs, nb, et, p, cs)
+	case PrimitiveHyperLogLog:
+		p := DefaultHLLPrecision
+		if fs.Precision != nil {
+			p = *fs.Precision
+		}
+		return NewHyperLogLogState(p)
+	case PrimitivePeriodicProfile:
+		cycle := fs.Cycle
+		if cycle == "" {
+			cycle = CycleHourly24
+		}
+		tz := DefaultTzOffsetMins
+		if fs.TzOffsetMins != nil {
+			tz = *fs.TzOffsetMins
+		}
+		return NewPeriodicProfileStateWithDecay(cycle, tz, fs.DecayHalfLifeSecs)
+	case PrimitiveCategoryFreq:
+		maxE := DefaultMaxCategoryEntries
+		if fs.MaxEntries != nil {
+			maxE = *fs.MaxEntries
+		}
+		return NewCategoryFreqState(maxE, fs.SubkeyTTLSecs, fs.DecayHalfLifeSecs)
+	case PrimitiveContextualNumeric:
+		mc := DefaultMaxContexts
+		if fs.MaxContexts != nil {
+			mc = *fs.MaxContexts
+		}
+		return NewContextualNumericState(mc, fs.ClampSigma, fs.DecayHalfLifeSecs)
+	case PrimitiveQuantile:
+		mc := DefaultMaxCentroids
+		if fs.MaxCentroids != nil {
+			mc = *fs.MaxCentroids
+		}
+		return NewQuantileState(mc)
+	default:
+		return nil, fmt.Errorf("unknown primitive type %q", fs.Type)
 	}
 }
 
@@ -1258,6 +1477,22 @@ func refreshDerivedCaches(st FeatureState) {
 		s.refreshCachedSummaries()
 	case *RollingWindowState:
 		s.WindowCount, s.WindowSum, _ = s.ActiveTotals(s.LastTSMS)
+	case *EmaState:
+		if IsFinite(s.Variance) && s.Variance >= 0.0 {
+			s.StdDev = math.Sqrt(s.Variance)
+		}
+	case *HyperLogLogState:
+		s.FinalizeMerge()
+	case *ContextualNumericState:
+		refreshDerivedCaches(&s.Global)
+		for _, ctxSt := range s.Contexts {
+			if ctxSt != nil {
+				refreshDerivedCaches(ctxSt)
+			}
+		}
+	case *QuantileState:
+		s.RestoreCountWeights()
+		s.RefreshCachedQuantiles()
 	}
 }
 
@@ -1372,6 +1607,30 @@ func DecodeFeature(pt PrimitiveType, raw []byte) (FeatureState, error) {
 		st = s
 	case PrimitiveCategoryFreq:
 		s := &CategoryFreqState{}
+		if err := json.Unmarshal(trimmed, s); err != nil {
+			return nil, err
+		}
+		st = s
+	case PrimitiveEMA:
+		s := &EmaState{}
+		if err := json.Unmarshal(trimmed, s); err != nil {
+			return nil, err
+		}
+		st = s
+	case PrimitiveHyperLogLog:
+		s := &HyperLogLogState{}
+		if err := json.Unmarshal(trimmed, s); err != nil {
+			return nil, err
+		}
+		st = s
+	case PrimitiveContextualNumeric:
+		s := &ContextualNumericState{}
+		if err := json.Unmarshal(trimmed, s); err != nil {
+			return nil, err
+		}
+		st = s
+	case PrimitiveQuantile:
+		s := &QuantileState{}
 		if err := json.Unmarshal(trimmed, s); err != nil {
 			return nil, err
 		}

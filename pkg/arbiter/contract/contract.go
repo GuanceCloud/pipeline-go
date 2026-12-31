@@ -38,6 +38,9 @@ func BoolPtr(v bool) *bool { return &v }
 // Float64Ptr returns a pointer to v.
 func Float64Ptr(v float64) *float64 { return &v }
 
+// IntPtr returns a pointer to v.
+func IntPtr(v int) *int { return &v }
+
 // Contract is the declarative specification for an Arbiter detection or judgment rule.
 type Contract struct {
 	ID         string                `json:"id" yaml:"id"`
@@ -102,33 +105,37 @@ type FallbackSpec struct {
 
 // FeatureSpec configures an individual feature estimator within a model.
 type FeatureSpec struct {
-	Type           string   `json:"type" yaml:"type"`
-	Field          string   `json:"field,omitempty" yaml:"field,omitempty"`
-	Direction      string   `json:"direction,omitempty" yaml:"direction,omitempty"`
-	Weight         *float64 `json:"weight,omitempty" yaml:"weight,omitempty"`
-	HalfLife       string  `json:"half_life,omitempty" yaml:"half_life,omitempty"`
-	MinSamples     uint64  `json:"min_samples,omitempty" yaml:"min_samples,omitempty"`
-	GateBehavior   string  `json:"gate_behavior,omitempty" yaml:"gate_behavior,omitempty"`
-	MaxCategories  int     `json:"max_categories,omitempty" yaml:"max_categories,omitempty"`
-	MaxEntries     int     `json:"max_entries,omitempty" yaml:"max_entries,omitempty"`
-	Buckets        int     `json:"buckets,omitempty" yaml:"buckets,omitempty"`
-	NumBuckets     int     `json:"num_buckets,omitempty" yaml:"num_buckets,omitempty"`
-	BucketSecs     uint64  `json:"bucket_secs,omitempty" yaml:"bucket_secs,omitempty"`
-	Duration       string  `json:"duration,omitempty" yaml:"duration,omitempty"`
-	Resolution     string  `json:"resolution,omitempty" yaml:"resolution,omitempty"`
-	Exact          int     `json:"exact,omitempty" yaml:"exact,omitempty"`
-	ExactThreshold int     `json:"exact_threshold,omitempty" yaml:"exact_threshold,omitempty"`
-	P              uint8   `json:"p,omitempty" yaml:"p,omitempty"`
-	Precision      uint8   `json:"precision,omitempty" yaml:"precision,omitempty"`
-	Cycle          string  `json:"cycle,omitempty" yaml:"cycle,omitempty"`
-	Timezone       string  `json:"timezone,omitempty" yaml:"timezone,omitempty"`
-	TzOffsetMins   *int32  `json:"tz_offset_mins,omitempty" yaml:"tz_offset_mins,omitempty"`
-	ClampSigma     float64 `json:"clamp_sigma,omitempty" yaml:"clamp_sigma,omitempty"`
-	DriftK         float64 `json:"drift_k,omitempty" yaml:"drift_k,omitempty"`
-	ThresholdH     float64 `json:"threshold_h,omitempty" yaml:"threshold_h,omitempty"`
-	PriorAlpha     float64 `json:"prior_alpha,omitempty" yaml:"prior_alpha,omitempty"`
-	PriorBeta      float64 `json:"prior_beta,omitempty" yaml:"prior_beta,omitempty"`
-	SubkeyTTL      string  `json:"subkey_ttl,omitempty" yaml:"subkey_ttl,omitempty"`
+	Type              string   `json:"type" yaml:"type"`
+	Field             string   `json:"field,omitempty" yaml:"field,omitempty"`
+	Direction         string   `json:"direction,omitempty" yaml:"direction,omitempty"`
+	Weight            *float64 `json:"weight,omitempty" yaml:"weight,omitempty"`
+	HalfLife          string   `json:"half_life,omitempty" yaml:"half_life,omitempty"`
+	HalfLifeSecs      *float64 `json:"half_life_secs,omitempty" yaml:"half_life_secs,omitempty"`
+	DecayHalfLifeSecs *float64 `json:"decay_half_life_secs,omitempty" yaml:"decay_half_life_secs,omitempty"`
+	MinSamples        uint64   `json:"min_samples,omitempty" yaml:"min_samples,omitempty"`
+	GateBehavior      string   `json:"gate_behavior,omitempty" yaml:"gate_behavior,omitempty"`
+	MaxCategories     int      `json:"max_categories,omitempty" yaml:"max_categories,omitempty"`
+	MaxEntries        int      `json:"max_entries,omitempty" yaml:"max_entries,omitempty"`
+	MaxContexts       *int     `json:"max_contexts,omitempty" yaml:"max_contexts,omitempty"`
+	MaxCentroids      *int     `json:"max_centroids,omitempty" yaml:"max_centroids,omitempty"`
+	Buckets           int      `json:"buckets,omitempty" yaml:"buckets,omitempty"`
+	NumBuckets        int      `json:"num_buckets,omitempty" yaml:"num_buckets,omitempty"`
+	BucketSecs        uint64   `json:"bucket_secs,omitempty" yaml:"bucket_secs,omitempty"`
+	Duration          string   `json:"duration,omitempty" yaml:"duration,omitempty"`
+	Resolution        string   `json:"resolution,omitempty" yaml:"resolution,omitempty"`
+	Exact             int      `json:"exact,omitempty" yaml:"exact,omitempty"`
+	ExactThreshold    int      `json:"exact_threshold,omitempty" yaml:"exact_threshold,omitempty"`
+	P                 uint8    `json:"p,omitempty" yaml:"p,omitempty"`
+	Precision         uint8    `json:"precision,omitempty" yaml:"precision,omitempty"`
+	Cycle             string   `json:"cycle,omitempty" yaml:"cycle,omitempty"`
+	Timezone          string   `json:"timezone,omitempty" yaml:"timezone,omitempty"`
+	TzOffsetMins      *int32   `json:"tz_offset_mins,omitempty" yaml:"tz_offset_mins,omitempty"`
+	ClampSigma        float64  `json:"clamp_sigma,omitempty" yaml:"clamp_sigma,omitempty"`
+	DriftK            float64  `json:"drift_k,omitempty" yaml:"drift_k,omitempty"`
+	ThresholdH        float64  `json:"threshold_h,omitempty" yaml:"threshold_h,omitempty"`
+	PriorAlpha        float64  `json:"prior_alpha,omitempty" yaml:"prior_alpha,omitempty"`
+	PriorBeta         float64  `json:"prior_beta,omitempty" yaml:"prior_beta,omitempty"`
+	SubkeyTTL         string   `json:"subkey_ttl,omitempty" yaml:"subkey_ttl,omitempty"`
 }
 
 // GateSpec configures anti-poisoning update gating for baseline writes.
