@@ -3,6 +3,7 @@ package funcs
 import (
 	"fmt"
 
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/execctx"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/request"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
@@ -53,16 +54,6 @@ func FnHTTPRequestChecking(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.Pl
 }
 
 func FnHTTPRequest(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
-	v, ok := ctx.PValue(PHTTPClient)
-	if !ok {
-		return runtimev2.NewRunError(ctx, fmt.Sprintf(
-			"missing context data named %s", PHTTPClient), expr.NamePos)
-	}
-	httpCLi, ok := v.(request.HTTPCli)
-	if !ok || isNilContextValue(httpCLi) {
-		return runtimev2.NewRunError(ctx, fmt.Sprintf("context data %s type is unexpected", PHTTPClient), expr.NamePos)
-	}
-
 	method, err := runtimev2.GetParamString(ctx, expr, FnHTTPRequestDesc.Params, 0)
 	if err != nil {
 		return err
@@ -88,6 +79,38 @@ func FnHTTPRequest(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	headers, err := runtimev2.GetParamMap(ctx, expr, FnHTTPRequestDesc.Params, 3)
 	if err != nil {
 		return err
+	}
+
+	action, _, seErr := checkSideEffect(ctx, expr, sideEffectHTTPRequest, url, map[string]any{
+		"method":  method,
+		"url":     url,
+		"headers": headers,
+		"body":    body,
+	})
+	if seErr != nil {
+		return seErr
+	}
+	if action == execctx.SideEffectRecord {
+		ctx.Regs.ReturnAppend(runtimev2.V{
+			V: map[string]any{
+				"status_code": int64(0),
+				"body":        "",
+				"recorded":    true,
+				"error":       "",
+			},
+			T: ast.Map,
+		})
+		return nil
+	}
+
+	v, ok := ctx.PValue(PHTTPClient)
+	if !ok {
+		return runtimev2.NewRunError(ctx, fmt.Sprintf(
+			"missing context data named %s", PHTTPClient), expr.NamePos)
+	}
+	httpCLi, ok := v.(request.HTTPCli)
+	if !ok || isNilContextValue(httpCLi) {
+		return runtimev2.NewRunError(ctx, fmt.Sprintf("context data %s type is unexpected", PHTTPClient), expr.NamePos)
 	}
 
 	var result map[string]any

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"unsafe"
 
+	funcs "github.com/GuanceCloud/pipeline-go/pkg/arbiter/builtin-funcs"
 	sc "github.com/GuanceCloud/pipeline-go/pkg/arbiter/script"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 )
@@ -22,6 +23,7 @@ const defaultProgramCacheCap = 1024
 
 type programCacheKey struct {
 	options       sc.Options
+	registryVer   uint64
 	name          string
 	scriptHash    [32]byte
 	scriptLen     int
@@ -119,7 +121,17 @@ func fingerprintFuncs(fns map[string]*runtimev2.Fn) uint64 {
 }
 
 func makeProgramCacheKey(name, script string, fns map[string]*runtimev2.Fn) programCacheKey {
+	return makeProgramCacheKeyWithOptions(name, script, fns, sc.Options{})
+}
+
+func makeProgramCacheKeyWithOptions(name, script string, fns map[string]*runtimev2.Fn, options sc.Options) programCacheKey {
+	regVer := options.RegistryVersion
+	if !options.Legacy && regVer == 0 {
+		regVer = funcs.VMRegistryVersion
+	}
 	return programCacheKey{
+		options:       options,
+		registryVer:   regVer,
 		name:          name,
 		scriptHash:    sha256.Sum256(unsafe.Slice(unsafe.StringData(script), len(script))),
 		scriptLen:     len(script),
@@ -142,8 +154,7 @@ func (c *ProgramCache) getOrCompile(name, script string, fns map[string]*runtime
 		return sc.Compile(name, script, fns, options)
 	}
 
-	key := makeProgramCacheKey(name, script, fns)
-	key.options = options
+	key := makeProgramCacheKeyWithOptions(name, script, fns, options)
 
 	c.mu.Lock()
 	if elem, ok := c.items[key]; ok {

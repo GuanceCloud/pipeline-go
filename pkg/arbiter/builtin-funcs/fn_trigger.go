@@ -1,6 +1,11 @@
 package funcs
 
 import (
+	"fmt"
+
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/execctx"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/opt"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/session"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
@@ -56,18 +61,6 @@ func FnTriggerCheck(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 }
 
 func FnTrigger(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
-	var tr *trigger.Trigger
-	if v, ok := ctx.PValue(PTrigger); !ok {
-		return nil
-	} else {
-		if v, ok := v.(*trigger.Trigger); ok {
-			tr = v
-		}
-	}
-	if tr == nil {
-		return nil
-	}
-
 	result, err := runtimev2.GetParam(ctx, expr, FnTriggerDesc.Params, 0)
 	if err != nil {
 		return err
@@ -99,6 +92,52 @@ func FnTrigger(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	checkWorkspaceUUID, err := runtimev2.GetParamString(ctx, expr, FnTriggerDesc.Params, 4)
 	if err != nil {
 		return err
+	}
+
+	action, hasCtx, seErr := checkSideEffect(ctx, expr, sideEffectTrigger, status, map[string]any{
+		"result":               result,
+		"status":               status,
+		"dimension_tags":       dimTags,
+		"related_data":         relatedData,
+		"check_workspace_uuid": checkWorkspaceUUID,
+	})
+	if seErr != nil {
+		return seErr
+	}
+	if action == execctx.SideEffectRecord {
+		return nil
+	}
+
+	if v, ok := ctx.PValue(PSession); ok && v != nil {
+		if sess, ok := v.(*session.DecisionSession); ok && sess != nil && sess.Profile() != execctx.ProfileLegacy {
+			var keepaliveSec int64
+			if optVal, ok := ctx.PValue(POptions); ok && optVal != nil {
+				if o, ok := optVal.(*opt.Option); ok && o != nil && o.GetTriggerKeepalive() > 0 {
+					keepaliveSec = int64(o.GetTriggerKeepalive())
+				}
+			}
+			if _, trigErr := sess.StageTriggerWithKeepalive(taskContext(ctx), result, status, dimTags, relatedData, checkWorkspaceUUID, keepaliveSec); trigErr != nil {
+				return safeRunError(ctx, fmt.Sprintf("trigger failed: %v", trigErr), exprPos(expr))
+			}
+			return nil
+		}
+	}
+
+	var tr *trigger.Trigger
+	if v, ok := ctx.PValue(PTrigger); !ok {
+		return nil
+	} else if tv, ok := v.(*trigger.Trigger); ok {
+		tr = tv
+	}
+	if tr == nil {
+		return nil
+	}
+
+	if hasCtx {
+		if trigErr := tr.TriggerChecked(result, status, dimTags, relatedData, checkWorkspaceUUID); trigErr != nil {
+			return safeRunError(ctx, fmt.Sprintf("trigger failed: %v", trigErr), exprPos(expr))
+		}
+		return nil
 	}
 	tr.Trigger(result, status, dimTags, relatedData, checkWorkspaceUUID)
 	return nil

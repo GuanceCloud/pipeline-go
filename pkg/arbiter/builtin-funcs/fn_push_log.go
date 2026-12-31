@@ -3,6 +3,7 @@ package funcs
 import (
 	"fmt"
 
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/execctx"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/logging"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
@@ -38,18 +39,6 @@ func FnPushLogCheck(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 }
 
 func FnPushLog(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
-	private, ok := ctx.PValue(PLogWriter)
-	if !ok {
-		return runtimev2.NewRunError(ctx,
-			fmt.Sprintf("missing context data named %s", PLogWriter), expr.NamePos)
-	}
-
-	writer, ok := private.(logging.Writer)
-	if !ok || isNilContextValue(writer) {
-		return runtimev2.NewRunError(ctx,
-			fmt.Sprintf("context data %s type is unexpected", PLogWriter), expr.NamePos)
-	}
-
 	data, err := runtimev2.GetParam(ctx, expr, FnPushLogDesc.Params, 0)
 	if err != nil {
 		return err
@@ -62,6 +51,38 @@ func FnPushLog(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 	index, err := runtimev2.GetParamString(ctx, expr, FnPushLogDesc.Params, 1)
 	if err != nil {
 		return err
+	}
+
+	action, _, seErr := checkSideEffect(ctx, expr, sideEffectPushLog, index, map[string]any{
+		"index": index,
+		"data":  data,
+	})
+	if seErr != nil {
+		return seErr
+	}
+	if action == execctx.SideEffectRecord {
+		ctx.Regs.ReturnAppend(runtimev2.V{
+			V: map[string]any{
+				"ok":       true,
+				"accepted": int64(0),
+				"recorded": true,
+				"error":    "",
+			},
+			T: ast.Map,
+		})
+		return nil
+	}
+
+	private, ok := ctx.PValue(PLogWriter)
+	if !ok {
+		return runtimev2.NewRunError(ctx,
+			fmt.Sprintf("missing context data named %s", PLogWriter), expr.NamePos)
+	}
+
+	writer, ok := private.(logging.Writer)
+	if !ok || isNilContextValue(writer) {
+		return runtimev2.NewRunError(ctx,
+			fmt.Sprintf("context data %s type is unexpected", PLogWriter), expr.NamePos)
 	}
 
 	result, pushErr := writer.Push(index, data)
