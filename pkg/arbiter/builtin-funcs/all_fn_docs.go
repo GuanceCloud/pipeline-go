@@ -8,6 +8,7 @@ import (
 	"strings"
 	"text/template"
 
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/execctx"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 )
@@ -140,8 +141,53 @@ type FuncElemExp struct {
 	TriggerOut string `json:"trigger_out"`
 }
 
+// StatefulFnExps holds the FuncExample entries for the 10 stateful builtins
+// (kept separate from Legacy FnExps so TestFnAll enforces 44:44 Legacy parity).
+var StatefulFnExps = map[string]*FuncExample{}
+
+func init() {
+	for name := range statefulFuncs {
+		if exp, ok := FnExps[name]; ok {
+			StatefulFnExps[name] = exp
+			delete(FnExps, name)
+		}
+	}
+}
+
+func allFnExpsMerged() map[string]*FuncExample {
+	out := make(map[string]*FuncExample, len(FnExps)+len(StatefulFnExps))
+	for k, v := range FnExps {
+		out[k] = v
+	}
+	for k, v := range StatefulFnExps {
+		out[k] = v
+	}
+	return out
+}
+
 func GenerateDocs2() ([]*FuncElem, error) {
-	docs := GenDocs(FnExps, Funcs)
+	return GenerateDocs2ForFuncs(Funcs)
+}
+
+// GenerateDocs2ForProfile returns documentation elements for the functions
+// permitted under p using deep-copied inspection descriptors.
+func GenerateDocs2ForProfile(p execctx.ExecutionProfile) ([]*FuncElem, error) {
+	return generateDocs2From(allFnExpsMerged(), ExportProfileFuncsForDocs(p))
+}
+
+// GenerateStatefulDocs2 returns documentation elements for the 10 stateful builtins.
+func GenerateStatefulDocs2() ([]*FuncElem, error) {
+	return generateDocs2From(StatefulFnExps, cloneFnMap(statefulFuncs))
+}
+
+// GenerateDocs2ForFuncs converts any function table into FuncElem docs safely,
+// guarding against nil examples for builtins without FnExps entries.
+func GenerateDocs2ForFuncs(fns map[string]*runtimev2.Fn) ([]*FuncElem, error) {
+	return generateDocs2From(allFnExpsMerged(), fns)
+}
+
+func generateDocs2From(exps map[string]*FuncExample, fns map[string]*runtimev2.Fn) ([]*FuncElem, error) {
+	docs := GenDocs(exps, fns)
 	r := make([]*FuncElem, 0, len(docs))
 	for _, d := range docs {
 		e := &FuncElem{
@@ -162,21 +208,23 @@ func GenerateDocs2() ([]*FuncElem, error) {
 				Type: p.TypStr(),
 			})
 		}
-		for _, p := range d.FnExp.Progs {
-			var trOut string
-			if len(p.TriggerResult) > 0 {
-				b := bytes.NewBuffer([]byte{})
-				enc := json.NewEncoder(b)
-				enc.SetIndent("", "    ")
-				_ = enc.Encode(p.TriggerResult)
-				trOut = b.String()
-			}
+		if d.FnExp != nil {
+			for _, p := range d.FnExp.Progs {
+				var trOut string
+				if len(p.TriggerResult) > 0 {
+					b := bytes.NewBuffer([]byte{})
+					enc := json.NewEncoder(b)
+					enc.SetIndent("", "    ")
+					_ = enc.Encode(p.TriggerResult)
+					trOut = b.String()
+				}
 
-			e.Examples = append(e.Examples, &FuncElemExp{
-				Code:       p.Script,
-				Stdout:     p.Stdout,
-				TriggerOut: trOut,
-			})
+				e.Examples = append(e.Examples, &FuncElemExp{
+					Code:       p.Script,
+					Stdout:     p.Stdout,
+					TriggerOut: trOut,
+				})
+			}
 		}
 
 		r = append(r, e)

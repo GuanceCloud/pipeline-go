@@ -1210,3 +1210,146 @@ if ok {
 		},
 	},
 }
+
+var _ = AddExps(cExecContext)
+var cExecContext = &FuncExample{
+	FnName: FnExecContextDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "exec_context",
+			Script: `ec = exec_context()
+printf("%s:%s", ec["rule_id"], ec["profile"])
+`,
+			Stdout: `rule_login_guard:detect`,
+		},
+	},
+}
+
+var _ = AddExps(cStateGet)
+var cStateGet = &FuncExample{
+	FnName: FnStateGetDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "state_get",
+			Script: `rec = state_get("actor:alice")
+printf("%v", rec["exists"])
+`,
+			Stdout: `false`,
+		},
+	},
+}
+
+var _ = AddExps(cStatePut)
+var cStatePut = &FuncExample{
+	FnName: FnStatePutDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "state_put",
+			Script: `ver = state_put("actor:alice", {"risk": 80})
+rec = state_get("actor:alice")
+printf("%v:%v", ver, rec["exists"])
+`,
+			Stdout: `1:true`,
+		},
+	},
+}
+
+var _ = AddExps(cStateDel)
+var cStateDel = &FuncExample{
+	FnName: FnStateDelDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "state_del",
+			Script: `state_put("actor:alice", "flagged")
+ok = state_del("actor:alice")
+rec = state_get("actor:alice")
+printf("%v:%v", ok, rec["exists"])
+`,
+			Stdout: `true:false`,
+		},
+	},
+}
+
+var _ = AddExps(cWinSum)
+var cWinSum = &FuncExample{
+	FnName: FnWinSumDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "win_sum",
+			Script: `total = win_sum("login_fail_5m", "10.0.0.1", 1, "evt-1")
+printf("%.0f", total)
+`,
+			Stdout: `1`,
+		},
+	},
+}
+
+var _ = AddExps(cWinUniq)
+var cWinUniq = &FuncExample{
+	FnName: FnWinUniqDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "win_uniq",
+			Script: `cnt = win_uniq("src_ip_1h", "alice", "10.0.0.1")
+printf("%v", cnt)
+`,
+			Stdout: `1`,
+		},
+	},
+}
+
+var _ = AddExps(cModelEval)
+var cModelEval = &FuncExample{
+	FnName: FnModelEvalDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "model_eval",
+			Script: `res = model_eval("user_behavior", {"bytes_out": 1024})
+printf("%s", res["status"])
+`,
+			Stdout: `cold`,
+		},
+	},
+}
+
+var _ = AddExps(cModelEvalUpdate)
+var cModelEvalUpdate = &FuncExample{
+	FnName: FnModelEvalUpdateDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "model_eval_update",
+			Script: `res = model_eval_update("user_behavior", {"bytes_out": 1024})
+printf("%s", res["learning"])
+`,
+			Stdout: `applied`,
+		},
+	},
+}
+
+var _ = AddExps(cModelDrift)
+var cModelDrift = &FuncExample{
+	FnName: FnModelDriftDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "model_drift",
+			Script: `res = model_drift("dept_drift")
+printf("%s", res["drift_status"])
+`,
+			Stdout: `stable`,
+		},
+	},
+}
+
+var _ = AddExps(cSignalEmit)
+var cSignalEmit = &FuncExample{
+	FnName: FnSignalEmitDesc.Name,
+	Progs: []ProgCase{
+		{
+			Name: "signal_emit",
+			Script: `sig = signal_emit("high_risk_login", "high", {"user": "alice"})
+printf("%s:%s", sig["signal_name"], sig["severity"])
+`,
+			Stdout: `high_risk_login:high`,
+		},
+	},
+}

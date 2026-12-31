@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +19,18 @@ import (
 	"github.com/GuanceCloud/platypus/pkg/errchain"
 	"github.com/araddon/dateparse"
 )
+
+var (
+	minUnixNanoTime = time.Unix(0, math.MinInt64).UTC()
+	maxUnixNanoTime = time.Unix(0, math.MaxInt64).UTC()
+)
+
+func safeUnixNano(tm time.Time) (int64, error) {
+	if tm.Before(minUnixNanoTime) || tm.After(maxUnixNanoTime) {
+		return 0, fmt.Errorf("timestamp %s out of int64 nanosecond range", tm.Format(time.RFC3339))
+	}
+	return tm.UnixNano(), nil
+}
 
 var FnParseDateDesc = runtimev2.FnDesc{
 	Name: "parse_date",
@@ -63,7 +76,7 @@ func FnParseDate(ctx *runtimev2.Task, funcExpr *ast.CallExpr) *errchain.PlError 
 		return err
 	}
 
-	if nanots, err := TimestampHandle(value, tz); err != nil {
+	if nanots, err := timestampHandleWithNow(value, tz, taskNow(ctx)); err != nil {
 		ctx.Regs.ReturnAppend(
 			runtimev2.V{V: int64(0), T: ast.Int},
 			runtimev2.V{V: false, T: ast.Bool},
@@ -90,11 +103,14 @@ func loadLocationCached(tz string) (*time.Location, error) {
 	if tz == "" {
 		return time.Local, nil
 	}
+	if tz == "UTC" || tz == "GMT" || tz == "Z" {
+		return time.UTC, nil
+	}
 	if loc, ok := fixedTimezoneLocations[tz]; ok {
 		return loc, nil
 	}
 	if tz[0] == '+' || tz[0] == '-' {
-		return nil, fmt.Errorf("fail to parse timezone %s", tz)
+		return parseFixedOffsetLocation(tz)
 	}
 	if tz == "Local" {
 		return time.Local, nil
@@ -119,6 +135,59 @@ func loadLocationCached(tz string) (*time.Location, error) {
 	tzLocCache[tz] = loc
 	tzLocCacheMu.Unlock()
 	return loc, nil
+}
+
+func parseFixedOffsetLocation(tz string) (*time.Location, error) {
+	sign := 1
+	if tz[0] == '-' {
+		sign = -1
+	}
+	body := tz[1:]
+	if body == "" {
+		return nil, fmt.Errorf("fail to parse timezone %s", tz)
+	}
+
+	var hours, mins int
+	var err error
+	if strings.ContainsRune(body, ':') {
+		parts := strings.Split(body, ":")
+		if len(parts) != 2 || len(parts[0]) == 0 || len(parts[0]) > 2 || len(parts[1]) != 2 {
+			return nil, fmt.Errorf("fail to parse timezone %s", tz)
+		}
+		hours, err = strconv.Atoi(parts[0])
+		if err != nil {
+			return nil, fmt.Errorf("fail to parse timezone %s", tz)
+		}
+		mins, err = strconv.Atoi(parts[1])
+		if err != nil {
+			return nil, fmt.Errorf("fail to parse timezone %s", tz)
+		}
+	} else if len(body) == 4 {
+		hours, err = strconv.Atoi(body[:2])
+		if err != nil {
+			return nil, fmt.Errorf("fail to parse timezone %s", tz)
+		}
+		mins, err = strconv.Atoi(body[2:])
+		if err != nil {
+			return nil, fmt.Errorf("fail to parse timezone %s", tz)
+		}
+	} else if len(body) == 1 || len(body) == 2 {
+		hours, err = strconv.Atoi(body)
+		if err != nil {
+			return nil, fmt.Errorf("fail to parse timezone %s", tz)
+		}
+	} else {
+		return nil, fmt.Errorf("fail to parse timezone %s", tz)
+	}
+
+	if hours < 0 || mins < 0 || mins >= 60 {
+		return nil, fmt.Errorf("fail to parse timezone %s", tz)
+	}
+	totalSecs := sign * (hours*3600 + mins*60)
+	if totalSecs < -12*3600 || totalSecs > 14*3600 {
+		return nil, fmt.Errorf("fail to parse timezone %s: offset out of range", tz)
+	}
+	return time.FixedZone(tz, totalSecs), nil
 }
 
 func isASCIIDigit(b byte) bool {
@@ -454,6 +523,10 @@ func parseFastISO8601(s string, loc *time.Location) (int64, bool) {
 const maxParseDateInputBytes = 1024
 
 func TimestampHandle(value, tz string) (int64, error) {
+	return timestampHandleWithNow(value, tz, timeNow())
+}
+
+func timestampHandleWithNow(value, tz string, now time.Time) (int64, error) {
 	if len(value) > maxParseDateInputBytes {
 		return 0, errDateNoMatch
 	}
@@ -462,12 +535,12 @@ func TimestampHandle(value, tz string) (int64, error) {
 		return 0, err
 	}
 
-	if unixTime, ok := parseDateDirect(value, timezone); ok {
+	if unixTime, ok := parseDateDirect(value, timezone, now); ok {
 		return unixTime, nil
 	}
 
 	// Fallback for out-of-range years in custom patterns or exotic dateparse layouts.
-	if unixTime, err := parseDatePattern(value, timezone); err == nil {
+	if unixTime, err := parseDatePatternWithNow(value, timezone, now); err == nil {
 		return unixTime, nil
 	}
 
@@ -476,10 +549,14 @@ func TimestampHandle(value, tz string) (int64, error) {
 		return 0, err
 	}
 
-	return t.UnixNano(), nil
+	return safeUnixNano(t)
 }
 
 func parseDatePattern(value string, loc *time.Location) (int64, error) {
+	return parseDatePatternWithNow(value, loc, timeNow())
+}
+
+func parseDatePatternWithNow(value string, loc *time.Location, now time.Time) (int64, error) {
 	if loc == nil {
 		loc = time.Local
 	}
@@ -497,7 +574,7 @@ func parseDatePattern(value string, loc *time.Location) (int64, error) {
 				}
 			}
 			if tm, err := time.ParseInLocation("Mon Jan 2 15:04:05.000000 2006", value, loc); err == nil {
-				return tm.UnixNano(), nil
+				return safeUnixNano(tm)
 			}
 		}
 		return 0, errDateNoMatch
@@ -514,7 +591,7 @@ func parseDatePattern(value string, loc *time.Location) (int64, error) {
 			}
 		}
 		if tm, err := time.ParseInLocation("02/Jan/2006:15:04:05 -0700", value, loc); err == nil {
-			return tm.UnixNano(), nil
+			return safeUnixNano(tm)
 		}
 	}
 
@@ -526,21 +603,21 @@ func parseDatePattern(value string, loc *time.Location) (int64, error) {
 				}
 			}
 			if tm, err := time.ParseInLocation("02 Jan 2006 15:04:05.000", value, loc); err == nil {
-				return tm.UnixNano(), nil
+				return safeUnixNano(tm)
 			}
 		}
 		if n >= 19 {
 			if n == 19 && value[6] == ' ' {
-				if ts, ok := parseRedisDateNoYearDirect(value, loc); ok {
+				if ts, ok := parseRedisDateNoYearDirect(value, loc, now); ok {
 					return ts, nil
 				}
 			}
 			var buf [48]byte
 			b := append(buf[:0], value...)
 			b = append(b, ' ')
-			b = strconv.AppendInt(b, int64(time.Now().Year()), 10)
+			b = strconv.AppendInt(b, int64(now.In(loc).Year()), 10)
 			if tm, err := time.ParseInLocation("02 Jan 15:04:05.000 2006", string(b), loc); err == nil {
-				return tm.UnixNano(), nil
+				return safeUnixNano(tm)
 			}
 		}
 	}
@@ -553,7 +630,7 @@ func parseDatePattern(value string, loc *time.Location) (int64, error) {
 			}
 		}
 		if tm, err := time.ParseInLocation("060102 15:04:05", value, loc); err == nil {
-			return tm.UnixNano(), nil
+			return safeUnixNano(tm)
 		}
 	}
 
@@ -564,7 +641,7 @@ func parseDatePattern(value string, loc *time.Location) (int64, error) {
 			}
 		}
 		if tm, err := time.ParseInLocation("2006/01/02 - 15:04:05", value, loc); err == nil {
-			return tm.UnixNano(), nil
+			return safeUnixNano(tm)
 		}
 	}
 
@@ -575,7 +652,7 @@ func parseDatePattern(value string, loc *time.Location) (int64, error) {
 			}
 		}
 		if tm, err := time.ParseInLocation("2006-01-02 15:04:05.000 UTC", value, loc); err == nil {
-			return tm.UnixNano(), nil
+			return safeUnixNano(tm)
 		}
 	}
 
@@ -630,7 +707,7 @@ func parseRedisDateWithYearDirect(s string, loc *time.Location) (int64, bool) {
 	return time.Date(year, month, day, hour, min, sec, ms*1_000_000, loc).UnixNano(), true
 }
 
-func parseRedisDateNoYearDirect(s string, loc *time.Location) (int64, bool) {
+func parseRedisDateNoYearDirect(s string, loc *time.Location, now time.Time) (int64, bool) {
 	day, ok := parse2Digits(s, 0)
 	if !ok {
 		return 0, false
@@ -639,7 +716,10 @@ func parseRedisDateNoYearDirect(s string, loc *time.Location) (int64, bool) {
 	if !ok {
 		return 0, false
 	}
-	year := time.Now().Year()
+	if loc == nil {
+		loc = time.Local
+	}
+	year := now.In(loc).Year()
 	if !validYMD(year, int(month), day) {
 		return 0, false
 	}
@@ -651,7 +731,11 @@ func parseRedisDateNoYearDirect(s string, loc *time.Location) (int64, bool) {
 	if !ok {
 		return 0, false
 	}
-	return time.Date(year, month, day, hour, min, sec, ms*1_000_000, loc).UnixNano(), true
+	ts, err := safeUnixNano(time.Date(year, month, day, hour, min, sec, ms*1_000_000, loc))
+	if err != nil {
+		return 0, false
+	}
+	return ts, true
 }
 
 func parseMySQLDateDirect(s string, loc *time.Location) (int64, bool) {
@@ -769,7 +853,7 @@ func parseApacheErrorDateDirect(s string, loc *time.Location) (int64, bool) {
 	return time.Date(year, month, day, hour, min, sec, usec*1000, loc).UnixNano(), true
 }
 
-func parseDateDirect(value string, loc *time.Location) (int64, bool) {
+func parseDateDirect(value string, loc *time.Location, now time.Time) (int64, bool) {
 	if loc == nil {
 		loc = time.Local
 	}
@@ -844,7 +928,7 @@ func parseDateDirect(value string, loc *time.Location) (int64, bool) {
 					return ts, true
 				}
 			} else if n == 19 {
-				if ts, ok := parseRedisDateNoYearDirect(value, loc); ok {
+				if ts, ok := parseRedisDateNoYearDirect(value, loc, now); ok {
 					return ts, true
 				}
 			}

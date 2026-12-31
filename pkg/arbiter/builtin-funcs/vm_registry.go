@@ -1,7 +1,6 @@
 package funcs
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -16,7 +15,10 @@ import (
 
 	"github.com/GuanceCloud/grok"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/execctx"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/logging"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/opt"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/session"
 	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
 	"github.com/GuanceCloud/pipeline-go/ptinput/ipdb"
 	"github.com/GuanceCloud/platypus/pkg/ast"
@@ -25,10 +27,31 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// VMRegistryVersion bumps whenever VM builtin registration or effect semantics change.
+const VMRegistryVersion uint64 = 1
+
 // Keep the identities of the original builtins. An override under a standard
 // name must still go through its caller-supplied check and implementation.
 var standardFuncs = maps.Clone(Funcs)
 var defaultRegistry = sync.OnceValue(func() *vm.FunctionRegistry { return buildRegistry(standardFuncs) })
+
+var (
+	detectRegistry = sync.OnceValue(func() *vm.FunctionRegistry {
+		return buildRegistry(profileFuncsDetect)
+	})
+	judgeRegistry = sync.OnceValue(func() *vm.FunctionRegistry {
+		return buildRegistry(profileFuncsJudge)
+	})
+	replayRegistry = sync.OnceValue(func() *vm.FunctionRegistry {
+		return buildRegistry(profileFuncsReplay)
+	})
+	shadowRegistry = sync.OnceValue(func() *vm.FunctionRegistry {
+		return buildRegistry(profileFuncsShadow)
+	})
+	legacyProfileRegistry = sync.OnceValue(func() *vm.FunctionRegistry {
+		return buildRegistry(profileFuncsLegacy)
+	})
+)
 
 // BuildArbiterVMRegistry returns an immutable registry for the supplied set.
 // A nil map selects the standard library. A non-nil map is a complete allowlist.
@@ -39,6 +62,56 @@ func BuildArbiterVMRegistry(fnMap map[string]*runtimev2.Fn) *vm.FunctionRegistry
 	return buildRegistry(fnMap)
 }
 
+// BuildArbiterVMRegistryWithProfile builds a profile-aware VM registry.
+// All verified host-sensitive builtins (dql, trigger, push_log, time_now, parse_date)
+// remain on the fastInvoke path with full virtual-clock, side-effect, and session support.
+func BuildArbiterVMRegistryWithProfile(fnMap map[string]*runtimev2.Fn, profile execctx.ExecutionProfile) *vm.FunctionRegistry {
+	if fnMap == nil {
+		if profile != "" {
+			fnMap = FuncsForProfile(profile)
+		} else {
+			fnMap = standardFuncs
+		}
+	}
+	if profile == "" && maps.Equal(fnMap, standardFuncs) {
+		return defaultRegistry()
+	}
+	if profile != "" {
+		if internal := profileFuncsInternal(profile); len(internal) > 0 && maps.Equal(fnMap, internal) {
+			switch profile {
+			case execctx.ProfileLegacy:
+				return legacyProfileRegistry()
+			case execctx.ProfileDetect:
+				return detectRegistry()
+			case execctx.ProfileJudge:
+				return judgeRegistry()
+			case execctx.ProfileReplay:
+				return replayRegistry()
+			case execctx.ProfileShadow:
+				return shadowRegistry()
+			}
+		}
+	}
+	return buildRegistry(fnMap)
+}
+
+func statefulEffectFlags(name string) (vm.EffectFlags, bool) {
+	switch name {
+	case FnExecContextDesc.Name:
+		return vm.EffectNonDet, true
+	case FnStateGetDesc.Name, FnStatePutDesc.Name, FnStateDelDesc.Name:
+		return vm.EffectCache | vm.EffectNonDet, true
+	case FnWinSumDesc.Name, FnWinUniqDesc.Name:
+		return vm.EffectWindow | vm.EffectAggregate | vm.EffectNonDet, true
+	case FnModelEvalDesc.Name, FnModelEvalUpdateDesc.Name, FnModelDriftDesc.Name:
+		return vm.EffectAggregate | vm.EffectCache | vm.EffectNonDet, true
+	case FnSignalEmitDesc.Name:
+		return vm.EffectTrigger | vm.EffectNonDet, true
+	default:
+		return vm.EffectPure, false
+	}
+}
+
 func buildRegistry(fns map[string]*runtimev2.Fn) *vm.FunctionRegistry {
 	b := vm.NewRegistryBuilder()
 	for name, fn := range fns {
@@ -46,18 +119,22 @@ func buildRegistry(fns map[string]*runtimev2.Fn) *vm.FunctionRegistry {
 			continue
 		}
 		effects := vm.EffectPure
-		switch name {
-		case "http_request", "dql", "call_func", "push_log":
-			effects = vm.EffectNetwork
-		case "trigger":
-			effects = vm.EffectTrigger
-		case "time_now", "printf", "setopt", "geoip", "dql_timerange_get":
-			effects = vm.EffectNonDet
+		if se, isStateful := statefulEffectFlags(name); isStateful {
+			effects = se
+		} else {
+			switch name {
+			case "http_request", "dql", "call_func", "push_log":
+				effects = vm.EffectNetwork
+			case "trigger":
+				effects = vm.EffectTrigger
+			case "time_now", "printf", "setopt", "geoip", "dql_timerange_get":
+				effects = vm.EffectNonDet
+			}
 		}
 		wrapped := *fn
 		wrapped.Call = hostCall(fn.Call)
 		spec := vm.NewLegacyV2FnSpec(name, &wrapped, effects)
-		if standardFuncs[name] == fn {
+		if _, isStateful := statefulFuncs[name]; !isStateful && standardFuncs[name] == fn {
 			switch name {
 			case "len", "cast", "lowercase", "uppercase", "str_join", "str_split", "trim", "strfmt",
 				"valid_json", "gjson", "load_json", "dump_json",
@@ -214,6 +291,9 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		if err != nil {
 			return 0, err
 		}
+		if err := chargeVMMemory(v, int64(len(r))); err != nil {
+			return 0, err
+		}
 		return one(dst, vm.StringValue(r))
 	case "str_split":
 		parts, err := splitStringVMBounded(x.Str, y.Str)
@@ -225,7 +305,7 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		v.Objects.MapDelete(x.Ref, y.Str)
 		return 0, nil
 	case "time_now":
-		return one(dst, vm.IntValue(currentTimestamp(x.Str)))
+		return fastTimeNow(v, x.Str, dst)
 	case "url_decode":
 		if decoded, err := url.QueryUnescape(x.Str); err != nil {
 			return pair(dst, vm.StringValue(""), false)
@@ -249,11 +329,19 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		if err != nil {
 			return 0, err
 		}
+		if err := chargeVMMemory(v, int64(len(r))); err != nil {
+			return 0, err
+		}
 		return one(dst, vm.StringValue(r))
 	case "b64dec":
 		data, ok, err := b64DecodeBounded(x.Str)
 		if err != nil {
 			return 0, err
+		}
+		if ok {
+			if err := chargeVMMemory(v, int64(len(data))); err != nil {
+				return 0, err
+			}
 		}
 		return pair(dst, vm.StringValue(data), ok)
 	case "hash":
@@ -326,9 +414,14 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		if err != nil {
 			return 0, err
 		}
+		if ok {
+			if err := chargeVMMemory(v, int64(len(data))); err != nil {
+				return 0, err
+			}
+		}
 		return pair(dst, vm.StringValue(data), ok)
 	case "parse_date":
-		n, err := TimestampHandle(x.Str, y.Str)
+		n, err := timestampHandleWithNow(x.Str, y.Str, taskNowFromVM(v))
 		return pair(dst, vm.IntValue(n), err == nil)
 	case "parse_duration":
 		d, err := time.ParseDuration(x.Str)
@@ -364,6 +457,9 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 			if !withinLimit {
 				return 0, fmt.Errorf("replace output exceeds max size %d bytes", maxReplaceOutputBytes)
 			}
+			if err := chargeVMMemory(v, int64(len(replaced))); err != nil {
+				return 0, err
+			}
 			return pair(dst, vm.StringValue(replaced), true)
 		}
 		re, err := regexpCache.Get(y.Str)
@@ -373,6 +469,9 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 		replaced, ok := boundedReplaceAllString(re, x.Str, a[2].Str)
 		if !ok {
 			return 0, fmt.Errorf("replace output exceeds max size %d bytes", maxReplaceOutputBytes)
+		}
+		if err := chargeVMMemory(v, int64(len(replaced))); err != nil {
+			return 0, err
 		}
 		return pair(dst, vm.StringValue(replaced), true)
 	case "match":
@@ -472,6 +571,18 @@ func fastInvoke(v *vm.VM, site *vm.CallSite, args, dst []vm.Value) (int, error) 
 	return 0, fmt.Errorf("unsupported func: %s", site.Name)
 }
 
+func fastTimeNow(v *vm.VM, precision string, dst []vm.Value) (int, error) {
+	now := taskNowFromVM(v)
+	if hasVMProfileContext(v) {
+		ts, ok := timestampWithPrecisionStrict(now, precision)
+		if !ok {
+			return 0, fmt.Errorf("invalid time_now precision %q (expected s|ms|us|ns)", precision)
+		}
+		return one(dst, vm.IntValue(ts))
+	}
+	return one(dst, vm.IntValue(timestampWithPrecision(now, precision)))
+}
+
 func fastAppend(v *vm.VM, args, dst []vm.Value) (int, error) {
 	if len(args) == 0 || args[0].Kind != vm.KindList {
 		return 0, errors.New("param li with unsupported value type")
@@ -483,10 +594,19 @@ func fastAppend(v *vm.VM, args, dst []vm.Value) (int, error) {
 		}
 		if len(src) == 0 {
 			if s := shapes(v, false); s != nil && s.nilContainers[args[0]] {
+				if err := chargeVMMemory(v, 64); err != nil {
+					return 0, err
+				}
 				return one(dst, typedNil(v, vm.ListRefValue(v.Objects.PutList(nil))))
 			}
 		}
+		if err := chargeVMMemory(v, int64(len(src))*32+64); err != nil {
+			return 0, err
+		}
 		return one(dst, vm.ListRefValue(v.Objects.PutListCopy(src)))
+	}
+	if err := chargeVMMemory(v, int64(len(args)-1)*128); err != nil {
+		return 0, err
 	}
 	cur := args[0]
 	for _, elem := range args[1:] {
@@ -636,6 +756,9 @@ func fastStrFmt(v *vm.VM, args, dst []vm.Value) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := chargeVMMemory(v, int64(len(out))); err != nil {
+		return 0, err
+	}
 	return one(dst, vm.StringValue(out))
 }
 
@@ -667,14 +790,6 @@ func fastPrintf(v *vm.VM, args []vm.Value) (int, error) {
 }
 
 func fastTrigger(v *vm.VM, a []vm.Value) (int, error) {
-	pv, ok := v.PrivateV2(PTrigger)
-	if !ok {
-		return 0, nil
-	}
-	tr, ok := pv.(*trigger.Trigger)
-	if !ok || tr == nil {
-		return 0, nil
-	}
 	if !matchParamDType(FnTriggerDesc.Params[0].Typs, a[0].Kind.DType()) {
 		return 0, errors.New("param result with unsupported value type")
 	}
@@ -706,11 +821,79 @@ func fastTrigger(v *vm.VM, a []vm.Value) (int, error) {
 	} else {
 		relatedData = map[string]any{}
 	}
+
+	action, hasCtx, seErr := checkSideEffectFromVM(v, sideEffectTrigger, a[1].Str, map[string]any{
+		"result":               resVal,
+		"status":               a[1].Str,
+		"dimension_tags":       dimTags,
+		"related_data":         relatedData,
+		"check_workspace_uuid": a[4].Str,
+	})
+	if seErr != nil {
+		return 0, seErr
+	}
+	if action == execctx.SideEffectRecord {
+		return 0, nil
+	}
+
+	if pv, ok := v.PrivateV2(PSession); ok && pv != nil {
+		if sess, ok := pv.(*session.DecisionSession); ok && sess != nil && sess.Profile() != execctx.ProfileLegacy {
+			var keepaliveSec int64
+			if optVal, ok := v.PrivateV2(POptions); ok && optVal != nil {
+				if o, ok := optVal.(*opt.Option); ok && o != nil && o.GetTriggerKeepalive() > 0 {
+					keepaliveSec = int64(o.GetTriggerKeepalive())
+				}
+			}
+			if _, trigErr := sess.StageTriggerWithKeepalive(taskContextFromVM(v), resVal, a[1].Str, dimTags, relatedData, a[4].Str, keepaliveSec); trigErr != nil {
+				return 0, fmt.Errorf("trigger failed: %w", trigErr)
+			}
+			return 0, nil
+		}
+	}
+
+	pv, ok := v.PrivateV2(PTrigger)
+	if !ok {
+		return 0, nil
+	}
+	tr, ok := pv.(*trigger.Trigger)
+	if !ok || tr == nil {
+		return 0, nil
+	}
+	if hasCtx {
+		if err := tr.TriggerChecked(resVal, a[1].Str, dimTags, relatedData, a[4].Str); err != nil {
+			return 0, fmt.Errorf("trigger failed: %w", err)
+		}
+		return 0, nil
+	}
 	tr.Trigger(resVal, a[1].Str, dimTags, relatedData, a[4].Str)
 	return 0, nil
 }
 
 func fastPushLog(v *vm.VM, dataVal, idxVal vm.Value, dst []vm.Value) (int, error) {
+	if !matchParamDType(FnPushLogDesc.Params[0].Typs, dataVal.Kind.DType()) {
+		return 0, errors.New("param data with unsupported value type")
+	}
+	data, _ := v.Objects.ToAny(dataVal)
+	if s := shapes(v, false); s != nil && (dataVal.Kind == vm.KindMap || dataVal.Kind == vm.KindList) {
+		data, _ = s.restore(v, dataVal, data)
+	}
+	action, _, seErr := checkSideEffectFromVM(v, sideEffectPushLog, idxVal.Str, map[string]any{
+		"index": idxVal.Str,
+		"data":  data,
+	})
+	if seErr != nil {
+		return 0, seErr
+	}
+	if action == execctx.SideEffectRecord {
+		rec := map[string]any{
+			"ok":       true,
+			"accepted": int64(0),
+			"recorded": true,
+			"error":    "",
+		}
+		return one(dst, v.Objects.FromAny(rec, ast.Map))
+	}
+
 	pv, ok := v.PrivateV2(PLogWriter)
 	if !ok {
 		return 0, fmt.Errorf("missing context data named %s", PLogWriter)
@@ -718,13 +901,6 @@ func fastPushLog(v *vm.VM, dataVal, idxVal vm.Value, dst []vm.Value) (int, error
 	writer, ok := pv.(logging.Writer)
 	if !ok || isNilContextValue(writer) {
 		return 0, fmt.Errorf("context data %s type is unexpected", PLogWriter)
-	}
-	if !matchParamDType(FnPushLogDesc.Params[0].Typs, dataVal.Kind.DType()) {
-		return 0, errors.New("param data with unsupported value type")
-	}
-	data, _ := v.Objects.ToAny(dataVal)
-	if s := shapes(v, false); s != nil && (dataVal.Kind == vm.KindMap || dataVal.Kind == vm.KindList) {
-		data, _ = s.restore(v, dataVal, data)
 	}
 	result, pushErr := writer.Push(idxVal.Str, data)
 	if pushErr != nil {
@@ -750,6 +926,12 @@ func fastDQL(v *vm.VM, site *vm.CallSite, a []vm.Value, dst []vm.Value) (int, er
 	if !ok || isNilContextValue(dqlCli) {
 		return 0, fmt.Errorf("context data %s type is unexpected", PDQLCli)
 	}
+	runCtx := taskContextFromVM(v)
+	if err := runCtx.Err(); err != nil {
+		markDQLIncompleteFromVM(v, nil, err)
+		return 0, err
+	}
+
 	query := a[0].Str
 	qtype := a[1].Str
 	limit := a[2].Int()
@@ -770,24 +952,48 @@ func fastDQL(v *vm.VM, site *vm.CallSite, a []vm.Value, dst []vm.Value) (int, er
 	disableSampling := a[8].Bool()
 
 	_, only := site.RawExpr.PrivateData.(viewOnly)
+	if isDetectDQLVM(v) {
+		only = false
+	}
 	if provider, ok := dqlCli.(dql.DQLViewProvider); ok && only {
-		view, queryErr := provider.QueryView(context.Background(), dql.QueryRequest{
+		view, queryErr := provider.QueryView(runCtx, dql.QueryRequest{
 			Pos: site.RawExpr.NamePos, Query: query, QueryType: qtype, Limit: limit, Offset: offset, SLimit: slimit,
 			TimeRange: timeRange, AlignTime: alignTime, DisableSampling: disableSampling, WorkspaceUUIDs: uuids,
 		})
 		if queryErr != nil {
+			markDQLIncompleteFromVM(v, nil, queryErr)
 			return 0, queryErr
 		}
 		if view == nil {
-			return 0, errors.New("empty DQL view")
+			err := errors.New("empty DQL view")
+			markDQLIncompleteFromVM(v, nil, err)
+			return 0, err
 		}
+		meta := map[string]any{"series": view, "status_code": view.StatusCode}
+		if strings.TrimSpace(view.ErrorCode) != "" {
+			meta["error_code"] = view.ErrorCode
+		}
+		if view.Message != "" {
+			meta["message"] = view.Message
+		}
+		markDQLIncompleteFromVM(v, meta, nil)
+
 		ref := v.Objects.AllocSmallMap(2)
 		v.Objects.MapSet(ref, viewHandle, vm.IntValue(int64(v.Objects.AllocExternal(view))))
 		v.Objects.MapSet(ref, "status_code", vm.IntValue(int64(view.StatusCode)))
 		return one(dst, vm.MapRefValue(ref))
 	}
 
-	r, qErr := dqlCli.Query(site.RawExpr.NamePos, query, qtype, limit, offset, slimit, timeRange, alignTime, disableSampling, uuids...)
+	var (
+		r    map[string]any
+		qErr error
+	)
+	if ctxCli, ok := dqlCli.(dqlContextQuerier); ok {
+		r, qErr = ctxCli.QueryContext(runCtx, site.RawExpr.NamePos, query, qtype, limit, offset, slimit, timeRange, alignTime, disableSampling, uuids...)
+	} else {
+		r, qErr = dqlCli.Query(site.RawExpr.NamePos, query, qtype, limit, offset, slimit, timeRange, alignTime, disableSampling, uuids...)
+	}
+	markDQLIncompleteFromVM(v, r, qErr)
 	if qErr != nil {
 		return 0, qErr
 	}

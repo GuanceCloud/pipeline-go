@@ -38,7 +38,7 @@ func FnDQLTimerangeGet(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlErro
 	}
 	r := dqlCli.TimeRange()
 	if len(r) != 2 {
-		end := time.Now().UnixMilli()
+		end := taskNow(ctx).UnixMilli()
 		start := genTimeRange15min(end)
 		ctx.Regs.ReturnAppend(runtimev2.V{
 			V: []any{start, end},

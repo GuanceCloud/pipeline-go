@@ -6,16 +6,29 @@
 package funcs
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"regexp"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/dql"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/execctx"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/session"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/state"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/trigger"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
+	"github.com/GuanceCloud/platypus/pkg/parser"
+	"github.com/GuanceCloud/platypus/pkg/token"
 	"github.com/GuanceCloud/platypus/pkg/vm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -743,4 +756,577 @@ func TestArbiterRedTeamPreAllocBombsLowMemory(t *testing.T) {
 		require.True(t, ok)
 		assert.Contains(t, res.Raw, `"a": 1`)
 	})
+}
+
+type countingLogWriter struct {
+	calls atomic.Int32
+}
+
+func (w *countingLogWriter) Push(index string, data any) (map[string]any, error) {
+	w.calls.Add(1)
+	return map[string]any{"ok": true, "accepted": int64(1), "error": ""}, nil
+}
+
+type countingHTTPCli struct {
+	calls atomic.Int32
+}
+
+func (c *countingHTTPCli) Request(method, url string, headers map[string]any, body any) (map[string]any, error) {
+	c.calls.Add(1)
+	return map[string]any{"status_code": 200, "body": "ok"}, nil
+}
+
+type countingDFCall struct {
+	calls atomic.Int32
+}
+
+func (c *countingDFCall) Call(name string, kwargs map[string]any) map[string]any {
+	c.calls.Add(1)
+	return map[string]any{"ok": true}
+}
+
+type mockDQLRespCli struct {
+	resp map[string]any
+	err  error
+}
+
+func (m *mockDQLRespCli) Query(pos token.LnColPos, q, qTyp string, limit, offset, slimit int64, timeRange []any, alignTime, disableSampling bool, uuids ...string) (map[string]any, error) {
+	return m.resp, m.err
+}
+
+func (m *mockDQLRespCli) TimeRange() []int64 { return nil }
+
+func TestHardening_P0_04_SideEffectPolicyEnforcement(t *testing.T) {
+	t.Run("replay_and_shadow_zero_production_calls", func(t *testing.T) {
+		for _, prof := range []execctx.ExecutionProfile{execctx.ProfileReplay, execctx.ProfileShadow} {
+			t.Run(string(prof), func(t *testing.T) {
+				writer := &countingLogWriter{}
+				httpCli := &countingHTTPCli{}
+				dfCli := &countingDFCall{}
+				tr := trigger.NewTr()
+
+				sess, _, _ := newTestSession(t, prof, nil, nil)
+				out, err := runScriptWithFuncs(t, Funcs, `
+pl = push_log({"fields": {"message": "sim"}}, index="sec")
+hr = http_request("GET", "https://example.com")
+cf = call_func("remote_fn", {"a": 1})
+trigger("hit", "high", {"k": "v"}, {"r": 1})
+j, _ = dump_json({"pl": pl, "hr": hr, "cf": cf})
+printf("%s", j)
+`, map[runtimev2.TaskP]any{
+					PSession:    sess,
+					PLogWriter:  writer,
+					PHTTPClient: httpCli,
+					PCallFunc:   dfCli,
+					PTrigger:    tr,
+				})
+				require.NoError(t, err)
+
+				// ZERO production calls!
+				assert.Equal(t, int32(0), writer.calls.Load(), "replay/shadow must NOT call production LogWriter")
+				assert.Equal(t, int32(0), httpCli.calls.Load(), "replay/shadow must NOT call production HTTPClient")
+				assert.Equal(t, int32(0), dfCli.calls.Load(), "replay/shadow must NOT call production DFCall")
+				assert.Empty(t, tr.Result(), "replay/shadow must NOT call production Trigger")
+
+				var res map[string]map[string]any
+				require.NoError(t, json.Unmarshal([]byte(out), &res))
+				assert.Equal(t, true, res["pl"]["recorded"])
+				assert.Equal(t, true, res["hr"]["recorded"])
+				assert.Equal(t, true, res["cf"]["recorded"])
+
+				outcome, err := sess.Commit(context.Background(), nil, 0, "", false)
+				require.NoError(t, err)
+				require.Len(t, outcome.RecordedSideEffects, 4)
+				names := []string{
+					outcome.RecordedSideEffects[0].FuncName,
+					outcome.RecordedSideEffects[1].FuncName,
+					outcome.RecordedSideEffects[2].FuncName,
+					outcome.RecordedSideEffects[3].FuncName,
+				}
+				assert.Equal(t, []string{"push_log", "http_request", "call_func", "trigger"}, names)
+			})
+		}
+	})
+
+	t.Run("detect_default_policy_denies_push_log_http_and_call_func_allows_trigger", func(t *testing.T) {
+		writer := &countingLogWriter{}
+		httpCli := &countingHTTPCli{}
+		dfCli := &countingDFCall{}
+		tr := trigger.NewTr()
+		sess, _, _ := newTestSession(t, execctx.ProfileDetect, nil, nil)
+
+		priv := map[runtimev2.TaskP]any{
+			PSession:    sess,
+			PLogWriter:  writer,
+			PHTTPClient: httpCli,
+			PCallFunc:   dfCli,
+			PTrigger:    tr,
+		}
+
+		// Compile-time ceiling: ProfileDetect excludes push_log, http_request, call_func.
+		detectFns := FuncsForProfile(execctx.ProfileDetect)
+		assert.NotContains(t, detectFns, "push_log")
+		assert.NotContains(t, detectFns, "http_request")
+		assert.NotContains(t, detectFns, "call_func")
+		assert.Contains(t, detectFns, "trigger")
+
+		// Runtime ceiling: even if Funcs is passed and SideEffectPolicy allows them,
+		// ProfileDetect MUST deny http_request, call_func, and push_log while allowing trigger.
+		sess.Context().SideEffectPolicy = execctx.SideEffectPolicy{
+			HTTPRequest: execctx.SideEffectAllow,
+			CallFunc:    execctx.SideEffectAllow,
+			PushLog:     execctx.SideEffectAllow,
+			SignalEmit:  execctx.SideEffectAllow,
+		}
+
+		_, err := runScriptWithFuncs(t, Funcs, `http_request("GET", "https://example.com")`, priv)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "denied by side-effect policy")
+		assert.Equal(t, int32(0), httpCli.calls.Load())
+
+		_, err = runScriptWithFuncs(t, Funcs, `call_func("fn", {})`, priv)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "denied by side-effect policy")
+		assert.Equal(t, int32(0), dfCli.calls.Load())
+
+		_, err = runScriptWithFuncs(t, Funcs, `push_log({"fields": {"m": "ok"}})`, priv)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "denied by side-effect policy")
+		assert.Equal(t, int32(0), writer.calls.Load())
+
+		_, err = runScriptWithFuncs(t, Funcs, `trigger("ok", "high")`, priv)
+		require.NoError(t, err)
+		assert.Empty(t, tr.Result(), "Detect with PSession must route trigger() into session outbox, not standalone Trigger")
+		lease, err := sess.Txn().Partition(), error(nil)
+		_ = lease
+		// Verify staged trigger commits via session outbox.
+		clk := sess.Context().Clock
+		memStore := state.NewMemoryStore(state.WithClock(clk))
+		sess2, ec2, _ := newTestSession(t, execctx.ProfileDetect, memStore, clk)
+		priv2 := map[runtimev2.TaskP]any{
+			PSession: sess2,
+			PTrigger: trigger.NewTr(),
+		}
+		_, err = runScriptWithFuncs(t, FuncsForProfile(execctx.ProfileDetect), `trigger("ok", "high", {"k": "v"})`, priv2)
+		require.NoError(t, err)
+		l2, err := memStore.AcquireLease(context.Background(), state.PartitionKeyFromContext(ec2), "w", time.Minute, clk.Now().UnixMilli())
+		require.NoError(t, err)
+		out2, err := sess2.Commit(context.Background(), l2, clk.Now().UnixMilli(), "c", true)
+		require.NoError(t, err)
+		require.Len(t, out2.EmittedTriggers, 1)
+		assert.Equal(t, "ok", out2.EmittedTriggers[0].Result)
+		assert.Equal(t, "high", out2.EmittedTriggers[0].Status)
+	})
+
+	t.Run("judge_denies_all_side_effects_even_with_full_fn_table", func(t *testing.T) {
+		writer := &countingLogWriter{}
+		httpCli := &countingHTTPCli{}
+		dfCli := &countingDFCall{}
+		tr := trigger.NewTr()
+		sess, _, _ := newTestSession(t, execctx.ProfileJudge, nil, nil)
+		priv := map[runtimev2.TaskP]any{
+			PSession:    sess,
+			PLogWriter:  writer,
+			PHTTPClient: httpCli,
+			PCallFunc:   dfCli,
+			PTrigger:    tr,
+		}
+		for _, script := range []string{
+			`push_log({"fields": {"m": "x"}})`,
+			`http_request("GET", "https://example.com")`,
+			`call_func("fn", {})`,
+			`trigger("x", "high")`,
+		} {
+			_, err := runScriptWithFuncs(t, Funcs, script, priv)
+			require.Error(t, err, "judge must deny %s", script)
+		}
+		assert.Equal(t, int32(0), writer.calls.Load())
+		assert.Equal(t, int32(0), httpCli.calls.Load())
+		assert.Equal(t, int32(0), dfCli.calls.Load())
+		assert.Empty(t, tr.Result())
+	})
+}
+
+func TestHardening_P0_14_FnDQLMarksSessionIncomplete(t *testing.T) {
+	cases := []struct {
+		name string
+		resp map[string]any
+	}{
+		{"http_500", map[string]any{"status_code": 500, "series": []any{}}},
+		{"error_code", map[string]any{"status_code": 200, "error_code": "kodo.timeout", "series": []any{}}},
+		{"partial_true", map[string]any{"status_code": 200, "partial": true, "series": []any{}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := execctx.NewVirtualClock(time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
+			store := state.NewMemoryStore(state.WithClock(clk))
+			sess, ec, _ := newTestSession(t, execctx.ProfileDetect, store, clk)
+
+			_, err := runScriptWithFuncs(t, FuncsForProfile(execctx.ProfileDetect), `
+r = dql("L::re(.*)")
+state_put("k", "v")
+`, map[runtimev2.TaskP]any{
+				PSession: sess,
+				PDQLCli:  &mockDQLRespCli{resp: tc.resp},
+			})
+			require.NoError(t, err)
+			assert.True(t, sess.IsDQLIncomplete(), "fn_dql must auto-mark session incomplete for %s", tc.name)
+
+			lease, err := store.AcquireLease(context.Background(), state.PartitionKeyFromContext(ec), "w", time.Minute, clk.Now().UnixMilli())
+			require.NoError(t, err)
+			_, err = sess.Commit(context.Background(), lease, clk.Now().UnixMilli(), "cur", true)
+			require.ErrorIs(t, err, session.ErrIncompleteExecution)
+		})
+	}
+}
+
+func TestHardening_P2_01_FuncsForProfileDeepCopy(t *testing.T) {
+	// FuncsForProfile preserves exact *runtimev2.Fn pointer identity for VM
+	// registry promotion and ProgramCache fingerprinting while isolating the map.
+	f1 := FuncsForProfile(execctx.ProfileDetect)
+	f2 := FuncsForProfile(execctx.ProfileDetect)
+	assert.Same(t, Funcs["len"], f1["len"])
+	assert.Same(t, f1["state_get"], f2["state_get"])
+
+	delete(f1, "len")
+	assert.Contains(t, f2, "len", "mutating returned map must not affect internal registry")
+
+	// Legacy Funcs MUST NOT contain any of the 10 new stateful builtins.
+	assert.Len(t, Funcs, 44)
+	for name := range statefulFuncs {
+		assert.NotContains(t, Funcs, name)
+	}
+
+	// ExportProfileFuncsForDocs deep-copies *runtimev2.Fn and nested Params for inspection.
+	docFns := ExportProfileFuncsForDocs(execctx.ProfileDetect)
+	origName := statefulFuncs["state_get"].Desc.Params[0].Name
+	assert.NotSame(t, statefulFuncs["state_get"], docFns["state_get"])
+
+	docFns["state_get"].Call = nil
+	docFns["state_get"].Desc.Params[0].Name = "tampered"
+
+	assert.NotNil(t, statefulFuncs["state_get"].Call)
+	assert.Equal(t, origName, statefulFuncs["state_get"].Desc.Params[0].Name)
+
+	docFns2 := ExportProfileFuncsForDocs(execctx.ProfileDetect)
+	assert.NotNil(t, docFns2["state_get"].Call)
+	assert.Equal(t, origName, docFns2["state_get"].Desc.Params[0].Name)
+}
+
+func TestHardening_P2_02_ExecContextDeepCopyAndNilTaskGuard(t *testing.T) {
+	// Nil task must return PlError without panicking.
+	require.NotPanics(t, func() {
+		plErr := FnExecContext(nil, nil)
+		require.NotNil(t, plErr)
+	})
+
+	// Mutating nested map inside script must NOT mutate original execCtx.Input.
+	nested := map[string]any{"secret": "original"}
+	ec := &execctx.Context{
+		RuleID:  "r1",
+		Profile: execctx.ProfileDetect,
+		Input:   map[string]any{"nested": nested},
+	}
+	_, err := runScriptWithFuncs(t, FuncsForProfile(execctx.ProfileDetect), `
+c = exec_context()
+c["input"]["nested"]["secret"] = "tampered"
+`, map[runtimev2.TaskP]any{
+		PExecContext: ec,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "original", nested["secret"], "script mutation must not leak back into execCtx.Input")
+}
+
+func TestHardening_P2_06_TimeNowSessionClockPrecisionAndParseDate(t *testing.T) {
+	t.Run("time_now_uses_PSession_clock_and_validates_precision", func(t *testing.T) {
+		fixed := time.Date(2032, 8, 10, 5, 6, 7, 0, time.UTC)
+		sess, _, _ := newTestSession(t, execctx.ProfileDetect, nil, execctx.NewVirtualClock(fixed))
+
+		out, err := runScriptWithFuncs(t, FuncsForProfile(execctx.ProfileDetect), `printf("%d", time_now("s"))`, map[runtimev2.TaskP]any{
+			PSession: sess,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, fmt.Sprintf("%d", fixed.Unix()), out)
+
+		_, err = runScriptWithFuncs(t, FuncsForProfile(execctx.ProfileDetect), `time_now("invalid_unit")`, map[runtimev2.TaskP]any{
+			PSession: sess,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid time_now precision")
+	})
+
+	t.Run("parse_date_default_year_uses_target_location_and_fixed_offset", func(t *testing.T) {
+		// 2026-12-31 20:00 UTC is already 2027-01-01 04:00 in +08:00!
+		now := time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC)
+		got, err := timestampHandleWithNow("14 May 19:11:40.164", "+8", now)
+		require.NoError(t, err)
+		want := time.Date(2027, 5, 14, 19, 11, 40, 164000000, time.FixedZone("+8", 8*3600)).UnixNano()
+		assert.Equal(t, want, got, "default year must use now.In(loc).Year()")
+
+		// "+0" in July MUST be fixed UTC+0 (NOT Europe/London BST +1!).
+		gotZero, err := timestampHandleWithNow("2026-07-01 12:00:00", "+0", now)
+		require.NoError(t, err)
+		wantZero := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC).UnixNano()
+		assert.Equal(t, wantZero, gotZero, "+0 must use FixedZone(0), not Europe/London DST")
+
+		// Explicit ISO-8601 "Z" suffix must parse in time.UTC regardless of target/local timezone.
+		gotUTC, err := timestampHandleWithNow("2021-05-27T06:54:14.760Z", "+8", now)
+		require.NoError(t, err)
+		wantUTC := time.Date(2021, 5, 27, 6, 54, 14, 760000000, time.UTC).UnixNano()
+		assert.Equal(t, wantUTC, gotUTC)
+	})
+}
+
+type mockDQLViewCli struct {
+	view     *dql.QueryView
+	viewErr  error
+	lastCtx  context.Context
+	viewCall atomic.Int32
+	rawCall  atomic.Int32
+	rawResp  map[string]any
+	rawErr   error
+}
+
+func (m *mockDQLViewCli) Query(pos token.LnColPos, q, qTyp string, limit, offset, slimit int64, timeRange []any, alignTime, disableSampling bool, uuids ...string) (map[string]any, error) {
+	m.rawCall.Add(1)
+	return m.rawResp, m.rawErr
+}
+
+func (m *mockDQLViewCli) TimeRange() []int64 { return nil }
+
+func (m *mockDQLViewCli) QueryView(ctx context.Context, req dql.QueryRequest) (*dql.QueryView, error) {
+	m.viewCall.Add(1)
+	m.lastCtx = ctx
+	return m.view, m.viewErr
+}
+
+func TestHardening_P01_FastAppendMemoryQuotaPreCheck(t *testing.T) {
+	reg := BuildArbiterVMRegistry(Funcs)
+	spec, ok := reg.Lookup("append")
+	require.True(t, ok)
+	require.NotNil(t, spec.Invoke, "append should use fastAppend in Legacy registry")
+
+	stmts, err := parser.ParsePipeline("append_oom.p", `
+a = [1, 2, 3, 4]
+for i = 0; i < 1000; i += 1 {
+	a = append(a, i, i, i, i)
+}
+`)
+	require.NoError(t, err)
+	prog, err := vm.CompileAST("append_oom.p", stmts, vm.CompileOptions{
+		Profile:  vm.ProfileArbiterV2,
+		Registry: reg,
+	})
+	require.NoError(t, err)
+
+	err = vm.Run(prog, vm.ExecOptions{
+		PrivateV2: map[runtimev2.TaskP]any{
+			PMemBudget: NewMemBudget(64 * 1024),
+		},
+	})
+	require.Error(t, err)
+	require.True(t, errors.Is(err, vm.ErrMemoryLimitExceeded), "expected ErrMemoryLimitExceeded, got: %v", err)
+}
+
+func TestHardening_P01_RegistryProfileEffectsAndNoBypass(t *testing.T) {
+	// 1. Legacy registry has exact 44 builtins; profiled Detect registry has 51 (44 - 3 + 10).
+	legReg := BuildArbiterVMRegistry(Funcs)
+	assert.Equal(t, 44, legReg.Len())
+
+	detFns := FuncsForProfile(execctx.ProfileDetect)
+	detReg := BuildArbiterVMRegistryWithProfile(detFns, execctx.ProfileDetect)
+	assert.Same(t, detReg, BuildArbiterVMRegistryWithProfile(FuncsForProfile(execctx.ProfileDetect), execctx.ProfileDetect))
+	assert.Equal(t, len(detFns), detReg.Len())
+
+	// 2. All 10 stateful builtins must be non-EffectPure and NoLocalMutation=false.
+	for name := range statefulFuncs {
+		spec, ok := detReg.Lookup(name)
+		require.True(t, ok, "missing stateful builtin %s", name)
+		assert.NotEqual(t, vm.EffectPure, spec.Effects, "%s must not be EffectPure", name)
+		assert.False(t, spec.NoLocalMutation, "%s must have NoLocalMutation=false", name)
+		assert.Nil(t, spec.Invoke, "%s must not use fastInvoke", name)
+		assert.NotNil(t, spec.RawInvoke, "%s must use RawInvoke", name)
+	}
+
+	// 3. Verified host-sensitive builtins remain on fastInvoke under profiles
+	// while enforcing virtual clock, side-effect policy, and session semantics.
+	repReg := BuildArbiterVMRegistryWithProfile(FuncsForProfile(execctx.ProfileReplay), execctx.ProfileReplay)
+	for _, name := range []string{"time_now", "parse_date", "dql", "trigger", "push_log"} {
+		spec, ok := repReg.Lookup(name)
+		require.True(t, ok, "missing %s in replay registry", name)
+		assert.NotNil(t, spec.Invoke, "%s should retain verified fastInvoke under profile", name)
+	}
+
+	// 4. Even unprofiled BuildArbiterVMRegistry cannot bypass PClock on VM!
+	fixed := time.Date(2034, 5, 6, 7, 8, 9, 0, time.UTC)
+	stmts, err := parser.ParsePipeline("clock_vm.p", `ts = time_now("s"); d, ok = parse_date("14 May 19:11:40.164", "UTC"); printf("%d:%d:%v", ts, d, ok)`)
+	require.NoError(t, err)
+	stmts, _ = PlanCalls(stmts, Funcs, legReg)
+	prog, err := vm.CompileAST("clock_vm.p", stmts, vm.CompileOptions{Profile: vm.ProfileArbiterV2, Registry: legReg})
+	require.NoError(t, err)
+	var out strings.Builder
+	require.NoError(t, vm.Run(prog, vm.ExecOptions{
+		PrivateV2: map[runtimev2.TaskP]any{
+			PClock:  execctx.NewVirtualClock(fixed),
+			PStdout: &out,
+		},
+	}))
+	wantDate := time.Date(2034, 5, 14, 19, 11, 40, 164000000, time.UTC).UnixNano()
+	assert.Equal(t, fmt.Sprintf("%d:%d:true", fixed.Unix(), wantDate), out.String())
+}
+
+func TestHardening_P01_FnDQLContextPropagationAndViewOnly(t *testing.T) {
+	t.Run("viewOnly_propagates_PContext_and_marks_incomplete_on_view_errors", func(t *testing.T) {
+		clk := execctx.NewVirtualClock(time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
+		sess, _, _ := newTestSession(t, execctx.ProfileReplay, nil, clk)
+
+		ctxKey := struct{}{}
+		runCtx := context.WithValue(context.Background(), ctxKey, "req-123")
+		cli := &mockDQLViewCli{
+			view: &dql.QueryView{
+				StatusCode: 200,
+				ErrorCode:  "kodo.partial_timeout",
+			},
+		}
+
+		// Use Replay profile so viewOnly stays active when series is only read via dql_series_first.
+		reg := BuildArbiterVMRegistryWithProfile(FuncsForProfile(execctx.ProfileReplay), execctx.ProfileReplay)
+		stmts, err := parser.ParsePipeline("view_err.p", `
+r = dql("L::re(.*)")
+h = dql_series_first(r, "host")
+`)
+		require.NoError(t, err)
+		stmts, _ = PlanCalls(stmts, FuncsForProfile(execctx.ProfileReplay), reg)
+		prog, err := vm.CompileAST("view_err.p", stmts, vm.CompileOptions{Profile: vm.ProfileArbiterV2, Registry: reg})
+		require.NoError(t, err)
+
+		require.NoError(t, vm.Run(prog, vm.ExecOptions{
+			PrivateV2: map[runtimev2.TaskP]any{
+				PSession: sess,
+				PDQLCli:  cli,
+				PContext: runCtx,
+			},
+		}))
+		assert.Equal(t, int32(1), cli.viewCall.Load())
+		require.NotNil(t, cli.lastCtx)
+		assert.Equal(t, "req-123", cli.lastCtx.Value(ctxKey))
+		assert.True(t, sess.IsDQLIncomplete(), "viewOnly must inspect view.ErrorCode before replacing r with viewHandle")
+	})
+
+	t.Run("detect_disables_viewOnly_for_strict_single_page_gate", func(t *testing.T) {
+		clk := execctx.NewVirtualClock(time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
+		sess, _, _ := newTestSession(t, execctx.ProfileDetect, nil, clk)
+		cli := &mockDQLViewCli{
+			rawResp: map[string]any{"status_code": 200, "series": []any{}, "incomplete": true},
+		}
+
+		reg := BuildArbiterVMRegistryWithProfile(FuncsForProfile(execctx.ProfileDetect), execctx.ProfileDetect)
+		stmts, err := parser.ParsePipeline("detect_no_view.p", `
+r = dql("L::re(.*)")
+h = dql_series_first(r, "host")
+`)
+		require.NoError(t, err)
+		stmts, _ = PlanCalls(stmts, FuncsForProfile(execctx.ProfileDetect), reg)
+		prog, err := vm.CompileAST("detect_no_view.p", stmts, vm.CompileOptions{Profile: vm.ProfileArbiterV2, Registry: reg})
+		require.NoError(t, err)
+
+		require.NoError(t, vm.Run(prog, vm.ExecOptions{
+			PrivateV2: map[runtimev2.TaskP]any{
+				PSession: sess,
+				PDQLCli:  cli,
+				PContext: context.Background(),
+			},
+		}))
+		assert.Equal(t, int32(0), cli.viewCall.Load(), "ProfileDetect must disable viewOnly")
+		assert.Equal(t, int32(1), cli.rawCall.Load(), "ProfileDetect must call full Query")
+		assert.True(t, sess.IsDQLIncomplete())
+	})
+
+	t.Run("cancelled_PContext_aborts_dql_and_marks_incomplete", func(t *testing.T) {
+		clk := execctx.NewVirtualClock(time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
+		sess, _, _ := newTestSession(t, execctx.ProfileDetect, nil, clk)
+		cli := &mockDQLViewCli{}
+		runCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := runScriptWithFuncs(t, FuncsForProfile(execctx.ProfileDetect), `r = dql("L::re(.*)")`, map[runtimev2.TaskP]any{
+			PSession: sess,
+			PDQLCli:  cli,
+			PContext: runCtx,
+		})
+		require.Error(t, err)
+		assert.Equal(t, int32(0), cli.rawCall.Load())
+		assert.True(t, sess.IsDQLIncomplete())
+	})
+}
+
+func TestHardening_P01_FastStringBuiltinsChargeMemoryQuota(t *testing.T) {
+	reg := BuildArbiterVMRegistry(Funcs)
+
+	cases := []struct {
+		name   string
+		script string
+	}{
+		{
+			name: "str_join_in_map_loop",
+			script: `
+chunk = str_join(["` + strings.Repeat("a", 8192) + `", "` + strings.Repeat("b", 8192) + `"], "")
+m = {}
+for i = 0; i < 200; i += 1 {
+	m[format_int(i, 10)] = str_join([chunk, chunk, chunk, chunk], "")
+}
+`,
+		},
+		{
+			name: "strfmt_in_map_loop",
+			script: `
+chunk = "` + strings.Repeat("x", 16384) + `"
+m = {}
+for i = 0; i < 200; i += 1 {
+	m[format_int(i, 10)] = strfmt("%s%s%s%s", chunk, chunk, chunk, chunk)
+}
+`,
+		},
+		{
+			name: "b64enc_in_map_loop",
+			script: `
+chunk = "` + strings.Repeat("z", 32768) + `"
+m = {}
+for i = 0; i < 200; i += 1 {
+	m[format_int(i, 10)] = b64enc(chunk)
+}
+`,
+		},
+		{
+			name: "replace_in_map_loop",
+			script: `
+chunk = "` + strings.Repeat("a", 16384) + `"
+m = {}
+for i = 0; i < 200; i += 1 {
+	r, _ = replace(chunk, "a", "bb")
+	m[format_int(i, 10)] = r
+}
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stmts, err := parser.ParsePipeline(tc.name+".p", tc.script)
+			require.NoError(t, err)
+			prog, err := vm.CompileAST(tc.name+".p", stmts, vm.CompileOptions{
+				Profile:  vm.ProfileArbiterV2,
+				Registry: reg,
+			})
+			require.NoError(t, err)
+
+			err = vm.Run(prog, vm.ExecOptions{
+				PrivateV2: map[runtimev2.TaskP]any{
+					PMemBudget: NewMemBudget(1 << 20), // 1 MiB
+				},
+			})
+			require.Error(t, err)
+			require.True(t, errors.Is(err, vm.ErrMemoryLimitExceeded), "%s: expected ErrMemoryLimitExceeded, got: %v", tc.name, err)
+		})
+	}
 }

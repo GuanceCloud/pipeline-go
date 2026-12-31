@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	dffunc "github.com/GuanceCloud/pipeline-go/pkg/arbiter/df-func"
+	"github.com/GuanceCloud/pipeline-go/pkg/arbiter/execctx"
 	"github.com/GuanceCloud/platypus/pkg/ast"
 	"github.com/GuanceCloud/platypus/pkg/engine/runtimev2"
 	"github.com/GuanceCloud/platypus/pkg/errchain"
@@ -39,15 +40,6 @@ func FnCallFuncCheck(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError 
 }
 
 func FnCallFunc(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
-	v, ok := ctx.PValue(PCallFunc)
-	if !ok {
-		return runtimev2.NewRunError(ctx, fmt.Sprintf("missing context data named %s", PCallFunc), expr.NamePos)
-	}
-	callFnCli, ok := v.(dffunc.DFCall)
-	if !ok || isNilContextValue(callFnCli) {
-		return runtimev2.NewRunError(ctx, fmt.Sprintf("context data %s type is unexpected", PCallFunc), expr.NamePos)
-	}
-
 	name, err := runtimev2.GetParamString(ctx, expr, FnCallFuncDesc.Params, 0)
 	if err != nil {
 		return err
@@ -57,9 +49,37 @@ func FnCallFunc(ctx *runtimev2.Task, expr *ast.CallExpr) *errchain.PlError {
 		return err
 	}
 
-	resutlt := callFnCli.Call(name, kwargs)
+	action, _, seErr := checkSideEffect(ctx, expr, sideEffectCallFunc, name, map[string]any{
+		"name":   name,
+		"kwargs": kwargs,
+	})
+	if seErr != nil {
+		return seErr
+	}
+	if action == execctx.SideEffectRecord {
+		ctx.Regs.ReturnAppend(runtimev2.V{
+			V: map[string]any{
+				"ok":       true,
+				"recorded": true,
+				"result":   nil,
+			},
+			T: ast.Map,
+		})
+		return nil
+	}
+
+	v, ok := ctx.PValue(PCallFunc)
+	if !ok {
+		return runtimev2.NewRunError(ctx, fmt.Sprintf("missing context data named %s", PCallFunc), expr.NamePos)
+	}
+	callFnCli, ok := v.(dffunc.DFCall)
+	if !ok || isNilContextValue(callFnCli) {
+		return runtimev2.NewRunError(ctx, fmt.Sprintf("context data %s type is unexpected", PCallFunc), expr.NamePos)
+	}
+
+	result := callFnCli.Call(name, kwargs)
 	ctx.Regs.ReturnAppend(runtimev2.V{
-		V: resutlt,
+		V: result,
 		T: ast.Map,
 	})
 

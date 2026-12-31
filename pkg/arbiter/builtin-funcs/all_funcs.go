@@ -236,6 +236,85 @@ var Funcs = map[string]*runtimev2.Fn{
 	},
 }
 
+// statefulFuncs holds the 10 profile-gated stateful/modeling/signal builtins
+// (excluded from unprofiled Legacy Funcs).
+var statefulFuncs = map[string]*runtimev2.Fn{
+	FnExecContextDesc.Name: {
+		CallCheck: FnExecContextCheck,
+		Call:      FnExecContext,
+		Desc:      FnExecContextDesc,
+	},
+	FnStateGetDesc.Name: {
+		CallCheck: FnStateGetCheck,
+		Call:      FnStateGet,
+		Desc:      FnStateGetDesc,
+	},
+	FnStatePutDesc.Name: {
+		CallCheck: FnStatePutCheck,
+		Call:      FnStatePut,
+		Desc:      FnStatePutDesc,
+	},
+	FnStateDelDesc.Name: {
+		CallCheck: FnStateDelCheck,
+		Call:      FnStateDel,
+		Desc:      FnStateDelDesc,
+	},
+	FnWinSumDesc.Name: {
+		CallCheck: FnWinSumCheck,
+		Call:      FnWinSum,
+		Desc:      FnWinSumDesc,
+	},
+	FnWinUniqDesc.Name: {
+		CallCheck: FnWinUniqCheck,
+		Call:      FnWinUniq,
+		Desc:      FnWinUniqDesc,
+	},
+	FnModelEvalDesc.Name: {
+		CallCheck: FnModelEvalCheck,
+		Call:      FnModelEval,
+		Desc:      FnModelEvalDesc,
+	},
+	FnModelEvalUpdateDesc.Name: {
+		CallCheck: FnModelEvalUpdateCheck,
+		Call:      FnModelEvalUpdate,
+		Desc:      FnModelEvalUpdateDesc,
+	},
+	FnModelDriftDesc.Name: {
+		CallCheck: FnModelDriftCheck,
+		Call:      FnModelDrift,
+		Desc:      FnModelDriftDesc,
+	},
+	FnSignalEmitDesc.Name: {
+		CallCheck: FnSignalEmitCheck,
+		Call:      FnSignalEmit,
+		Desc:      FnSignalEmitDesc,
+	},
+}
+
+// StatefulFnDescs provides read-only FnDesc metadata for the 10 stateful builtins.
+var StatefulFnDescs = map[string]runtimev2.FnDesc{
+	FnExecContextDesc.Name:     FnExecContextDesc,
+	FnStateGetDesc.Name:        FnStateGetDesc,
+	FnStatePutDesc.Name:        FnStatePutDesc,
+	FnStateDelDesc.Name:        FnStateDelDesc,
+	FnWinSumDesc.Name:          FnWinSumDesc,
+	FnWinUniqDesc.Name:         FnWinUniqDesc,
+	FnModelEvalDesc.Name:       FnModelEvalDesc,
+	FnModelEvalUpdateDesc.Name: FnModelEvalUpdateDesc,
+	FnModelDriftDesc.Name:      FnModelDriftDesc,
+	FnSignalEmitDesc.Name:      FnSignalEmitDesc,
+}
+
+// StatefulFuncs returns a shallow map copy of the 10 stateful builtins
+// (preserving pointer identity for VM registry/cache checks).
+func StatefulFuncs() map[string]*runtimev2.Fn {
+	out := make(map[string]*runtimev2.Fn, len(statefulFuncs))
+	for k, v := range statefulFuncs {
+		out[k] = v
+	}
+	return out
+}
+
 func RunFnPTypErr(ctx *runtimev2.Task, p *runtimev2.Param, pos token.LnColPos) *errchain.PlError {
 	return runtimev2.NewRunError(ctx,
 		fmt.Sprintf("parameter `%s` expected to be of type `%s`", p.Name, p.TypStr()), pos)
